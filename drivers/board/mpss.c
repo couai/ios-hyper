@@ -7832,6 +7832,9 @@ static void ims_nd_claim(const uint8_t *address);   /* (12-09 ims7) */
 static void ims_nd_start(const uint8_t *address, const char *text);   /* (12-09 ims8) */
 static bool ims_nd_want;
 static uint8_t ims_nd_pending[16];
+/* (2026-12-15) the APN the modem asks for in its IMS REQ 0x20 (TLV 01: "ims" here, China Mobile too); the IMS PDN
+ * is opened to this name instead of the captured Swiss profile 3 -- on a China Mobile SIM profile 3 is CMNET. */
+static char ims_apn[64];
 #define IMS_DCM_SERVICE         0x302
 #define IMS_RTP_SERVICE         0x28
 #define IMS_HANDLE              0x15
@@ -7976,6 +7979,7 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void 
 		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1 && v[0] < sizeof(apn) && 1u + v[0] <= size) {
 			memcpy(apn, v + 1, v[0]);
 			apn[v[0]] = 0;
+			snprintf(ims_apn, sizeof(ims_apn), "%s", apn);
 		}
 		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
 			ims_sequence = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
@@ -8070,10 +8074,35 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 		tell("mpss: ims: WDS bound to subscription 1: result %u, error %u\n", result, error);
 		imswds_request(WDS_SET_IP_FAMILY, family, sizeof(family));
 	} else if (message == WDS_SET_IP_FAMILY) {
-		static const uint8_t start[] = { 0x19, 1, 0, 6, 0x31, 1, 0, 3, 0x32, 1, 0, 0xff, 0x35, 1, 0, 1 };
+		/*
+		 * (2026-12-15) the modem names the APN it wants for IMS in its REQ 0x20 (TLV 01). Open the session to THAT
+		 * APN: the captured Swiss flow started profile 3 (the IMS profile there), but on a China Mobile SIM profile 3
+		 * is CMNET, so the modem's IMS stack was handed the network's data PDN and never registered ("IMS IS NOT
+		 * REGISTERED"). Start Network Interface takes an APN name in TLV 0x14, as modem_apn's session does; without
+		 * a name (an old modem) profile 3 stays.
+		 */
+		uint8_t start[4 + 3 + 64];
+		unsigned at = 0;
 
-		tell("mpss: ims: IPv6 set: result %u, error %u; START (profile 3)\n", result, error);
-		imswds_request(WDS_START_NETWORK_INTERFACE, start, sizeof(start));
+		start[at++] = 0x19; start[at++] = 1; start[at++] = 0; start[at++] = 6;      /* IPv6 */
+		if (ims_apn[0] != 0) {
+			size_t n = strlen(ims_apn);
+
+			if (n > 60) {
+				n = 60;
+			}
+			start[at++] = 0x14; start[at++] = (uint8_t)n; start[at++] = 0;
+			memcpy(start + at, ims_apn, n);
+			at += n;
+			tell("mpss: ims: IPv6 set: result %u, error %u; START to APN \"%s\"\n", result, error, ims_apn);
+		} else {
+			static const uint8_t profile[] = { 0x31, 1, 0, 3, 0x32, 1, 0, 0xff, 0x35, 1, 0, 1 };
+
+			memcpy(start + at, profile, sizeof(profile));
+			at += sizeof(profile);
+			tell("mpss: ims: IPv6 set: result %u, error %u; START (profile 3)\n", result, error);
+		}
+		imswds_request(WDS_START_NETWORK_INTERFACE, start, at);
 	} else if (message == WDS_START_NETWORK_INTERFACE) {
 		if (result == 0 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
 			static const uint8_t ask[] = { 0x10, 4, 0, 0x18, 0xa2, 0x40, 0x01 };      /* (imsdaemon's mask) */
