@@ -73,6 +73,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>                   /* (2026-12-15) proc_selfname: who sets kern.hakios.cellular_mode */
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
@@ -6264,6 +6265,9 @@ step_qrtr(void)
 #define QMI_NAS                 3
 #define DMS_SET_OPERATING_MODE  0x002e
 #define DMS_GET_OPERATING_MODE  0x002d
+#define DMS_GET_REVISION        0x0023  /* (2026-12-15) the modem's firmware revision, for Settings' About */
+#define DMS_GET_IDS             0x0025  /* (2026-12-15) the IMEI (TLV 0x11), for Settings' About */
+#define DMS_BIND_SUBSCRIPTION   0x0054  /* (2026-12-15) a DMS client bound to subscription 2 (TLV 1: 32 bits, 1 primary, 2 secondary) */
 #define DMS_ONLINE              0
 
 static struct hakios_nas_client nas;
@@ -6291,6 +6295,36 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &ce
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_registered, 0,
     "registered with a network");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_bars, 0, "signal, 0 to 4 bars");
+/* (2026-12-15) the modem's firmware revision (QMI DMS 0x23, TLV 1), for Settings > General > About > Modem Firmware */
+static char cellular_fw[96];
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_fw, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_fw, sizeof(cellular_fw),
+    "the modem's firmware revision as it gives it (DMS Get Device Revision); empty until read");
+/*
+ * (2026-12-15) Settings > General > About's Available SIMs and EID: the phone's IMEI, the active SIM's ICCID and the eUICC's
+ * EID, as the modem gives them. They identify the phone and its owner: readable by root and Settings (Preferences) only --
+ * not by apps -- and never written to the log.
+ */
+static char cellular_imei[24], cellular_imei2[24], cellular_iccid[24], cellular_eid[40];
+
+static int
+sysctl_cellular_ident SYSCTL_HANDLER_ARGS
+{
+	char who[32] = "";
+
+	proc_selfname(who, sizeof(who));
+	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "Preferences") != 0) {
+		return EPERM;
+	}
+	return sysctl_handle_string(oidp, arg1, arg2, req);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_imei, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_imei, sizeof(cellular_imei),
+    sysctl_cellular_ident, "A", "the IMEI (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_imei2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_imei2, sizeof(cellular_imei2),
+    sysctl_cellular_ident, "A", "the second IMEI, of subscription 2 (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_iccid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_iccid, sizeof(cellular_iccid),
+    sysctl_cellular_ident, "A", "the active SIM's ICCID (root and Settings only)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_eid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, cellular_eid, sizeof(cellular_eid),
+    sysctl_cellular_ident, "A", "the eSIM chip's EID (root and Settings only)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
     "the serving network: its name as the modem gives it; empty when none");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mcc, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mcc, 0,
@@ -6304,6 +6338,69 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_dbm, 0, "signal, dBm; 0: none read");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
+
+/*
+ * (2026-12-15, a tester: airplane mode left the phone ringing, and the Cellular Data switch did not turn mobile data off)
+ * What iOS's two switches ask of the modem, set by components/cellular/cellular.m (SpringBoard, Settings):
+ * kern.hakios.cellular_mode, bit 0 = mobile data off, bit 1 = airplane mode. The modem's thread (nas_thread, below)
+ * carries it out -- never the writer, as DMS waits for the modem's answers:
+ *   airplane mode    the data session stopped, the modem put in low power (DMS 0x2e, mode 1: no calls, texts or data),
+ *                    the IMS connection let go; off again: the modem online, and the registration, the data session and
+ *                    IMS come back as after a late registration (nas_changed asks IMS again, the modem its IMS PDN)
+ *   mobile data off  the data session (WDS, mux 1) stopped and not started again until it is on; IMS keeps its own
+ *                    connection (its own WDS client, mux 2), so calls and texts go on
+ * 0 (nothing asked) is what the phone did before: nothing here acts then. Written by root, SpringBoard or Settings only.
+ */
+#define MODE_DATA_OFF           1
+#define MODE_AIRPLANE           2
+#define DMS_LOW_POWER           1
+static volatile int cellular_mode;              /* what iOS asks (bits above) */
+static volatile int cellular_mode_applied;      /* what the modem's thread has done: 0, MODE_DATA_OFF or MODE_AIRPLANE */
+static int sysctl_cellular_mode SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_cellular_mode, "I", "iOS's switches: bit 0 mobile data off, bit 1 airplane mode");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mode_applied, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&cellular_mode_applied, 0,
+    "what the modem was told: 0 normal, 1 mobile data off, 2 airplane mode (low power)");
+
+/* the mode the bits ask for: airplane mode over mobile data off */
+static int
+cellular_mode_effective(int bits)
+{
+	return (bits & MODE_AIRPLANE) ? MODE_AIRPLANE : (bits & MODE_DATA_OFF) ? MODE_DATA_OFF : 0;
+}
+
+static int
+sysctl_cellular_mode SYSCTL_HANDLER_ARGS
+{
+	int value = cellular_mode, error;
+	char who[32] = "";
+
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value < 0 || value > (MODE_DATA_OFF | MODE_AIRPLANE)) {
+		return EINVAL;
+	}
+	proc_selfname(who, sizeof(who));
+	if (!kauth_cred_issuser(kauth_cred_get()) && strcmp(who, "SpringBoard") != 0 && strcmp(who, "Preferences") != 0) {
+		tell("mpss: mode: %d asked by %s: REFUSED (root, SpringBoard or Settings only)\n", value, who);
+		return EPERM;
+	}
+	if (value != cellular_mode) {
+		tell("mpss: mode: %s asks for %d (mobile data %s, airplane mode %s); was %d\n", who, value,
+		    (value & MODE_DATA_OFF) ? "OFF" : "on", (value & MODE_AIRPLANE) ? "ON" : "off", cellular_mode);
+	}
+	cellular_mode = value;
+	return 0;
+}
+
+/* a data session may be started (or kept): nothing asks it off, and the modem's thread has done what was asked */
+static bool
+data_wanted(void)
+{
+	return cellular_mode_effective(cellular_mode) == 0 && cellular_mode_applied == 0;
+}
 
 static const char *
 radio_name(uint8_t radio)
@@ -6399,6 +6496,52 @@ dms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		at += 3 + size;
 	}
 	printf("mpss: dms: < message %#x, transaction %u: result %u, error %u\n", m[3] | m[4] << 8, m[1] | m[2] << 8, result, error);
+	if ((m[3] | m[4] << 8) == DMS_GET_IDS && result == 0) {
+		/* TLV 0x11: the IMEI, digits without an end (not logged: only how many) */
+		for (size_t at = 7; at + 3 <= length;) {
+			uint16_t size = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+			if (at + 3 + size > length) {
+				break;
+			}
+			if (m[at] == 0x11 && size >= 1) {
+				size_t k = 0;
+
+				for (size_t i = 0; i < size && k < sizeof(cellular_imei) - 1; i++) {
+					if (m[at + 3 + i] >= '0' && m[at + 3 + i] <= '9') {
+						cellular_imei[k++] = (char)m[at + 3 + i];
+					}
+				}
+				cellular_imei[k] = 0;
+				tell("mpss: dms: the IMEI is known (%u digits)\n", (unsigned)k);
+			}
+			at += 3 + size;
+		}
+	}
+	if ((m[3] | m[4] << 8) == DMS_GET_REVISION && result == 0) {
+		/* TLV 1: the revision, characters without an end */
+		for (size_t at = 7; at + 3 <= length;) {
+			uint16_t size = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+			if (at + 3 + size > length) {
+				break;
+			}
+			if (m[at] == 1 && size >= 1) {
+				size_t n = size < sizeof(cellular_fw) - 1 ? size : sizeof(cellular_fw) - 1, k = 0;
+
+				for (size_t i = 0; i < n; i++) {
+					uint8_t c = m[at + 3 + i];
+
+					if (c >= 0x20 && c < 0x7f) {
+						cellular_fw[k++] = (char)c;
+					}
+				}
+				cellular_fw[k] = 0;
+				tell("mpss: dms: the modem's firmware revision: %s\n", cellular_fw);
+			}
+			at += 3 + size;
+		}
+	}
 	if ((m[3] | m[4] << 8) == DMS_GET_OPERATING_MODE) {
 		/* the mode (TLV 1: 0 online, 1 low power, 3 offline, 6 persistent low power, 7 mode-only low power), why offline (TLV 0x10,
 		 * bits: host image, PRI image, PRI version, memory full), and whether the hardware restricts it (TLV 0x11) */
@@ -6448,6 +6591,141 @@ dms_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 		dms_port_number = port;
 	} else if (node == dms_node && port == dms_port_number) {
 		dms_node = dms_port_number = 0;
+	}
+}
+
+/*
+ * (2026-12-15) the second IMEI: a DMS client of its own (dms2), bound to subscription 2, asked for its IDs (TLV 0x11), then
+ * closed. The main DMS client (the operating mode) is never bound. Six tries at most.
+ */
+static struct hakios_qrtr_port *dms2_port;
+static uint32_t dms2_node, dms2_port_number;
+static volatile int dms2_step;          /* 0 not open, 1 bind asked, 2 bound: IDs asked, 3 done */
+
+static void
+dms2_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint32_t result = ~0u, error = ~0u;
+	uint16_t size = 0;
+	const uint8_t *v;
+
+	if (length < 7 || m[0] != 2) {
+		return;
+	}
+	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+		result = (uint32_t)(v[0] | v[1] << 8);
+		error = (uint32_t)(v[2] | v[3] << 8);
+	}
+	if ((m[3] | m[4] << 8) == DMS_BIND_SUBSCRIPTION) {
+		tell("mpss: dms2: bound to subscription 2: result %u, error %u\n", result, error);
+		dms2_step = result == 0 ? 2 : 3;
+	} else if ((m[3] | m[4] << 8) == DMS_GET_IDS) {
+		if (result == 0 && (v = qmi_tlv(m, length, 0x11, &size)) != NULL) {
+			size_t k = 0;
+
+			for (size_t i = 0; i < size && k < sizeof(cellular_imei2) - 1; i++) {
+				if (v[i] >= '0' && v[i] <= '9') {
+					cellular_imei2[k++] = (char)v[i];
+				}
+			}
+			cellular_imei2[k] = 0;
+		}
+		tell("mpss: dms2: the second IMEI is %s (result %u, error %u)\n",
+		    cellular_imei2[0] == 0 ? "NOT GIVEN" : strcmp(cellular_imei2, cellular_imei) == 0 ? "THE SAME as the first (not kept)" : "known",
+		    result, error);
+		if (strcmp(cellular_imei2, cellular_imei) == 0) {
+			cellular_imei2[0] = 0;
+		}
+		dms2_step = 3;
+	}
+}
+
+static void
+dms2_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	if (service != QMI_DMS) {
+		return;
+	}
+	if (arrived) {
+		dms2_node = node;
+		dms2_port_number = port;
+	} else if (node == dms2_node && port == dms2_port_number) {
+		dms2_node = dms2_port_number = 0;
+	}
+}
+
+static void
+dms_ask_imei2(void)
+{
+	static uint64_t asked_at;
+	static unsigned tries;
+	uint64_t now = now_us();
+
+	if (cellular_imei[0] == 0 || tries >= 6 || (asked_at != 0 && now - asked_at < 10000000ull)) {
+		return;
+	}
+	if (dms2_step == 3) {
+		if (dms2_port != NULL) {
+			qrtr_close(dms2_port);
+			dms2_port = NULL;
+			dms2_node = dms2_port_number = 0;
+		}
+		return;
+	}
+	if (dms2_port == NULL) {
+		dms2_port = qrtr_open(dms2_receive, dms2_server, NULL);
+		if (dms2_port == NULL || qrtr_lookup(dms2_port, QMI_DMS, 0, 0) != 0) {
+			tries = 6;
+			tell("mpss: dms2: no port for the second IMEI\n");
+			return;
+		}
+		return;         /* (the service's address comes to dms2_server(); asked at the next turn) */
+	}
+	if (dms2_port_number == 0) {
+		return;
+	}
+	asked_at = now;
+	tries++;
+	if (dms2_step < 2) {
+		uint8_t bind[14] = { 0, 0x61, 0, DMS_BIND_SUBSCRIPTION & 0xff, DMS_BIND_SUBSCRIPTION >> 8, 7, 0, 1, 4, 0, 2, 0, 0, 0 };
+
+		dms2_step = 1;
+		(void)qrtr_send(dms2_port, dms2_node, dms2_port_number, bind, sizeof(bind));
+	} else {
+		uint8_t ids[7] = { 0, 0x62, 0, DMS_GET_IDS & 0xff, DMS_GET_IDS >> 8, 0, 0 };
+
+		(void)qrtr_send(dms2_port, dms2_node, dms2_port_number, ids, sizeof(ids));
+	}
+}
+
+/* (2026-12-15) the firmware revision asked (no wait: dms_receive() keeps it); again every 10 s until it is known */
+static void
+dms_ask_revision(void)
+{
+	static uint64_t asked_at;
+	uint8_t question[7] = { 0, 0, 0, DMS_GET_REVISION & 0xff, DMS_GET_REVISION >> 8, 0, 0 };
+	uint64_t now = now_us();
+
+	if ((cellular_fw[0] != 0 && cellular_imei[0] != 0) || dms_port == NULL || dms_port_number == 0 ||
+	    (asked_at != 0 && now - asked_at < 10000000ull)) {
+		return;
+	}
+	asked_at = now;
+	if (cellular_fw[0] == 0) {
+		dms_transaction = (uint16_t)(dms_transaction + 1 == 0 ? 1 : dms_transaction + 1);
+		question[1] = (uint8_t)dms_transaction;
+		question[2] = (uint8_t)(dms_transaction >> 8);
+		(void)qrtr_send(dms_port, dms_node, dms_port_number, question, sizeof(question));
+	}
+	if (cellular_imei[0] == 0) {
+		uint8_t ids[7] = { 0, 0, 0, DMS_GET_IDS & 0xff, DMS_GET_IDS >> 8, 0, 0 };
+
+		dms_transaction = (uint16_t)(dms_transaction + 1 == 0 ? 1 : dms_transaction + 1);
+		ids[1] = (uint8_t)dms_transaction;
+		ids[2] = (uint8_t)(dms_transaction >> 8);
+		(void)qrtr_send(dms_port, dms_node, dms_port_number, ids, sizeof(ids));
 	}
 }
 
@@ -6535,6 +6813,7 @@ dms_online(void)
 static bool keep;                       /* (defined below: the DSP and the link stay up with modem=1) */
 #define QMI_WDS                 0x01
 #define WDS_START_NETWORK_INTERFACE 0x0020
+#define WDS_STOP_NETWORK_INTERFACE 0x0021
 #define WDS_GET_CURRENT_SETTINGS 0x002d
 #define WDS_BIND_MUX_DATA_PORT  0x00a2
 #define WDS_SET_IP_FAMILY       0x004d
@@ -6554,6 +6833,7 @@ static volatile bool wds_bind_sent, wds_start_pending;
 static uint64_t wds_last_try;           /* when the bind or the session was last sent, for the retry */
 static uint32_t wds_handle;
 static void wds_send_start(void);
+static void data_session_stop(const char *why);
 
 /*
  * Before the session, the modem is told where its data goes and how it is framed, in the order
@@ -6726,6 +7006,13 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 					    0x10, 0xa3, 0, 0 };      /* DNS, the address, the gateway, the MTU, the IP family */
 
 			wds_handle = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
+			if (!data_wanted()) {
+				/* (2026-12-15) mobile data was turned off (or airplane mode on) while the start was on its way */
+				tell("mpss: wds: the data session started (handle %#x) after mobile data was turned off: stopped again\n",
+				    wds_handle);
+				data_session_stop("started late");
+				return;
+			}
 			tell("mpss: wds: THE DATA SESSION IS STARTED (handle %#x); its settings asked for\n", wds_handle);
 			qrtr_send(wds_port, wds_node, wds_port_number, ask, sizeof(ask));
 		} else {
@@ -6760,6 +7047,15 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 			error = (uint32_t)(v[2] | v[3] << 8);
 		}
 		tell("mpss: wds: the IP family (IPv4) %s (result %u, error %u)\n", result == 0 ? "is set" : "is not set", result, error);
+	} else if (m[0] == 2 && message == WDS_STOP_NETWORK_INTERFACE) {
+		uint32_t result = ~0u, error = ~0u;
+
+		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+			result = (uint32_t)(v[0] | v[1] << 8);
+			error = (uint32_t)(v[2] | v[3] << 8);
+		}
+		tell("mpss: wds: the modem %s the data session's stop (result %u, error %u)\n", result == 0 ? "takes" : "REFUSES", result,
+		    error);
 	} else if (m[0] == 2 && message == WDS_GET_CURRENT_SETTINGS) {
 		uint32_t ip = 0, gw = 0, mask = 0, dns1 = 0, dns2 = 0, mtu = 0;
 		char a[20], g[20], d1[20], d2[20], mk[20];
@@ -6775,6 +7071,11 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		ip4_string(mk, sizeof(mk), mask);
 		ip4_string(d1, sizeof(d1), dns1);
 		ip4_string(d2, sizeof(d2), dns2);
+		if (ip != 0 && !data_wanted()) {
+			/* (2026-12-15) the settings of a session stopped since (mobile data off, airplane mode): not used */
+			tell("mpss: wds: the data session's settings came after mobile data was turned off: not used (address %s)\n", a);
+			return;
+		}
 		if (ip != 0) {
 			snprintf(cellular_ip, sizeof(cellular_ip), "%s", a);
 			snprintf(cellular_gateway, sizeof(cellular_gateway), "%s", g);
@@ -6885,6 +7186,9 @@ wds_advance(void)
 		}
 		return;
 	}
+	if (!data_wanted()) {
+		return;                 /* (2026-12-15) mobile data off or airplane mode (kern.hakios.cellular_mode) */
+	}
 	if (wds_registered && !wds_start_pending && now_us() - wds_last_try >= WDS_RETRY_US) {
 		if (__atomic_exchange_n(&wds_start_pending, true, __ATOMIC_SEQ_CST)) {
 			return;                 /* (the other thread is starting it) */
@@ -6948,6 +7252,35 @@ wds_close(void)
 }
 
 /*
+ * (2026-12-15) The data session stopped (WDS Stop Network Interface on its handle) and en1 taken down, the WDS client and its
+ * bind kept: wds_advance() starts a session again once data_wanted() says so (after WDS_RETRY_US). Also for a session not
+ * (or no longer) up, so a start on its way is not left half done. From the modem's thread, or the link's for a late start.
+ */
+static void
+data_session_stop(const char *why)
+{
+	uint32_t handle = wds_handle;
+	bool was_up = cellular_data != 0 || wds_up;
+
+	if (handle != 0 && wds_port != NULL && wds_port_number != 0) {
+		uint8_t stop[7 + 7] = { 0, 0x47, 0, WDS_STOP_NETWORK_INTERFACE & 0xff, WDS_STOP_NETWORK_INTERFACE >> 8, 7, 0,
+			0x01, 4, 0, (uint8_t)handle, (uint8_t)(handle >> 8), (uint8_t)(handle >> 16), (uint8_t)(handle >> 24) };
+
+		qrtr_send(wds_port, wds_node, wds_port_number, stop, sizeof(stop));
+	}
+	wds_handle = 0;
+	wds_up = false;
+	wds_start_pending = false;
+	wds_last_try = now_us();
+	if (cellular_data) {
+		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
+	}
+	cellular_data = 0;
+	cellular_ip[0] = cellular_gateway[0] = cellular_dns[0] = 0;
+	tell("mpss: mode: THE DATA SESSION IS STOPPED (%s; it was %s, handle %#x)\n", why, was_up ? "up" : "not up", handle);
+}
+
+/*
  * ---- the SIM and the network selection, looked at once the modem is online ----
  *
  * Online (cycle 29, 24 October) the modem reported no registration and no search: "registration 0,
@@ -6961,6 +7294,7 @@ wds_close(void)
 #define UIM_GET_CARD_STATUS     0x002f
 #define UIM_SWITCH_SLOT         0x0046
 #define UIM_CHANGE_PROVISIONING_SESSION 0x0038
+#define UIM_GET_SLOT_STATUS     0x0047  /* (2026-12-15) the ICCID and the EID, for Settings' About */
 static volatile uint32_t sim_slot_ready;        /* the physical slot whose card is READY, found by uim_receive(); 0: none yet */
 static volatile bool sim_slot_switched, sim_provisioned, sim_register_again;
 #define NAS_INITIATE_NETWORK_REGISTER 0x0022
@@ -6991,6 +7325,84 @@ probe_dump(const char *who, const uint8_t *m, size_t length)
 	printf("%s\n", length > 64 ? " ..." : "");
 }
 
+/*
+ * (2026-12-15) n BCD bytes as digits: the ICCID's way (low nibble first) or the other; the one that starts with 89 (every ICCID
+ * and every EID does), 0xf ends it
+ */
+static void
+bcd_digits(const uint8_t *b, size_t n, char *out, size_t size)
+{
+	for (int order = 0; order < 2; order++) {
+		size_t k = 0;
+
+		for (size_t i = 0; i < n && k + 1 < size; i++) {
+			uint8_t d[2] = { (uint8_t)(order == 0 ? b[i] & 0xf : b[i] >> 4), (uint8_t)(order == 0 ? b[i] >> 4 : b[i] & 0xf) };
+
+			for (int j = 0; j < 2 && k + 1 < size; j++) {
+				if (d[j] > 9) {
+					goto done;
+				}
+				out[k++] = (char)('0' + d[j]);
+			}
+		}
+done:
+		out[k] = 0;
+		if (k >= 2 && out[0] == '8' && out[1] == '9') {
+			return;
+		}
+	}
+	out[0] = 0;
+}
+
+/*
+ * (2026-12-15) UIM Get Slot Status: TLV 0x10 per physical slot: the card's state (32 bits: 0 unknown, 1 absent, 2 present), the
+ * slot's (32 bits: 0 inactive, 1 active), the logical slot, the ICCID (a length, then BCD); TLV 0x12 per slot: the EID (a length,
+ * then BCD), for an eUICC. The ICCID of the active slot with a card, the first EID. Only whether they are known is logged.
+ */
+static void
+uim_slot_status(const uint8_t *m, size_t length)
+{
+	uint16_t size = 0;
+	const uint8_t *v;
+	if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
+		unsigned at = 1;
+
+		for (unsigned slot = 0; slot < v[0] && at + 10 <= size; slot++) {
+			uint32_t card = (uint32_t)(v[at] | v[at + 1] << 8 | v[at + 2] << 16 | (uint32_t)v[at + 3] << 24);
+			uint32_t state = (uint32_t)(v[at + 4] | v[at + 5] << 8 | v[at + 6] << 16 | (uint32_t)v[at + 7] << 24);
+			unsigned n = v[at + 9];
+
+			if (at + 10 + n > size) {
+				break;
+			}
+			if (card == 2 && state == 1 && n > 0 && cellular_iccid[0] == 0) {
+				bcd_digits(v + at + 10, n, cellular_iccid, sizeof(cellular_iccid));
+				tell("mpss: uim: the SIM's ICCID is %s (physical slot %u)\n", cellular_iccid[0] ? "known" : "NOT READABLE", slot + 1);
+			}
+			at += 10 + n;
+		}
+	}
+	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 1) {
+		unsigned at = 1;
+
+		for (unsigned slot = 0; slot < v[0] && at + 1 <= size; slot++) {
+			unsigned n = v[at];
+
+			if (at + 1 + n > size) {
+				break;
+			}
+			if (n > 0 && cellular_eid[0] == 0) {
+				bcd_digits(v + at + 1, n, cellular_eid, sizeof(cellular_eid));
+				tell("mpss: uim: the eSIM's EID is %s (physical slot %u)\n", cellular_eid[0] ? "known" : "NOT READABLE", slot + 1);
+			}
+			at += 1 + n;
+		}
+	}
+	if (cellular_eid[0] == 0) {
+		tell("mpss: uim: slot status answered: %s EID\n", qmi_tlv(m, length, 0x12, &size) != NULL ? "no readable" : "no");
+	}
+}
+
 static void
 uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {
@@ -6999,6 +7411,10 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 	const uint8_t *v;
 
 	if (length < 7) {
+		return;
+	}
+	if ((m[3] | m[4] << 8) == UIM_GET_SLOT_STATUS) {
+		uim_slot_status(m, length);     /* (not dumped: it holds the ICCID and the EID) */
 		return;
 	}
 	probe_dump("uim", m, length);
@@ -7199,6 +7615,24 @@ sim_probe_open(void)
 			qrtr_lookup(nas2_port, QMI_NAS, 0, 0);
 		}
 	}
+}
+
+/* (2026-12-15) the slot status asked (the ICCID and the EID: uim_slot_status()), every 10 s until the ICCID is known, 6 times at most */
+static void
+uim_ask_slots(void)
+{
+	static uint64_t asked_at;
+	static unsigned asked;
+	uint8_t question[7] = { 0, 0x47, 0, UIM_GET_SLOT_STATUS & 0xff, UIM_GET_SLOT_STATUS >> 8, 0, 0 };
+	uint64_t now = now_us();
+
+	if (cellular_iccid[0] != 0 || asked >= 6 || uim_port == NULL || uim_port_number == 0 ||
+	    (asked_at != 0 && now - asked_at < 10000000ull)) {
+		return;
+	}
+	asked_at = now;
+	asked++;
+	(void)qrtr_send(uim_port, uim_node, uim_port_number, question, sizeof(question));
 }
 
 /* The three questions, sent; the answers come to uim_receive() and nas2_receive(). */
@@ -7861,7 +8295,6 @@ static char ims_apn[64];
 #define IMS_DCM_SERVICE         0x302
 #define IMS_RTP_SERVICE         0x28
 #define IMS_HANDLE              0x15
-#define WDS_STOP_NETWORK_INTERFACE 0x0021
 #define WDS_GET_PROFILE_SETTINGS 0x002b
 static struct hakios_qrtr_port *imsdcm_port, *imsrtp_port, *imswds_port;
 static uint32_t imswds_node, imswds_number, imswds_handle;
@@ -8018,6 +8451,11 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void 
 			return;
 		}
 		ims_wanted = true;
+		if ((cellular_mode & MODE_AIRPLANE) || cellular_mode_applied == MODE_AIRPLANE) {
+			/* (2026-12-15) opened when airplane mode is off again (cellular_mode_apply) */
+			tell("mpss: ims: not opened now: airplane mode\n");
+			return;
+		}
 		if (!ims_up && !ims_starting) {
 			ims_pdn_start();
 		}
@@ -10277,6 +10715,9 @@ step_nas(void)
 			qrtr_send(uim_port, uim_node, uim_port_number, card, sizeof(card));
 			qrtr_send(nas2_port, nas2_node, nas2_port_number, info, sizeof(info));
 		}
+		if (probed) {
+			uim_ask_slots();        /* (2026-12-15) the ICCID and the EID, while the SIM's port is open (closed below) */
+		}
 		if (nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 		}
@@ -10351,6 +10792,12 @@ nas_keep_registered(void)
 	if (!was_registered || option("modem_keep_off")) {
 		return;
 	}
+	if ((cellular_mode & MODE_AIRPLANE) || cellular_mode_applied == MODE_AIRPLANE) {
+		/* (2026-12-15) not registered because airplane mode put the modem in low power: not brought back here */
+		lost_at = 0;
+		tries = 0;
+		return;
+	}
 	if (lost_at == 0) {
 		lost_at = now;
 		return;
@@ -10394,15 +10841,111 @@ nas_keep_registered(void)
 	}
 }
 
+/*
+ * (2026-12-15) kern.hakios.cellular_mode carried out (what it asks: with its sysctl above), on this thread: DMS waits for
+ * the modem's answers, which the link's thread brings. A step the modem refuses is tried again after 5 s.
+ */
+static uint64_t mode_retry_at;
+static bool data_restart;               /* the data session to be started again (mobile data on, airplane mode off) */
+
+static bool
+cellular_mode_pending(void)
+{
+	return cellular_mode_effective(cellular_mode) != cellular_mode_applied && now_us() >= mode_retry_at;
+}
+
+static void
+cellular_mode_apply(void)
+{
+	int want = cellular_mode_effective(cellular_mode), was = cellular_mode_applied;
+
+	if (want == was) {
+		if (want != 0 && (wds_up || cellular_data)) {
+			data_session_stop("came up all the same");     /* (a session that raced the stop) */
+		}
+		if (want == 0 && data_restart) {
+			if (wds_up) {
+				data_restart = false;
+			} else {
+				wds_advance();  /* (started once registered, every WDS_RETRY_US while refused) */
+			}
+		}
+		return;
+	}
+	if (now_us() < mode_retry_at) {
+		return;
+	}
+	if (dms_port == NULL || dms_port_number == 0) {
+		if (want == MODE_AIRPLANE || was == MODE_AIRPLANE) {
+			tell("mpss: mode: DMS is not there: airplane mode %s waits\n", want == MODE_AIRPLANE ? "on" : "off");
+			mode_retry_at = now_us() + 5000000ull;
+			return;
+		}
+	}
+	if (want == MODE_AIRPLANE) {
+		data_session_stop("airplane mode");
+		tell("mpss: mode: AIRPLANE MODE ON: the modem is asked for low power (no calls, texts or data)\n");
+		if (!dms_set_mode(DMS_LOW_POWER)) {
+			tell("mpss: mode: the modem did not go to low power: tried again in 5 s\n");
+			mode_retry_at = now_us() + 5000000ull;
+			return;
+		}
+		cellular_mode_applied = MODE_AIRPLANE;
+		data_restart = false;
+		/*
+		 * IMS is gone with the radio: its connection let go as the modem's own release does (if the modem has not done it
+		 * already) -- or, asked for and not opened yet, told gone -- and its registration forgotten, so that nas_changed asks
+		 * IMS again at the next registration.
+		 */
+		sleep_ms(1000);
+		voice_ims_registered = false;
+		if (ims_up || ims_starting || imswds_handle != 0 || ims_wanted) {
+			ims_pdn_stop();
+			ims_indicate(NULL);
+		}
+		ims_wanted = false;
+		tell("mpss: mode: AIRPLANE MODE: the modem is in low power\n");
+		return;
+	}
+	if (was == MODE_AIRPLANE) {
+		tell("mpss: mode: AIRPLANE MODE OFF: the modem is asked to go online\n");
+		if (!dms_set_mode(DMS_ONLINE)) {
+			tell("mpss: mode: the modem did not go online: tried again in 5 s\n");
+			mode_retry_at = now_us() + 5000000ull;
+			return;
+		}
+		tell("mpss: mode: the modem is online again: the registration, the data session and IMS come back by themselves\n");
+	}
+	cellular_mode_applied = want;
+	if (want == MODE_DATA_OFF) {
+		data_restart = false;
+		if (was != MODE_AIRPLANE) {
+			data_session_stop("mobile data off");
+		}
+		tell("mpss: mode: MOBILE DATA OFF: no data session until it is on again (calls and texts go on)\n");
+	} else {
+		data_restart = true;
+		tell("mpss: mode: MOBILE DATA ON: the data session is started again once registered\n");
+		wds_advance();
+	}
+	if (was == MODE_AIRPLANE && ims_wanted && !ims_up && !ims_starting && !ims_given_up) {
+		ims_pdn_start();        /* (the modem asked for its IMS connection while in airplane mode) */
+	}
+}
+
 static void
 nas_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	while (nas_wanted) {
+		cellular_mode_apply();
+		dms_ask_revision();      /* (2026-12-15) for Settings' About: the firmware revision and the IMEI */
+		dms_ask_imei2();         /* (2026-12-15) for Settings' About: the second IMEI */
+		uim_ask_slots();         /* (2026-12-15) for Settings' About: the ICCID and the EID */
 		if (nas_opened && nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 			nas_keep_registered();
 		}
-		for (unsigned ms = 0; ms < 2000 && nas_wanted; ms += 100) {
+		for (unsigned ms = 0; ms < 2000 && nas_wanted && !cellular_mode_pending(); ms += 100) {
 			sleep_ms(100);
 		}
 	}
