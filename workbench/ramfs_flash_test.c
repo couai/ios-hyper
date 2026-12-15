@@ -221,6 +221,9 @@ t_mount(int *error)
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
 	rm->rm_root->rn_ino = RAMFS_ROOT_INO;
 	ramfs_hash_insert(rm, rm->rm_root);
+#ifndef RAMFS_OLD
+	ramfs_mark(rm->rm_root);                /* (as ramfs_mount) */
+#endif
 	rm->rm_root->rn_nlink = 2;
 	rm->rm_root->rn_parent = rm->rm_root;
 	rm->rm_nodes = 1;
@@ -238,6 +241,9 @@ t_create(struct ramfs_mount *rm, struct ramfs_node *dir, const char *name, enum 
 
 	node->rn_ino = rm->rm_next_ino++;
 	ramfs_hash_insert(rm, node);
+#ifndef RAMFS_OLD
+	ramfs_mark(node);                       /* (as ramfs_make, under the mount lock) */
+#endif
 	rm->rm_nodes++;
 	if (type == VDIR) {
 		node->rn_nlink = 2;

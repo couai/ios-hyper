@@ -224,7 +224,11 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 	TAILQ_INIT(&node->rn_entries);
 	TAILQ_INIT(&node->rn_xattrs);
 	lck_rw_init(&node->rn_io_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
-	ramfs_mark(node);                       /* (new: its record is the next commit's) */
+	/*
+	 * (not marked here: ramfs_make allocates before it takes the mount lock, and the changed list is the lock's --
+	 * marked there unlocked, two creations at once, or one during a commit, corrupted the list: "corrupt list around
+	 * element" in ramfs_free_pages, 2026-12-15. Whoever names the node marks it, under the lock.)
+	 */
 
 	if (vap != NULL) {
 		if (VATTR_IS_ACTIVE(vap, va_mode)) {
@@ -1038,6 +1042,7 @@ ramfs_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 	}
 	node->rn_ino = rm->rm_next_ino++;
 	ramfs_hash_insert(rm, node);
+	ramfs_mark(node);                       /* (new: its record is the next commit's; the lock is held) */
 	if (type == VDIR) {
 		node->rn_nlink = 2;
 		node->rn_parent = dir;
@@ -2328,6 +2333,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_c
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
 	rm->rm_root->rn_ino = RAMFS_ROOT_INO;
 	ramfs_hash_insert(rm, rm->rm_root);
+	ramfs_mark(rm->rm_root);                /* (nothing else runs on the mount yet) */
 	rm->rm_root->rn_nlink = 2;
 	rm->rm_root->rn_parent = rm->rm_root;
 	rm->rm_nodes = 1;
