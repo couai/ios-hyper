@@ -210,7 +210,7 @@ menu_to_hyperos(const char *why)
  * long press Esc -- taken too). Every key seen is logged (the note in boot_b).
  * Returns 1 HyperOS, 2 iOS, 3 Restart, 4 Shut Down.
  */
-#define MENU_POWER_SETTLE       50      /* (rounds of 20 ms: 1 s; owner 12-14: 1 s is enough, was 2 s) */
+#define MENU_POWER_SETTLE       25      /* (rounds of 20 ms: 0.5 s; owner 12-15: with 1 s a quick press needed a second try; 12-14: 1 s, was 2 s) */
 
 static int
 menu_wait(unsigned seconds)
@@ -246,7 +246,7 @@ menu_wait(unsigned seconds)
 				 * HyperOS by itself at every power-on (the owner: "never goes to the boot menu").
 				 */
 				if (t < MENU_POWER_SETTLE) {
-					print("ios-hyper: power in the menu's first second: the press that switched the phone on, not a choice\n");
+					print("ios-hyper: power in the menu's first half second: the press that switched the phone on, not a choice\n");
 					continue;
 				}
 				return row + 1;
@@ -579,7 +579,7 @@ cable_in(void)
 
 /*
  * (2026-12-14) Switched on by the charger: what Android's charging screen does, without one. The screen black (the panel is
- * OLED: black is off), nothing started. Power (after the 1 s the menu also waits, MENU_POWER_SETTLE): the menu. The cable
+ * OLED: black is off), nothing started. Power (after the 0.5 s the menu also waits, MENU_POWER_SETTLE): the menu. The cable
  * out, if the firmware says so (Qualcomm's ChargerEx protocol, read only), or 30 minutes with no key: the phone off again
  * (a cable still in switches it back on: dark again). Returns only for Power.
  */
