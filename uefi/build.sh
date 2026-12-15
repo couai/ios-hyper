@@ -64,6 +64,27 @@ UFS=$MU/Binaries/infiniti/QcomPkg/Drivers/UFSDxe/UFSDxe.patched.efi
 [ "$(sha1sum < "$UFS" | cut -c1-40)" = 2ce588293a38ec1cd365234b74dd0b2566c94b71 ] || die "$UFS is not the UFS driver this phone needs"
 cp "$UFS" "$MU/Platforms/Xiaomi/popsiclePkg/Binaries/UFSDxe/UFSDxe.efi"
 cp "$PHONE/uefi/popsicle.dtb" "$MU/Platforms/Xiaomi/popsiclePkg/FdtBlob/popsicle.dtb"
+
+# --- diagnosis only (never for a phone's everyday image), when the screen stays black before the boot menu:
+#   UEFI_DIAG=sec  the very first UEFI code paints the screen white, waits 10 s and restarts the phone (SiliciumPkg's
+#                  Sec.c POPSICLE_SEC_PROBE): white = the UEFI starts; black = it is never reached
+#   UEFI_DIAG=log  the UEFI's debug log drawn ON the screen (Silicium's FrameBufferSerialPortLib), 30 ms a line: its last
+#                  lines show where it stops
+DSC=$MU/Platforms/Xiaomi/popsiclePkg/popsicle.dsc
+case "${UEFI_DIAG:-}" in
+"") ;;
+sec)
+	sed -i 's|^  #\*_\*_AARCH64_CC_FLAGS = -DPOPSICLE_SEC_PROBE=1|  *_*_AARCH64_CC_FLAGS = -DPOPSICLE_SEC_PROBE=1|' "$DSC"
+	grep -q '^  \*_\*_AARCH64_CC_FLAGS = -DPOPSICLE_SEC_PROBE=1' "$DSC" || die "UEFI_DIAG=sec: the probe line is not in $DSC"
+	echo "  UEFI_DIAG=sec: white screen for 10 s, then a restart (a diagnosis build, not for everyday use)";;
+log)
+	sed -i 's#^  SerialPortLib|popsiclePkg/Library/SilentFrameBufferSerialPortLib/SilentFrameBufferSerialPortLib.inf#  SerialPortLib|SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf#' "$DSC"
+	sed -i 's#PcdFrameBufferDelay|1000 #PcdFrameBufferDelay|30000#' "$DSC"
+	grep -q 'SiliciumPkg/Library/FrameBufferSerialPortLib' "$DSC" && grep -q 'PcdFrameBufferDelay|30000' "$DSC" ||
+		die "UEFI_DIAG=log: could not switch the log onto the screen in $DSC"
+	echo "  UEFI_DIAG=log: the UEFI's log on the screen, 30 ms a line (a diagnosis build, not for everyday use)";;
+*) die "UEFI_DIAG=$UEFI_DIAG: sec or log";;
+esac
 mkdir -p "$MU/Resources/DTBs"
 cp "$PHONE/uefi/popsicle.dtb" "$MU/Resources/DTBs/popsicle.dtb"
 

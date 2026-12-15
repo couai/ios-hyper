@@ -88,7 +88,10 @@ READ_LOCK_STATUS   = TRUE
 
   # SmBios
   INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
-  INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
+  # (ios-hyper 2026-12-15) SmBiosTableDxe left out: on HyperOS 4 (OS4.0.8.0) it crashed the UEFI before the boot menu
+  # (data abort in CoreStartImage right after it failed to read a cluster speed from the changed clock/DDRInfo drivers;
+  # issue #6). Nothing in this port reads SMBIOS.
+  #INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
 
   # ACPI
   #INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
