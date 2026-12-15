@@ -6282,6 +6282,7 @@ static int cellular_data, cellular_mtu;         /* 1 once the data session is up
 static uint32_t nas_polls, nas_changes;
 static void call_probe_again(void);    /* (2026-12-15) late_registration_ims */
 static bool ims_option(void);
+static volatile bool nas_boot_done;     /* step_nas's wait for the registration is over */
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
@@ -6349,7 +6350,11 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 		 */
 		static bool was_registered;
 
-		if (state->registered && !was_registered && ims_option()) {
+		/*
+		 * (only once step_nas's own wait is over: within it, the loop sends them itself at the registration, and the same
+		 * questions twice, or before the loop has opened what they go through, are not wanted on a phone where it worked)
+		 */
+		if (state->registered && !was_registered && nas_boot_done && ims_option()) {
 			call_probe_again();
 		}
 		was_registered = state->registered;
@@ -8098,7 +8103,7 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 		 * REGISTERED"). Start Network Interface takes an APN name in TLV 0x14, as modem_apn's session does; without
 		 * a name (an old modem) profile 3 stays.
 		 */
-		uint8_t start[4 + 3 + 64];
+		uint8_t start[4 + 3 + 64 + 8];
 		unsigned at = 0;
 
 		start[at++] = 0x19; start[at++] = 1; start[at++] = 0; start[at++] = 6;      /* IPv6 */
@@ -8111,6 +8116,12 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 			start[at++] = 0x14; start[at++] = (uint8_t)n; start[at++] = 0;
 			memcpy(start + at, ims_apn, n);
 			at += n;
+			/*
+			 * (the rest of the captured request kept: no 3GPP2 profile, and call type 1, embedded -- the session is the
+			 * modem's own IMS stack's, as it was on the phones where profile 3 worked)
+			 */
+			start[at++] = 0x32; start[at++] = 1; start[at++] = 0; start[at++] = 0xff;
+			start[at++] = 0x35; start[at++] = 1; start[at++] = 0; start[at++] = 1;
 			tell("mpss: ims: IPv6 set: result %u, error %u; START to APN \"%s\"\n", result, error, ims_apn);
 		} else {
 			static const uint8_t profile[] = { 0x31, 1, 0, 3, 0x32, 1, 0, 0xff, 0x35, 1, 0, 1 };
@@ -10246,6 +10257,7 @@ step_nas(void)
 		}
 	}
 	cellular_up = nas.connected;
+	nas_boot_done = true;   /* (from here a registration's arrival sends the IMS settings itself: nas_changed) */
 	sim_probe_close();
 	if (!keep) {
 		wds_close();
