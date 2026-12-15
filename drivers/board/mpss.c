@@ -6280,6 +6280,10 @@ static int cellular_mcc, cellular_mnc;          /* (2026-11-24) the serving netw
 static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
 static uint32_t nas_polls, nas_changes;
+static void call_probe_again(void);    /* (2026-12-15) late_registration_ims */
+static bool ims_option(void);
+static volatile bool nas_boot_done;     /* step_nas's wait for the registration is over */
+static volatile bool voice_ims_registered;      /* (defined with the IMSA's code below) */
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
@@ -6337,6 +6341,25 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 	cellular_radio = state->has_signal ? state->radio_interface : 0;
 	wds_registered = state->registered;
 	wds_advance();          /* bind once, start the session once registered, retry if refused */
+	{
+		/*
+		 * (2026-12-15, late_registration_ims) IMS settings and the IMSA questions were sent only from the boot-time
+		 * step_nas loop, when the phone registered within its 90 s. On China Mobile registration can arrive minutes
+		 * after boot (weak signal: "-128 dBm, 0 bars" at 16:41, registered at 16:45 in the tester's run): the modem
+		 * never asked for the IMS data connection, "IMS settings sent" never appeared, IMS never came up and every
+		 * call ended "before the modem numbered it". Do it now, whenever the registration (re)appears.
+		 */
+		static bool was_registered;
+
+		/*
+		 * (only once step_nas's own wait is over: within it, the loop sends them itself at the registration, and the same
+		 * questions twice, or before the loop has opened what they go through, are not wanted on a phone where it worked)
+		 */
+		if (state->registered && !was_registered && nas_boot_done && !voice_ims_registered && ims_option()) {
+			call_probe_again();
+		}
+		was_registered = state->registered;
+	}
 	tell("mpss: nas: %s%s%s (%u-%u); signal %s%d dBm (%s): %u bars\n", state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
 	    state->operator_name[0] ? ", network " : "", state->operator_name, state->mcc, state->mnc,
 	    state->has_signal ? "" : "none read, ", state->has_signal ? state->dbm : 0, radio_name(state->radio_interface), state->bars);
@@ -7832,10 +7855,14 @@ static void ims_nd_claim(const uint8_t *address);   /* (12-09 ims7) */
 static void ims_nd_start(const uint8_t *address, const char *text);   /* (12-09 ims8) */
 static bool ims_nd_want;
 static uint8_t ims_nd_pending[16];
+/* (2026-12-15) the APN the modem asks for in its IMS REQ 0x20 (TLV 01: "ims" here, China Mobile too); the IMS PDN
+ * is opened to this name instead of the captured Swiss profile 3 -- on a China Mobile SIM profile 3 is CMNET. */
+static char ims_apn[64];
 #define IMS_DCM_SERVICE         0x302
 #define IMS_RTP_SERVICE         0x28
 #define IMS_HANDLE              0x15
 #define WDS_STOP_NETWORK_INTERFACE 0x0021
+#define WDS_GET_PROFILE_SETTINGS 0x002b
 static struct hakios_qrtr_port *imsdcm_port, *imsrtp_port, *imswds_port;
 static uint32_t imswds_node, imswds_number, imswds_handle;
 static uint32_t ims_client_node, ims_client_port, ims_sequence, ims_ind_txn;
@@ -7976,6 +8003,7 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void 
 		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1 && v[0] < sizeof(apn) && 1u + v[0] <= size) {
 			memcpy(apn, v + 1, v[0]);
 			apn[v[0]] = 0;
+			snprintf(ims_apn, sizeof(ims_apn), "%s", apn);
 		}
 		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
 			ims_sequence = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
@@ -8041,6 +8069,51 @@ ipv6_text(char *out, size_t n, const uint8_t *a)
 	}
 }
 
+/* two APN names alike, case left aside (APNs are case-insensitive) */
+static bool
+apn_same(const char *a, const char *b)
+{
+	for (; *a != 0 && *b != 0; a++, b++) {
+		char x = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a, y = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+
+		if (x != y) {
+			return false;
+		}
+	}
+	return *a == *b;
+}
+
+/*
+ * Start Network Interface for the IMS PDN: IPv6, and profile 3 (the captured Swiss flow) or the APN the modem asked for by
+ * name (TLV 0x14, as modem_apn's session does); the rest of the captured request is kept either way: no 3GPP2 profile, call
+ * type 1, embedded.
+ */
+static void
+ims_wds_start(bool by_apn)
+{
+	uint8_t start[4 + 3 + 64 + 8];
+	unsigned at = 0;
+
+	start[at++] = 0x19; start[at++] = 1; start[at++] = 0; start[at++] = 6;      /* IPv6 */
+	if (by_apn && ims_apn[0] != 0) {
+		size_t n = strlen(ims_apn);
+
+		if (n > 60) {
+			n = 60;
+		}
+		start[at++] = 0x14; start[at++] = (uint8_t)n; start[at++] = 0;
+		memcpy(start + at, ims_apn, n);
+		at += n;
+		tell("mpss: ims: START to APN \"%s\"\n", ims_apn);
+	} else {
+		start[at++] = 0x31; start[at++] = 1; start[at++] = 0; start[at++] = 3;
+		tell("mpss: ims: START (profile 3)\n");
+	}
+	start[at++] = 0x32; start[at++] = 1; start[at++] = 0; start[at++] = 0xff;
+	start[at++] = 0x35; start[at++] = 1; start[at++] = 0; start[at++] = 1;
+	imswds_request(WDS_START_NETWORK_INTERFACE, start, at);
+}
+
 static void
 imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {
@@ -8070,10 +8143,33 @@ imswds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
 		tell("mpss: ims: WDS bound to subscription 1: result %u, error %u\n", result, error);
 		imswds_request(WDS_SET_IP_FAMILY, family, sizeof(family));
 	} else if (message == WDS_SET_IP_FAMILY) {
-		static const uint8_t start[] = { 0x19, 1, 0, 6, 0x31, 1, 0, 3, 0x32, 1, 0, 0xff, 0x35, 1, 0, 1 };
+		/*
+		 * (2026-12-15) the modem names the APN it wants for IMS in its REQ 0x20 (TLV 01). On a China Mobile SIM profile 3
+		 * is CMNET, so the modem's IMS stack was handed the network's data PDN and never registered. But on the Swiss
+		 * SIM, where profile 3 IS the IMS profile, starting by the APN's name alone broke the calls (menu44: VoLTE call
+		 * set up, never connected). So profile 3's own APN is read first (Get Profile Settings): profile 3 is started as
+		 * before when it names the APN the modem asks for (or cannot be read), and the APN by name only when it does not.
+		 */
+		tell("mpss: ims: IPv6 set: result %u, error %u\n", result, error);
+		if (ims_apn[0] != 0) {
+			static const uint8_t which[] = { 0x01, 2, 0, 0, 3 };   /* 3GPP profile 3 */
 
-		tell("mpss: ims: IPv6 set: result %u, error %u; START (profile 3)\n", result, error);
-		imswds_request(WDS_START_NETWORK_INTERFACE, start, sizeof(start));
+			imswds_request(WDS_GET_PROFILE_SETTINGS, which, sizeof(which));
+		} else {
+			ims_wds_start(false);
+		}
+	} else if (message == WDS_GET_PROFILE_SETTINGS) {
+		char apn[64] = "";
+		bool same = true;
+
+		if (result == 0 && (v = qmi_tlv(m, length, 0x14, &size)) != NULL && size < sizeof(apn)) {
+			memcpy(apn, v, size);
+			apn[size] = 0;
+			same = apn_same(apn, ims_apn);
+		}
+		tell("mpss: ims: profile 3: result %u, error %u, APN \"%s\"; the modem asks for \"%s\": %s\n", result, error, apn,
+		    ims_apn, same ? "profile 3" : "the APN by name");
+		ims_wds_start(!same);
 	} else if (message == WDS_START_NETWORK_INTERFACE) {
 		if (result == 0 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
 			static const uint8_t ask[] = { 0x10, 4, 0, 0x18, 0xa2, 0x40, 0x01 };      /* (imsdaemon's mask) */
@@ -10200,6 +10296,7 @@ step_nas(void)
 		}
 	}
 	cellular_up = nas.connected;
+	nas_boot_done = true;   /* (from here a registration's arrival sends the IMS settings itself: nas_changed) */
 	sim_probe_close();
 	if (!keep) {
 		wds_close();
