@@ -6280,6 +6280,8 @@ static int cellular_mcc, cellular_mnc;          /* (2026-11-24) the serving netw
 static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
 static uint32_t nas_polls, nas_changes;
+static void call_probe_again(void);    /* (2026-12-15) late_registration_ims */
+static bool ims_option(void);
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
@@ -6337,6 +6339,21 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 	cellular_radio = state->has_signal ? state->radio_interface : 0;
 	wds_registered = state->registered;
 	wds_advance();          /* bind once, start the session once registered, retry if refused */
+	{
+		/*
+		 * (2026-12-15, late_registration_ims) IMS settings and the IMSA questions were sent only from the boot-time
+		 * step_nas loop, when the phone registered within its 90 s. On China Mobile registration can arrive minutes
+		 * after boot (weak signal: "-128 dBm, 0 bars" at 16:41, registered at 16:45 in the tester's run): the modem
+		 * never asked for the IMS data connection, "IMS settings sent" never appeared, IMS never came up and every
+		 * call ended "before the modem numbered it". Do it now, whenever the registration (re)appears.
+		 */
+		static bool was_registered;
+
+		if (state->registered && !was_registered && ims_option()) {
+			call_probe_again();
+		}
+		was_registered = state->registered;
+	}
 	tell("mpss: nas: %s%s%s (%u-%u); signal %s%d dBm (%s): %u bars\n", state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
 	    state->operator_name[0] ? ", network " : "", state->operator_name, state->mcc, state->mnc,
 	    state->has_signal ? "" : "none read, ", state->has_signal ? state->dbm : 0, radio_name(state->radio_interface), state->bars);
