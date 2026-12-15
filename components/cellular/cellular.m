@@ -39,6 +39,7 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #include <objc/runtime.h>
+#include <notify.h>
 
 static void
 MSHookMessageEx(Class cls, SEL sel, IMP mine, IMP *orig)
@@ -57,8 +58,13 @@ MSHookMessageEx(Class cls, SEL sel, IMP mine, IMP *orig)
 		*orig = old;
 	}
 }
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/sysctl.h>
+#include <dlfcn.h>
+#if __has_include(<ptrauth.h>)
+#include <ptrauth.h>
+#endif
 #include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
@@ -151,18 +157,85 @@ kernel_data_up(void)
 	return sysctlbyname("kern.hakios.cellular_data", &v, &n, NULL, 0) == 0 && v != 0;
 }
 
+/*
+ * (2026-12-15, a tester: airplane mode left the phone ringing, and the Cellular Data switch did not turn mobile data off --
+ * both switches were display-only) kern.hakios.cellular_mode (drivers/board/mpss.c): what iOS's switches ask of the modem,
+ * bit 0 mobile data off, bit 1 airplane mode; the kernel's modem thread carries it out (data session stopped; modem in low
+ * power). Set here by the Cellular Data switches (Settings, Control Center) and by airplane mode (RadiosPreferences, which
+ * Settings' and Control Center's airplane switches set; SpringBoard also follows iOS's own setting when it changes and when it
+ * starts, so a restart with airplane mode on stays in airplane mode). Mobile data off is not kept across a restart: the
+ * kernel starts at 0, and the phone comes up with mobile data on.
+ */
+#define MODE_DATA_OFF   1
+#define MODE_AIRPLANE   2
+
+static int
+kernel_mode(void)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+
+	return sysctlbyname("kern.hakios.cellular_mode", &v, &n, NULL, 0) == 0 ? v : 0;
+}
+
+static void
+kernel_mode_set(int bit, BOOL on, const char *why)
+{
+	int was = kernel_mode(), now = on ? (was | bit) : (was & ~bit);
+
+	if (now == was) {
+		say("%s: kern.hakios.cellular_mode stays %d", why, was);
+		return;
+	}
+	if (sysctlbyname("kern.hakios.cellular_mode", NULL, NULL, &now, sizeof(now)) != 0) {
+		say("%s: kern.hakios.cellular_mode %d -> %d NOT SET (%s)", why, was, now, strerror(errno));
+	} else {
+		say("%s: kern.hakios.cellular_mode %d -> %d (mobile data %s, airplane mode %s)", why, was, now,
+		    (now & MODE_DATA_OFF) ? "off" : "on", (now & MODE_AIRPLANE) ? "on" : "off");
+		/* (2026-12-15) the other process (Settings / SpringBoard) shows it again: Control Center's button, the status bar */
+		notify_post("com.ioshyper.cellular.mode");
+	}
+}
+
+/* when a Cellular Data switch was turned on in this process: shown on for 30 s while the kernel starts the session again */
+static CFAbsoluteTime data_on_asked;
+
+/*
+ * What the Cellular Data switches show. (2026-12-15, owner's test) the SETTING, as on an iPhone: on unless mobile data was
+ * turned off (or airplane mode is on) -- not whether the session is up yet, which made Control Center's button stay off
+ * after Settings turned mobile data back on (the session takes a few seconds, and the other process never asked again).
+ */
+static BOOL
+data_switch_on(void)
+{
+	int mode = kernel_mode();
+
+	(void)data_on_asked;
+	(void)kernel_data_up;
+	return (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0;
+}
+
+static void
+data_switch_set(BOOL on, const char *how)
+{
+	if (on) {
+		data_on_asked = CFAbsoluteTimeGetCurrent();
+	}
+	kernel_mode_set(MODE_DATA_OFF, !on, how);
+}
+
 static BOOL (*orig_data_enabled_cache)(id, SEL);
 static BOOL
 my_data_enabled_cache(id self, SEL _cmd)
 {
-	return kernel_data_up();
+	return data_switch_on();
 }
 
 static BOOL (*orig_data_enabled_list)(id, SEL);
 static BOOL
 my_data_enabled_list(id self, SEL _cmd)
 {
-	return kernel_data_up();
+	return data_switch_on();
 }
 
 /* An array of keys (strings) and dictionaries ({key: wanted value}): ours are dropped, the rest go to the original. */
@@ -247,6 +320,42 @@ should_say(struct watch *w, NSUInteger answer)
 	return first;
 }
 
+/*
+ * (2026-12-15) YES when the code at return address ra belongs to Settings' About page (AboutSettings.bundle):
+ * the stand-ins below change what that page sees only, never the Cellular pane or anything else.
+ */
+static BOOL
+from_about(void *ra)
+{
+	Dl_info info;
+
+#if __has_feature(ptrauth_calls)
+	ra = ptrauth_strip(ra, ptrauth_key_return_address);
+#endif
+	return dladdr(ra, &info) != 0 && info.dli_fname != NULL && strstr(info.dli_fname, "AboutSettings") != NULL;
+}
+
+static void hook_about_page(void);
+
+/* the phone's second, empty SIM line (slot 2), as a dual-SIM iPhone with one SIM has it: no SIM in it */
+static id
+second_context(void)
+{
+	static id ctx;
+	Class cls = objc_getClass("CTXPCServiceSubscriptionContext");
+
+	if (ctx == nil && cls != Nil && [cls respondsToSelector:@selector(contextWithSlot:)]) {
+		ctx = [((id (*)(id, SEL, long))objc_msgSend)(cls, @selector(contextWithSlot:), 2) retain];
+		if ([ctx respondsToSelector:@selector(setIsSimPresent:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, @selector(setIsSimPresent:), NO);
+		}
+		if ([ctx respondsToSelector:@selector(setIsSimGood:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, @selector(setIsSimGood:), NO);
+		}
+	}
+	return ctx;
+}
+
 static struct watch watches[] = {
 	{ "PSUIPrefsListController", "cellularDataStatusForSpecifier:", K_OBJ_ARG },
 	{ "PSUIPrefsListController", "getTetheringStatus:", K_OBJ_ARG },
@@ -311,6 +420,16 @@ w_obj(id self, SEL _cmd)
 	if (w) {
 		NSString *d = describe(r);
 		if (should_say(w, d.hash)) say("-[%s %s] -> %.300s (call %d)", w->cls, w->sel, d.UTF8String, w->calls);
+	}
+	/* the About page also sees the empty second line */
+	if (w != NULL && [r isKindOfClass:[NSArray class]] && [(NSArray *)r count] == 1 && strcmp(w->sel, "subscriptionContexts") == 0 &&
+	    from_about(__builtin_return_address(0)) && second_context() != nil) {
+		static int said;
+
+		hook_about_page();      /* the About page's class is loaded by now: its hook goes in before its SIM count */
+
+		if (said++ < 2) say("About: the empty second SIM line added to the About page's list");
+		r = [(NSArray *)r arrayByAddingObject:second_context()];
 	}
 	return r;
 }
@@ -499,6 +618,172 @@ make_subscription(void)
 	make_active_contexts();
 }
 
+/*
+ * (2026-12-15) Settings > General > About's "Carrier Lock" row: -[CoreTelephonyClient getActivationPolicyState:] answered
+ * with a CTActivationPolicyState whose carrierLock is CTActivationPolicyCarrierUnlocked ("No SIM restrictions" on an
+ * iPhone). The enum's number is not known here: each of 0..3 tried, kept the one the object's own description calls
+ * ...CarrierUnlocked. nil (not answered) when none does.
+ */
+static id
+make_policy_state(void)
+{
+	static id state;
+	static BOOL tried;
+	Class cls = objc_getClass("CTActivationPolicyState");
+
+	if (tried || cls == Nil) {
+		return state;
+	}
+	tried = YES;
+	for (long v = 0; v < 4 && state == nil; v++) {
+		id o = [[cls alloc] init];
+
+		@try {
+			[o setValue:@(v) forKey:@"carrierLock"];
+		} @catch (NSException *e) {
+			say("About: CTActivationPolicyState.carrierLock: %s", e.name.UTF8String);
+			[o release];
+			break;
+		}
+		NSString *d = [[o description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+		if ([d rangeOfString:@"CarrierUnlocked"].location != NSNotFound) {
+			say("About: Carrier Lock answered with carrierLock %ld: %.200s", v, d.UTF8String);
+			state = o;
+		} else {
+			[o release];
+		}
+	}
+	if (state == nil) {
+		say("About: no carrierLock value reads as unlocked: Carrier Lock not answered");
+	}
+	return state;
+}
+
+static NSString *about_carrier_name(void);       /* (at the end: the carrier bundle's name, or the modem's network) */
+
+/* (2026-12-15) a kern.hakios string (the IMEI, ICCID and EID: readable by Settings only), nil when empty or refused */
+static NSString *
+kernel_string(const char *name)
+{
+	char buf[256] = "";
+	size_t n = sizeof(buf) - 1;
+
+	if (sysctlbyname(name, buf, &n, NULL, 0) != 0 || buf[0] == 0) {
+		return nil;
+	}
+	buf[sizeof(buf) - 1] = 0;
+	return [NSString stringWithUTF8String:buf];
+}
+
+/*
+ * (2026-12-15) the instance variables of obj set by what their names say: IMEI, ICCID, the EID (Apple's CSN), the carrier's
+ * name, the modem firmware, the slot (1). Strings only into string variables, numbers into number ones. How many were set.
+ */
+static unsigned
+fill_by_names(id obj, NSString *imei, NSString *iccid, NSString *eid, NSString *fw)
+{
+	unsigned count = 0, set = 0;
+	Ivar *ivars = class_copyIvarList(object_getClass(obj), &count);
+
+	for (unsigned i = 0; i < count; i++) {
+		const char *raw = ivar_getName(ivars[i]), *type = ivar_getTypeEncoding(ivars[i]) ?: "";
+		NSString *key = [@(raw) hasPrefix:@"_"] ? [@(raw) substringFromIndex:1] : @(raw);
+		NSString *low = key.lowercaseString;
+		id value = nil;
+
+		if (strncmp(type, "@\"NSString\"", 11) == 0) {
+			if ([low isEqualToString:@"imei"]) value = imei;
+			else if ([low isEqualToString:@"iccid"] || [low isEqualToString:@"effectiveiccid"]) value = iccid;
+			else if ([low isEqualToString:@"csn"] || [low isEqualToString:@"displaycsn"] || [low isEqualToString:@"eid"]) value = eid;
+			else if ([low containsString:@"carriername"]) value = about_carrier_name();
+			else if ([low containsString:@"firmware"]) value = fw;
+		} else if (strchr("qQiIlL", type[0]) != NULL && type[1] == 0 && [low hasPrefix:@"slot"]) {
+			value = @1;
+		}
+		if (value != nil) {
+			@try {
+				[obj setValue:value forKey:key];
+				set++;
+			} @catch (NSException *e) {
+				say("About: %s.%s: %s", object_getClassName(obj), raw, e.name.UTF8String);
+			}
+		}
+	}
+	free(ivars);
+	return set;
+}
+
+/*
+ * (2026-12-15) About's "Available SIMs" (IMEI) and EID: -[CoreTelephonyClient sendRequest:completionHandler:] with a
+ * CTXPCMobileEquipmentInfoRequest, answered with the request's response class holding a CTMobileEquipmentInfoList of one
+ * CTMobileEquipmentInfo (slot 1). The classes are looked up by name; answered only when all of it could be made (nil: not).
+ */
+static id
+make_equipment_response(void)
+{
+	static BOOL listed;
+	Class infoC = objc_getClass("CTMobileEquipmentInfo"), listC = objc_getClass("CTMobileEquipmentInfoList");
+	Class respC = Nil;
+	NSString *imei = kernel_string("kern.hakios.cellular_imei"), *iccid = kernel_string("kern.hakios.cellular_iccid");
+	NSString *eid = kernel_string("kern.hakios.cellular_eid"), *fw = kernel_string("kern.hakios.cellular_fw");
+
+	if (!listed) {
+		listed = YES;
+		say("About: kernel values: IMEI %s, ICCID %s, EID %s, firmware %s", imei ? "known" : "NONE", iccid ? "known" : "NONE",
+		    eid ? "known" : "NONE", fw ? "known" : "NONE");
+	}
+	respC = objc_getClass("CTXPCMobileEquipmentInfoResponse");
+	if (infoC == Nil || listC == Nil || imei == nil) {
+		return nil;
+	}
+	id info = [[[infoC alloc] init] autorelease];
+	unsigned set = fill_by_names(info, imei, iccid, eid, fw);
+	id list = [[[listC alloc] init] autorelease];
+	NSMutableArray *lines = [NSMutableArray arrayWithObject:info];
+	NSString *imei2 = kernel_string("kern.hakios.cellular_imei2");
+
+	/* the second line, as on a dual-SIM iPhone: slot 2, its own IMEI, no SIM (no ICCID) */
+	if (imei2 != nil) {
+		id info2 = [[[infoC alloc] init] autorelease];
+
+		fill_by_names(info2, imei2, nil, nil, nil);
+		@try {
+			[info2 setValue:@2 forKey:@"slotId"];
+			[lines addObject:info2];
+		} @catch (NSException *e) {
+			say("About: line 2 slotId: %s", e.name.UTF8String);
+		}
+	}
+	@try {
+		[list setValue:lines forKey:@"meInfoList"];
+	} @catch (NSException *e) {
+		say("About: CTMobileEquipmentInfoList.meInfoList: %s", e.name.UTF8String);
+		return nil;
+	}
+	if (respC == Nil) {
+		static int told;
+		if (told++ == 0) say("About: no CTXPCMobileEquipmentInfoResponse: not answered (%u values set in the info)", set);
+		return nil;
+	}
+	SEL init_list = sel_registerName("initWithEquipmentInfoList:");
+	id resp = nil;
+	BOOL placed = NO;
+
+	if ([respC instancesRespondToSelector:init_list]) {
+		@try {
+			resp = [((id (*)(id, SEL, id))objc_msgSend)([respC alloc], init_list, list) autorelease];
+			placed = resp != nil && [resp respondsToSelector:sel_registerName("infoList")] &&
+			    ((id (*)(id, SEL))objc_msgSend)(resp, sel_registerName("infoList")) == list;
+		} @catch (NSException *e) {
+			say("About: -[%s initWithEquipmentInfoList:]: %s", class_getName(respC), e.name.UTF8String);
+		}
+	}
+	static int said;
+	if (said++ == 0) say("About: equipment info %s (%u values in line 1, %lu line(s))", placed ? "ANSWERED here" : "NOT answered", set,
+	    (unsigned long)lines.count);
+	return placed ? resp : nil;
+}
+
 @interface HakiosFakeCommCenter : NSProxy {
 @public
 	id real;
@@ -558,6 +843,22 @@ answer_with(NSInvocation *inv, id value, BOOL sync)
 	} else if (strcmp(name, "getSIMStatus:completion:") == 0) {
 		/* CoreTelephony's kCTSIMSupportSIMStatusReady is this very string */
 		answered = answer_with(inv, @"kCTSIMSupportSIMStatusReady", sync);
+	} else if (strcmp(name, "getActivationPolicyState:") == 0) {
+		answered = answer_with(inv, make_policy_state(), sync);
+	} else if (strcmp(name, "sendRequest:completionHandler:") == 0 && inv.methodSignature.numberOfArguments > 2) {
+		/* (2026-12-15) About's EID: which request About sends (its class and contents), the first 12 */
+		static int told;
+		__unsafe_unretained id request = nil;
+
+		[inv getArgument:&request atIndex:2];
+		if (request != nil && strcmp(object_getClassName(request), "CTXPCMobileEquipmentInfoRequest") == 0) {
+			answered = answer_with(inv, make_equipment_response(), sync);
+		}
+		if (told < 12 && !answered) {
+			told++;
+			say("CommCenter request %d: %s %.300s", told, request != nil ? object_getClassName(request) : "nil",
+			    [[request description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String ?: "");
+		}
 	}
 	@synchronized (ct_seen) {
 		NSString *key = @(name);
@@ -650,7 +951,7 @@ hook_ct(Class cls)
 	hook_one(cls, "proxyWithQueue:errorHandler:", "@32@0:8@16@?24", (IMP)my_proxy4, (IMP *)&orig_proxy4);
 }
 
-static BOOL done_tether, done_usage, done_cache, done_list, done_spec, done_detail;
+static BOOL done_tether, done_usage, done_cache, done_list, done_spec, done_detail, done_pref;
 
 /*
  * (12-01, iOS 27) the rows' state. 27 has no PSUIPrefsListController (the 16.5 hooks above never attach), and the Cellular /
@@ -696,6 +997,7 @@ say_stack(const char *what, id specifier)
 }
 
 static void (*orig_set_property)(id, SEL, id, id);
+
 static void
 my_set_property(id self, SEL _cmd, id value, id key)
 {
@@ -885,18 +1187,209 @@ static BOOL
 my_detail_enabled(id self, SEL _cmd)
 {
 	static int last = -1;
-	BOOL up = kernel_data_up();
+	BOOL up = data_switch_on();
 	if (last != up) say("+[PSCellularDataSettingsDetail isEnabled] -> %s (the kernel's data session)", up ? "YES" : "NO");
 	last = up;
 	return up;
 }
 
-/* (2.2) the pane's switch: on while the kernel's data session is up; a flip shows it again rather than switching */
-static id my_spec_enabled(id self, SEL _cmd, id specifier) { return @(kernel_data_up()); }
+/* (2026-12-15) +[PSCellularDataSettingsDetail setEnabled:]: mobile data on / off (kern.hakios.cellular_mode) */
+static void
+my_detail_set(id self, SEL _cmd, BOOL on)
+{
+	data_switch_set(on, "+[PSCellularDataSettingsDetail setEnabled:]");
+}
+
+/*
+ * (2.2) the pane's switch: on while the kernel's data session is up. (2026-12-15) a flip turns mobile data on or off
+ * (kern.hakios.cellular_mode: the kernel stops the data session or starts it again), and the switch shows it.
+ */
+static id my_spec_enabled(id self, SEL _cmd, id specifier) { return @(data_switch_on()); }
+
+/*
+ * (2026-12-15, owner's test of the airplane build) Settings' Cellular Data switch did nothing: on iOS 27 its flip no longer
+ * reaches -_setCellularDataEnabled:specifier: (hooked, never called). Every switch of a Settings pane goes through
+ * -[PSListController setPreferenceValue:specifier:] (the flip) and -readPreferenceValue: (what it shows), with the
+ * specifier's setter/getter selectors: the ones named ...CellularDataEnabled... (not the per-app ones) are answered here as
+ * Control Center's button is -- the flip turns mobile data off or on (kern.hakios.cellular_mode), and the switch shows the
+ * kernel's state, so it follows a change made in Control Center when the pane is shown again.
+ */
+static SEL
+spec_selector(id specifier, const char *name)
+{
+	Ivar iv;
+	SEL sel = NULL;
+
+	char under[32];
+
+	if (specifier == nil) {
+		return NULL;
+	}
+	snprintf(under, sizeof(under), "_%s", name);
+	if ((iv = class_getInstanceVariable(object_getClass(specifier), name)) == NULL &&
+	    (iv = class_getInstanceVariable(object_getClass(specifier), under)) == NULL) {
+		return NULL;
+	}
+	memcpy(&sel, (char *)(void *)specifier + ivar_getOffset(iv), sizeof(sel));
+	return sel;
+}
+
+static BOOL
+is_data_switch(SEL sel)
+{
+	const char *name = sel != NULL ? sel_getName(sel) : NULL;
+
+	return name != NULL && strstr(name, "CellularDataEnabled") != NULL && strstr(name, "App") == NULL &&
+	    strstr(name, "Bundle") == NULL;
+}
+
+static void (*orig_set_pref)(id, SEL, id, id);
+static void
+my_set_pref(id self, SEL _cmd, id value, id specifier)
+{
+	SEL setter = spec_selector(specifier, "setter");
+	static unsigned told;
+
+	if (told < 12) {        /* (which switch was flipped: the first few, for the log) */
+		told++;
+		say("Settings: a switch flipped: setter %s", setter != NULL ? sel_getName(setter) : "(none found)");
+	}
+	if (is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
+		BOOL on = [value boolValue];
+
+		say("Settings' Cellular Data switch (%s): %s", sel_getName(setter), on ? "on" : "off");
+		data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+		return;         /* (CoreTelephony's own setter has no CommCenter to talk to here) */
+	}
+	orig_set_pref(self, _cmd, value, specifier);
+}
+
+/*
+ * (2026-12-15, menu50) not even setPreferenceValue: saw the flip. One step lower, every switch's specifier runs
+ * -[PSSpecifier performSetterWithValue:] and -performGetter: the same test on its setter/getter there. And the cellular
+ * pane's own classes (SettingsCellularUI, loaded when the pane opens) may take the flip themselves: once the pane asks
+ * for the switch's value, every class named ...Cellular... that defines -setCellularDataEnabled:specifier:,
+ * -_setCellularDataSwitch: or -setCellularDataSwitch: is answered too.
+ */
+static void hook_cellular_classes(void);
+
+static void (*orig_perform_setter)(id, SEL, id);
+static void
+my_perform_setter(id self, SEL _cmd, id value)
+{
+	SEL setter = spec_selector(self, "setter");
+	static unsigned told;
+
+	if (told < 12) {
+		told++;
+		say("Settings: a specifier's setter ran: %s", setter != NULL ? sel_getName(setter) : "(none found)");
+	}
+	if (is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
+		BOOL on = [value boolValue];
+
+		data_switch_set(on, on ? "Settings' Cellular Data switch (performSetterWithValue:): on" :
+		    "Settings' Cellular Data switch (performSetterWithValue:): off");
+		return;
+	}
+	orig_perform_setter(self, _cmd, value);
+}
+
+static id (*orig_perform_getter)(id, SEL);
+static id
+my_perform_getter(id self, SEL _cmd)
+{
+	if (is_data_switch(spec_selector(self, "getter"))) {
+		hook_cellular_classes();
+		return @(data_switch_on());
+	}
+	return orig_perform_getter(self, _cmd);
+}
+
+static BOOL
+sender_on(id sender, BOOL *known)
+{
+	*known = YES;
+	if ([sender respondsToSelector:sel_registerName("isOn")]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(sender, sel_registerName("isOn"));
+	}
+	if ([sender respondsToSelector:@selector(boolValue)]) {
+		return [sender boolValue];
+	}
+	*known = NO;
+	return NO;
+}
+
+static void
+my_cell_set_spec(id self, SEL _cmd, id value, id specifier)
+{
+	BOOL known, on = sender_on(value, &known);
+
+	if (!known) {
+		return;
+	}
+	say("Settings: -[%s %s]: %s", class_getName(object_getClass(self)), sel_getName(_cmd), on ? "on" : "off");
+	data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+}
+
+static void
+hook_cellular_classes(void)
+{
+	static BOOL done;
+	unsigned count = 0, hooked = 0;
+	Class *classes;
+
+	if (done) {
+		return;
+	}
+	done = YES;
+	classes = objc_copyClassList(&count);
+	for (unsigned i = 0; classes != NULL && i < count; i++) {
+		const char *name = class_getName(classes[i]);
+		unsigned n = 0;
+		Method *methods;
+
+		if (name == NULL || strstr(name, "Cellular") == NULL || (methods = class_copyMethodList(classes[i], &n)) == NULL) {
+			continue;
+		}
+		for (unsigned j = 0; j < n; j++) {
+			const char *sel = sel_getName(method_getName(methods[j]));
+
+			if (strcmp(sel, "setCellularDataEnabled:specifier:") == 0) {
+				method_setImplementation(methods[j], (IMP)my_cell_set_spec);
+			} else if (strcmp(sel, "_setCellularDataSwitch:") == 0 || strcmp(sel, "setCellularDataSwitch:") == 0) {
+				/* (a setter of a switch PROPERTY takes the switch view itself, not a flip: left alone) */
+				continue;
+			} else {
+				continue;
+			}
+			hooked++;
+			say("Settings: -[%s %s] answered here", name, sel);
+		}
+		free(methods);
+	}
+	free(classes);
+	say("Settings: the cellular pane's classes looked at: %u method(s) answered here", hooked);
+}
+
+static id (*orig_read_pref)(id, SEL, id);
+static id
+my_read_pref(id self, SEL _cmd, id specifier)
+{
+	if (is_data_switch(spec_selector(specifier, "getter"))) {
+		return @(data_switch_on());
+	}
+	return orig_read_pref(self, _cmd, specifier);
+}
 static void
 my_spec_set(id self, SEL _cmd, id value, id specifier)
 {
-	say("the Cellular Data switch was flipped (%s): display-only, it shows the kernel's session again", [[value description] UTF8String]);
+	if (![value respondsToSelector:@selector(boolValue)]) {
+		say("Settings' Cellular Data switch: flipped to %s: not a yes or no, nothing changed", [[value description] UTF8String] ?: "nil");
+	} else {
+		BOOL on = [value boolValue];
+
+		data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+	}
 	id host = [self respondsToSelector:sel_registerName("hostController")] ?
 	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("hostController")) : nil;
 	if (host != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
@@ -1098,6 +1591,116 @@ my_reg_operator_name(id self, SEL _cmd, id context)
 
 static BOOL done_about;
 
+static id (*orig_sim_status)(id, SEL, id);
+static BOOL (*orig_should_show_sim)(id, SEL, id);
+
+/* the second line's SIM status: "not inserted" (CoreTelephony's own constant) */
+static id
+my_sim_status(id self, SEL _cmd, id context)
+{
+	static int said;
+	id r;
+
+	if (context != nil && context == second_context()) {
+		NSString **not_in = (NSString **)dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
+
+		r = not_in != NULL ? *not_in : @"kCTSIMSupportSIMStatusNotInserted";
+		if (said++ < 4) say("About: SIM status of the second line: %s", [r UTF8String]);
+		return r;
+	}
+	r = orig_sim_status(self, _cmd, context);
+	if (said++ < 4) say("About: SIM status of line 1: %s", r ? [[r description] UTF8String] : "nil");
+	return r;
+}
+
+static BOOL
+my_should_show_sim(id self, SEL _cmd, id context)
+{
+	static int said;
+	BOOL r = orig_should_show_sim(self, _cmd, context);
+
+	if (said++ < 8) say("About: shouldShowSIMSpecifier: for %s -> %s%s", context == second_context() ? "line 2" : "line 1",
+	    r ? "YES" : "NO", !r && context != nil ? " (answered YES)" : "");
+	return r || context != nil;
+}
+
+/* the empty second line's SIM hardware, for the About page: type 2, so its box is titled "Available SIM" */
+static id (*orig_sim_hw)(id, SEL, id, id *);
+
+static id
+my_sim_hw(id self, SEL _cmd, id context, id *error)
+{
+	static int said;
+	Class cls;
+
+	if (context != nil && context == second_context() && from_about(__builtin_return_address(0)) &&
+	    (cls = objc_getClass("CTSimHardwareInfo")) != Nil) {
+		id info = [[[cls alloc] init] autorelease];
+
+		@try {
+			[info setValue:@2 forKey:@"hardwareType"];
+		} @catch (NSException *e) {
+			if (said++ < 2) say("About: CTSimHardwareInfo.hardwareType: %s", e.name.UTF8String);
+			return orig_sim_hw(self, _cmd, context, error);
+		}
+		if (error != NULL) *error = nil;
+		if (said++ < 2) say("About: SIM hardware of the second line answered (type 2)");
+		return info;
+	}
+	return orig_sim_hw(self, _cmd, context, error);
+}
+
+/* the equipment-info cache's line count, as the About page asks it: 2 when the second IMEI is known */
+static unsigned long (*orig_me_length)(id, SEL);
+
+static unsigned long
+my_me_length(id self, SEL _cmd)
+{
+	static int said;
+	unsigned long r = orig_me_length(self, _cmd);
+	BOOL mine = r < 2 && from_about(__builtin_return_address(0)) && kernel_string("kern.hakios.cellular_imei2") != nil;
+
+	if (said++ < 6) say("About: -[%s mobileEquipmentInfoLength] -> %lu%s", object_getClassName(self), r, mine ? " (answered 2)" : "");
+	return mine ? 2 : r;
+}
+
+static void
+hook_about_page(void)
+{
+	static BOOL done_cache, done_page;
+	Class cache = objc_getClass("PSSimStatusCache"), page = objc_getClass("PSGAboutDataSource");
+
+	if (!done_cache && cache != Nil) {
+		done_cache = YES;
+		hook_one(cache, "simStatus:", "@24@0:8@16", (IMP)my_sim_status, (IMP *)&orig_sim_status);
+	}
+	static BOOL done_hw;
+	Class ctc = objc_getClass("CoreTelephonyClient");
+	if (!done_hw && ctc != Nil) {
+		done_hw = YES;
+		hook_one(ctc, "getSimHardwareInfo:error:", "@32@0:8@16^@24", (IMP)my_sim_hw, (IMP *)&orig_sim_hw);
+	}
+	if (!done_page && page != Nil) {
+		done_page = YES;
+		hook_one(page, "shouldShowSIMSpecifier:", "B24@0:8@16", (IMP)my_should_show_sim, (IMP *)&orig_should_show_sim);
+	}
+	/* whichever Settings cache class has the equipment-info line count (found by name, hooked once) */
+	static BOOL done_len;
+	static const char *const caches[] = { "PSUICoreTelephonySubscriberCache", "PSUICoreTelephonyCarrierBundleCache",
+	    "PSUICoreTelephonyRegistrationCache", "PSSimStatusCache", "PSUICoreTelephonyCallCache" };
+	for (unsigned i = 0; !done_len && i < sizeof(caches) / sizeof(caches[0]); i++) {
+		Class c = objc_getClass(caches[i]);
+		Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("mobileEquipmentInfoLength")) : NULL;
+
+		if (m != NULL && strchr("QqLl", (method_getTypeEncoding(m) ?: "@")[0]) != NULL) {
+			done_len = YES;
+			say("About: mobileEquipmentInfoLength is in %s (%s)", caches[i], method_getTypeEncoding(m) ?: "?");
+			hook_one(c, "mobileEquipmentInfoLength", method_getTypeEncoding(m) ?: "Q16@0:8", (IMP)my_me_length,
+			    (IMP *)&orig_me_length);
+		}
+	}
+}
+
 static void
 hook_about_caches(void)
 {
@@ -1138,6 +1741,7 @@ try_hooks(void)
 		hook_one(cell, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
 		hook_one(spot, "deviceSupportsPersonalHotspot", "B16@0:8", (IMP)my_supports, NULL);
 		hook_one(cell, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+		hook_one(cell, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
 	}
 	static BOOL done_force;
 	if (!done_force && objc_getClass("PSSpecifier") != Nil && objc_getClass("PSTableCell") != Nil) {
@@ -1163,13 +1767,22 @@ try_hooks(void)
 	}
 	/*
 	 * (2.2, iOS 27) the pane's Cellular Data switch is PSUICellularDataSpecifier (SettingsCellularUI): its getter
-	 * -_isCellularDataEnabled: answers the kernel's session; a flip (-_setCellularDataEnabled:specifier:) changes nothing --
-	 * display-only as on 16.5 (mobile data is the phone's only internet while Wi-Fi is parked) -- and the switch shows again.
+	 * -_isCellularDataEnabled: answers the kernel's session; a flip (-_setCellularDataEnabled:specifier:) changed nothing --
+	 * display-only as on 16.5 (mobile data was the phone's only internet while Wi-Fi was parked) -- and the switch shows
+	 * again. (2026-12-15) a flip now turns mobile data on or off: my_spec_set.
 	 */
 	if (!done_spec && (cls = objc_getClass("PSUICellularDataSpecifier")) != Nil) {
 		done_spec = YES;
 		hook_one(cls, "_isCellularDataEnabled:", "@24@0:8@16", (IMP)my_spec_enabled, NULL);
 		hook_one(cls, "_setCellularDataEnabled:specifier:", "v32@0:8@16@24", (IMP)my_spec_set, NULL);
+	}
+	if (!done_pref && (cls = objc_getClass("PSListController")) != Nil) {
+		done_pref = YES;
+		hook_one(cls, "setPreferenceValue:specifier:", "v32@0:8@16@24", (IMP)my_set_pref, (IMP *)&orig_set_pref);
+		hook_one(cls, "readPreferenceValue:", "@24@0:8@16", (IMP)my_read_pref, (IMP *)&orig_read_pref);
+		hook_one(objc_getClass("PSSpecifier"), "performSetterWithValue:", "v24@0:8@16", (IMP)my_perform_setter,
+		    (IMP *)&orig_perform_setter);
+		hook_one(objc_getClass("PSSpecifier"), "performGetter", "@16@0:8", (IMP)my_perform_getter, (IMP *)&orig_perform_getter);
 	}
 	if (!done_list && (cls = objc_getClass("PSUIPrefsListController")) != Nil) {
 		done_list = YES;
@@ -1191,6 +1804,7 @@ try_hooks(void)
 		}
 	}
 	hook_about_caches();
+	hook_about_page();
 	hook_watches();
 }
 
@@ -1200,19 +1814,25 @@ try_hooks(void)
  * "cellular-data", NO here. Answered YES, and the button shows the kernel's data session (setEnabled:, as -_updateState does
  * from CommCenter); a tap shows it again rather than switching anything (-_toggleState goes to CommCenter, which does not
  * run here, and mobile data is the phone's only internet while Wi-Fi is parked) -- display-only, as the Settings switch.
- * Nothing of the Settings stand-ins above is hooked in SpringBoard.
+ * Nothing of the Settings stand-ins above is hooked in SpringBoard. (2026-12-15: a tap now turns mobile data on or off.)
  */
 static void
 cc_show_state(id self)
 {
-	((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setEnabled:"), kernel_data_up());
+	((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setEnabled:"), data_switch_on());
 	if ([self respondsToSelector:sel_registerName("setInoperative:")]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setInoperative:"), NO);
 	}
 }
 
 static void my_cc_update_state(id self, SEL _cmd) { cc_show_state(self); }
-static BOOL my_cc_toggle_state(id self, SEL _cmd) { cc_show_state(self); return kernel_data_up(); }
+static BOOL
+my_cc_toggle_state(id self, SEL _cmd)
+{
+	data_switch_set(!data_switch_on(), "Control Center's Cellular Data button");      /* (2026-12-15: no longer display-only) */
+	cc_show_state(self);
+	return data_switch_on();
+}
 
 static BOOL done_cc;
 
@@ -1220,11 +1840,12 @@ static BOOL done_cc;
  * 2.0 (2026-11-23, iOS 27): Control Center's cellular button is a module of its own, CCUICellularDataModuleViewController
  * (ControlCenterUI): +isSupported, -updateStateAnimated:, -buttonTapped:forEvent: and the control template's primary action.
  * Same deal as 1.5: supported, it shows the kernel's data session (selected = up), and a tap shows it again (display-only).
+ * (2026-12-15) a tap now turns mobile data on or off (cc27_toggle, below: kern.hakios.cellular_mode).
  */
 static void
 cc27_show_state(id self)
 {
-	BOOL up = kernel_data_up();
+	BOOL up = data_switch_on();
 
 	/* (2.1) never greyed: enabled (the grey was the module's own enabled state, from CommCenter), selected = data up */
 	if ([self respondsToSelector:sel_registerName("setEnabled:")]) {
@@ -1258,7 +1879,7 @@ cc27_set_view(id view, BOOL up)
 static void
 cc27_show_all(id self)
 {
-	BOOL up = kernel_data_up();
+	BOOL up = data_switch_on();
 	static int said_views;
 
 	cc27_show_state(self);
@@ -1287,15 +1908,15 @@ static void
 my_set_button_view(id self, SEL _cmd, id view)
 {
 	orig_set_button_view(self, _cmd, view);
-	cc27_set_view(view, kernel_data_up());
+	cc27_set_view(view, data_switch_on());
 	say("control center: the platter's round button handed over (%s): enabled, selected %d", view ? object_getClassName(view) : "nil",
-	    kernel_data_up());
+	    data_switch_on());
 }
 static void
 my_set_template_view(id self, SEL _cmd, id view)
 {
 	orig_set_template_view(self, _cmd, view);
-	cc27_set_view(view, kernel_data_up());
+	cc27_set_view(view, data_switch_on());
 }
 
 static void (*orig_cc27_update)(id, SEL, BOOL);
@@ -1307,19 +1928,26 @@ static void (*orig_cc27_private_update)(id, SEL, BOOL);
  * "not capable" its own way; its values come from CoreTelephony on a serial queue (_updateStateAnimated:'s block), which
  * answers "not capable" without CommCenter -- after 2.1-2.5 had set the views. Now that method gets capable 1, enabled =
  * the kernel's data session, airplane 0, and is also called directly at every update (no wait for CoreTelephony).
+ * (2026-12-15) airplane = airplane mode as the kernel was told it (kern.hakios.cellular_mode), no longer always 0.
  */
+static unsigned char
+cc27_airplane(void)
+{
+	return (kernel_mode() & MODE_AIRPLANE) ? 1 : 0;
+}
+
 static void (*orig_cc27_apply)(id, SEL, unsigned char, unsigned char, unsigned char, BOOL);
 static void
 my_cc27_apply(id self, SEL _cmd, unsigned char capable, unsigned char enabled, unsigned char airplane, BOOL animated)
 {
 	static int said_apply;
-	unsigned char up = kernel_data_up() ? 1 : 0;
+	unsigned char up = data_switch_on() ? 1 : 0, ours = cc27_airplane();
 
 	if (said_apply++ < 6) {
-		say("control center: state from iOS capable %d enabled %d airplane %d -> ours capable 1 enabled %d airplane 0",
-		    capable, enabled, airplane, up);
+		say("control center: state from iOS capable %d enabled %d airplane %d -> ours capable 1 enabled %d airplane %d",
+		    capable, enabled, airplane, up, ours);
 	}
-	orig_cc27_apply(self, _cmd, 1, up, 0, animated);
+	orig_cc27_apply(self, _cmd, 1, up, ours, animated);
 }
 
 /*
@@ -1366,7 +1994,7 @@ cc27_apply_now(id self, BOOL animated)
 
 	if (orig_cc27_apply != NULL && [self respondsToSelector:apply]) {
 		((void (*)(id, SEL, unsigned char, unsigned char, unsigned char, BOOL))objc_msgSend)(self, apply, 1,
-		    kernel_data_up() ? 1 : 0, 0, animated);
+		    data_switch_on() ? 1 : 0, cc27_airplane(), animated);
 	}
 	if (orig_cc27_glyph != NULL && [self respondsToSelector:glyphs]) {
 		((void (*)(id, SEL, id))objc_msgSend)(self, glyphs, nil);      /* (our glyph above ignores the strength) */
@@ -1374,10 +2002,141 @@ cc27_apply_now(id self, BOOL animated)
 }
 
 static BOOL ret_no(id self, SEL _cmd) { return NO; }
-static BOOL my_cc27_toggle(id self, SEL _cmd) { cc27_show_all(self); return kernel_data_up(); }
+
+/*
+ * (2026-12-15) a tap on the button turns mobile data on or off. Each way in (the module's toggle, the round button, the
+ * expanded tile and its glyph) comes here; one tap may come by two of them, so a second within half a second is not a
+ * second toggle.
+ */
+static void
+cc27_toggle(id self, const char *how)
+{
+	static CFAbsoluteTime last;
+	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+	if (now - last >= 0.5) {
+		last = now;
+		data_switch_set(!data_switch_on(), how);
+	}
+	cc27_apply_now(self, YES);
+	cc27_show_all(self);
+}
+
+/*
+ * (2026-12-15, owner's test) a change made in Settings: Control Center's button showed the old state and the status bar kept
+ * "LTE". SpringBoard keeps the last cellular module it drew (weakly) and, on com.ioshyper.cellular.mode, draws it again and
+ * publishes the status bar's cellular entry again; the entry's network type is hidden (type 0) while mobile data is off,
+ * as an iPhone shows it (bars and carrier stay: calls and texts go on).
+ */
+static id cc27_last_weak;
+static void cc27_remember(id vc) { objc_storeWeak(&cc27_last_weak, vc); }
+
+typedef id (*cell_entry_fn)(Class, SEL, long long, id, id, id, BOOL, BOOL, BOOL, BOOL, BOOL, long long, BOOL, long long,
+    long long, BOOL);
+static cell_entry_fn orig_cell_entry;
+static SEL cell_entry_sel;
+
+static id
+my_cell_entry(Class cls, SEL _cmd, long long type, id string, id crossfade, id badge, BOOL wifi_calling, BOOL forwarding,
+    BOOL sos_disabled, BOOL sos, BOOL bootstrap, long long status, BOOL low_data, long long raw, long long display,
+    BOOL display_raw)
+{
+	if (!data_switch_on()) {
+		type = 0;       /* (no network type while mobile data is off) */
+	}
+	return orig_cell_entry(cls, _cmd, type, string, crossfade, badge, wifi_calling, forwarding, sos_disabled, sos, bootstrap,
+	    status, low_data, raw, display, display_raw);
+}
+
+static void
+hook_cell_entry(void)
+{
+	Class cls = objc_getClass("STStatusBarDataCellularEntry");
+	Method m;
+
+	if (orig_cell_entry != NULL || cls == Nil) {
+		return;
+	}
+	cell_entry_sel = sel_registerName("entryWithType:stringValue:crossfadeStringValue:badgeStringValue:wifiCalling:"
+	    "callForwarding:showsSOSWhenDisabled:sosAvailable:isBootstrapCellular:status:lowDataMode:rawValue:displayValue:"
+	    "displayRawValue:");
+	if ((m = class_getClassMethod(cls, cell_entry_sel)) == NULL) {
+		say("status bar: +[STStatusBarDataCellularEntry entryWithType:...] missing: the network type stays shown");
+		return;
+	}
+	orig_cell_entry = (cell_entry_fn)method_setImplementation(m, (IMP)my_cell_entry);
+	say("status bar: +[STStatusBarDataCellularEntry entryWithType:...] hooked (no network type while mobile data is off)");
+}
+
+/* the status bar's cellular entry published again now (as components/statusbar/sb_cellular.c does every 5 s on a change) */
+static void
+statusbar_republish(void)
+{
+	static id publisher;
+	Class pub_cls = objc_getClass("STStatusBarOverridesStatusDomainPublisher");
+	Class entry_cls = objc_getClass("STStatusBarDataCellularEntry");
+	char op[128] = "";
+	size_t n = sizeof(op) - 1;
+	int registered = 0, bars = 0, radio = 0, dbm = 0, up = 0;
+	size_t k = sizeof(int);
+
+	if (pub_cls == Nil || entry_cls == Nil || orig_cell_entry == NULL) {
+		return;
+	}
+	sysctlbyname("kern.hakios.cellular_up", &up, &k, NULL, 0);
+	if (!up) {
+		return;
+	}
+	k = sizeof(int); sysctlbyname("kern.hakios.cellular_registered", &registered, &k, NULL, 0);
+	k = sizeof(int); sysctlbyname("kern.hakios.cellular_bars", &bars, &k, NULL, 0);
+	k = sizeof(int); sysctlbyname("kern.hakios.cellular_radio", &radio, &k, NULL, 0);
+	k = sizeof(int); sysctlbyname("kern.hakios.cellular_dbm", &dbm, &k, NULL, 0);
+	sysctlbyname("kern.hakios.cellular_operator", op, &n, NULL, 0);
+	long long type = radio == 12 ? 10 : radio == 8 ? 6 : radio == 5 ? 4 : radio == 4 ? 3 : 6;
+	bars = bars < 0 ? 0 : bars > 4 ? 4 : bars;
+	if (publisher == nil) {
+		publisher = [[pub_cls alloc] init];
+		if (publisher == nil) {
+			return;
+		}
+	}
+	NSString *name = registered && op[0] != 0 ? [NSString stringWithUTF8String:op] : nil;
+	id entry = my_cell_entry(entry_cls, cell_entry_sel, type, name, nil, nil, NO, NO, NO, NO, NO, registered ? 5 : 3, NO,
+	    (long long)dbm, (long long)bars, NO);
+	if (entry == nil) {
+		return;
+	}
+	[entry retain];
+	id update = [[^(id data) {
+		SEL set = sel_registerName("setEntry:forKey:");
+
+		if (data != nil && [data respondsToSelector:set]) {
+			((void (*)(id, SEL, id, id))objc_msgSend)(data, set, entry, @"cellularEntry");
+		}
+		[entry release];
+	} copy] autorelease];
+	((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), update);
+	say("status bar: cellular entry published again (network type %s)", data_switch_on() ? "shown" : "hidden");
+}
+
+static void
+cellular_mode_changed(void)
+{
+	id vc = objc_loadWeak(&cc27_last_weak);
+
+	hook_cell_entry();
+	if (vc != nil) {
+		cc27_apply_now(vc, YES);
+		cc27_show_all(vc);
+	}
+	statusbar_republish();
+}
+
+static BOOL my_cc27_toggle(id self, SEL _cmd) { cc27_toggle(self, "Control Center: _toggleState"); return data_switch_on(); }
 static void
 my_cc27_update(id self, SEL _cmd, BOOL animated)
 {
+	cc27_remember(self);
 	if (orig_cc27_update != NULL) {
 		orig_cc27_update(self, _cmd, animated);
 	}
@@ -1387,14 +2146,17 @@ my_cc27_update(id self, SEL _cmd, BOOL animated)
 static void
 my_cc27_private_update(id self, SEL _cmd, BOOL animated)
 {
+	cc27_remember(self);
 	if (orig_cc27_private_update != NULL) {
 		orig_cc27_private_update(self, _cmd, animated);
 	}
 	cc27_apply_now(self, animated);
 	cc27_show_all(self);
 }
-static void my_cc27_tapped(id self, SEL _cmd, id button, id event) { cc27_apply_now(self, YES); cc27_show_all(self); }
-static void my_cc27_primary(id self, SEL _cmd, id view) { cc27_apply_now(self, YES); cc27_show_all(self); }
+static void my_cc27_tapped(id self, SEL _cmd, id button, id event) { cc27_toggle(self, "Control Center: button tapped"); }
+static void my_cc27_primary(id self, SEL _cmd, id view) { cc27_toggle(self, "Control Center: primary action"); }
+static void my_cc27_glyph_action(id self, SEL _cmd, id view) { cc27_toggle(self, "Control Center: glyph action"); }
+static void my_cc27_round_tapped(id self, SEL _cmd) { cc27_toggle(self, "Control Center: round button tapped"); }
 
 static void
 try_cc_hooks(void)
@@ -1422,6 +2184,9 @@ try_cc_hooks(void)
 		hook_one(cls, "_toggleState", "B16@0:8", (IMP)my_cc27_toggle, NULL);
 		hook_one(cls, "buttonTapped:forEvent:", "v32@0:8@16@24", (IMP)my_cc27_tapped, NULL);
 		hook_one(cls, "performPrimaryActionForControlTemplateView:", "v24@0:8@16", (IMP)my_cc27_primary, NULL);
+		/* (2026-12-15) the other two ways a tap comes in (24A437 has both): turned into the same toggle */
+		hook_one(cls, "performGlyphButtonActionForControlTemplateView:", "v24@0:8@16", (IMP)my_cc27_glyph_action, NULL);
+		hook_one(cls, "_buttonViewForCollapsedConnectivityModuleTapped", "v16@0:8", (IMP)my_cc27_round_tapped, NULL);
 		return;
 	}
 	if ((cls = objc_getClass("CCUIConnectivityCellularDataViewController")) == Nil) {     /* iOS 16 */
@@ -1433,11 +2198,107 @@ try_cc_hooks(void)
 	hook_one(cls, "_toggleState", "B16@0:8", (IMP)my_cc_toggle_state, NULL);
 }
 
+/*
+ * (2026-12-15) Airplane mode to the modem (kern.hakios.cellular_mode bit 1). Settings' and Control Center's airplane switches
+ * set it through -[RadiosPreferences setAirplaneMode:] (AppSupport): hooked in both processes, the kernel told after iOS has
+ * kept it. In SpringBoard also -[SBAirplaneModeController airplaneModeChanged] (RadiosPreferences' delegate: any change, by
+ * any process -- Siri, Shortcuts), and once at its start: iOS's own setting read anew and the kernel told, so a restart
+ * with airplane mode on comes up in airplane mode.
+ */
+static int
+ios_airplane(void)
+{
+	Class cls = objc_getClass("RadiosPreferences");
+	SEL get = sel_registerName("airplaneMode");
+	id prefs;
+	BOOL on;
+
+	if (cls == Nil || ![cls instancesRespondToSelector:get]) {
+		return -1;
+	}
+	prefs = [[cls alloc] init];
+	if (prefs == nil) {
+		return -1;
+	}
+	on = ((BOOL (*)(id, SEL))objc_msgSend)(prefs, get);
+	[prefs release];
+	return on ? 1 : 0;
+}
+
+static void
+airplane_follow_ios(const char *why)
+{
+	int on = ios_airplane();
+
+	if (on < 0) {
+		say("%s: RadiosPreferences not there: airplane mode not read", why);
+		return;
+	}
+	kernel_mode_set(MODE_AIRPLANE, on == 1, why);
+}
+
+static void (*orig_set_airplane)(id, SEL, BOOL);
+static void
+my_set_airplane(id self, SEL _cmd, BOOL on)
+{
+	orig_set_airplane(self, _cmd, on);
+	kernel_mode_set(MODE_AIRPLANE, on, on ? "airplane mode on (setAirplaneMode:)" : "airplane mode off (setAirplaneMode:)");
+}
+
+static void (*orig_set_airplane_nm)(id, SEL, BOOL);
+static void
+my_set_airplane_nm(id self, SEL _cmd, BOOL on)
+{
+	orig_set_airplane_nm(self, _cmd, on);
+	kernel_mode_set(MODE_AIRPLANE, on, on ? "airplane mode on (setAirplaneModeWithoutMirroring:)" :
+	    "airplane mode off (setAirplaneModeWithoutMirroring:)");
+}
+
+static void (*orig_sb_airplane_changed)(id, SEL);
+static void
+my_sb_airplane_changed(id self, SEL _cmd)
+{
+	orig_sb_airplane_changed(self, _cmd);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			airplane_follow_ios("airplane mode changed (SpringBoard)");
+		}
+	});
+}
+
+/* a BOOL setter hooked whether the runtime spells its BOOL B or c */
+static void
+hook_bool_setter(Class cls, const char *name, IMP mine, IMP *orig)
+{
+	Method m = class_getInstanceMethod(cls, sel_registerName(name));
+	const char *types = m ? method_getTypeEncoding(m) : NULL;
+
+	hook_one(cls, name, types != NULL && strcmp(types, "v20@0:8c16") == 0 ? "v20@0:8c16" : "v20@0:8B16", mine, orig);
+}
+
+static void
+try_airplane_hooks(void)
+{
+	static BOOL done_radios, done_sb;
+	Class cls;
+
+	if (!done_radios && (cls = objc_getClass("RadiosPreferences")) != Nil) {
+		done_radios = YES;
+		hook_bool_setter(cls, "setAirplaneMode:", (IMP)my_set_airplane, (IMP *)&orig_set_airplane);
+		hook_bool_setter(cls, "setAirplaneModeWithoutMirroring:", (IMP)my_set_airplane_nm, (IMP *)&orig_set_airplane_nm);
+	}
+	if (!done_sb && strcmp(getprogname(), "SpringBoard") == 0 && (cls = objc_getClass("SBAirplaneModeController")) != Nil) {
+		done_sb = YES;
+		hook_one(cls, "airplaneModeChanged", "v16@0:8", (IMP)my_sb_airplane_changed, (IMP *)&orig_sb_airplane_changed);
+	}
+}
+
 static BOOL in_springboard;
 
 static void
 image_added(const struct mach_header *mh, intptr_t slide)
 {
+	try_airplane_hooks();
 	if (in_springboard) {
 		try_cc_hooks();
 	} else {
@@ -1509,8 +2370,30 @@ hakios_cellular_init(void)
 	in_springboard = strcmp(getprogname(), "SpringBoard") == 0;
 	if (in_springboard) {
 		try_cc_hooks();
+		try_airplane_hooks();
 		_dyld_register_func_for_add_image(image_added);
 		say("built in (libhakios-cellular) in SpringBoard (Control Center's cellular button %s)", done_cc ? "hooked" : "later");
+		{
+			/* (2026-12-15) a change of mobile data / airplane mode made in Settings: Control Center and the status bar follow */
+			int token;
+
+			notify_register_dispatch("com.ioshyper.cellular.mode", &token, dispatch_get_main_queue(), ^(int t) {
+				@autoreleasepool {
+					cellular_mode_changed();
+				}
+			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				@autoreleasepool {
+					hook_cell_entry();
+				}
+			});
+		}
+		/* (2026-12-15) airplane mode as iOS kept it, to the kernel (a restart with it on stays in airplane mode) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			@autoreleasepool {
+				airplane_follow_ios("SpringBoard started");
+			}
+		});
 		return;
 	}
 	/* owned (no ARC here): they live as long as the process */
@@ -1520,6 +2403,7 @@ hakios_cellular_init(void)
 	/* (the carrier bundle looked up from the start: About's first question comes early) */
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool { find_carrier_bundle(); } });
 	try_hooks();
+	try_airplane_hooks();
 	_dyld_register_func_for_add_image(image_added);
 	say("built in (libhakios-cellular) in %s (capabilities %s)", getprogname(), done_caps ? "hooked" : "later");
 	/* (12-01) the Cellular / Personal Hotspot rows, described when they change and kept usable -- Settings only */
@@ -1564,10 +2448,18 @@ hk_ct_data_settings(void *conn, uint8_t *a, uint8_t *b, uint8_t *c)
 		hk_ct_said("data settings", r, "CommCenter's own answer");
 		return r;
 	}
+	/*
+	 * (2026-12-15) b = mobile data on, c = airplane mode (Settings' snapshot, Preferences +0x3b27c..0x3b2e8: byte 4
+	 * cellularDataEnabled from b, byte 0 airplaneModeEnabled from c): from kern.hakios.cellular_mode, no longer fixed at 1 / 0
+	 */
+	int mode = kernel_mode();
+	uint8_t on = (mode & MODE_DATA_OFF) ? 0 : 1, airplane = (mode & MODE_AIRPLANE) ? 1 : 0;
+
 	if (a != NULL) *a = 1;
-	if (b != NULL) *b = 1;
-	if (c != NULL) *c = 0;
-	hk_ct_said("data settings", r, "answered here (1 1 0)");
+	if (b != NULL) *b = on;
+	if (c != NULL) *c = airplane;
+	hk_ct_said("data settings", r, on && !airplane ? "answered here (1 1 0)" : !on && !airplane ? "answered here (1 0 0)" :
+	    on ? "answered here (1 1 1)" : "answered here (1 0 1)");
 	return (hk_ct_error_t){ 0, 0 };
 }
 
@@ -1631,9 +2523,148 @@ hk_netrb_state(void *client, uint32_t *state, uint32_t *detail)
 	return r;
 }
 
+/*
+ * (2026-12-15) About's "Modem Firmware" row is MobileGestalt's BasebandFirmwareVersion: nil here (no baseband daemon). When
+ * the real answer is nil, the modem's own revision instead (kern.hakios.cellular_fw, read by the kernel from the modem).
+ * Asked by name or by its hidden key, base64(MD5("MGCopyAnswer" + name))[:22].
+ */
+extern CFTypeRef MGCopyAnswer(CFStringRef, CFDictionaryRef) __attribute__((weak_import));
+extern CFTypeRef MGCopyAnswerWithError(CFStringRef, CFDictionaryRef, int *) __attribute__((weak_import));
+
+static CFTypeRef
+hk_mg_firmware(CFStringRef question)
+{
+	static int told;
+	char fw[256] = "";
+	size_t n = sizeof(fw) - 1;
+
+	if (question == NULL || (CFStringCompare(question, CFSTR("BasebandFirmwareVersion"), 0) != kCFCompareEqualTo &&
+	    CFStringCompare(question, CFSTR("PQzmRjKVMistuIVsqs6QXA"), 0) != kCFCompareEqualTo)) {
+		return NULL;
+	}
+	if (sysctlbyname("kern.hakios.cellular_fw", fw, &n, NULL, 0) != 0 || fw[0] == 0) {
+		if (told++ < 3) say("About: Modem Firmware asked, the modem's revision not known yet");
+		return NULL;
+	}
+	if (told++ < 3) say("About: Modem Firmware answered here: %s", fw);
+	return CFStringCreateWithCString(kCFAllocatorDefault, fw, kCFStringEncodingUTF8);
+}
+
+/* the modem's revision as About shows it: its last part ("MPSS.DE.9.0-01805.10") when there is one */
+static CFStringRef
+hk_fw_short(void)
+{
+	char fw[256] = "";
+	size_t n = sizeof(fw) - 1;
+	const char *last;
+
+	if (sysctlbyname("kern.hakios.cellular_fw", fw, &n, NULL, 0) != 0 || fw[0] == 0) {
+		return NULL;
+	}
+	last = strrchr(fw, ':');
+	if (last != NULL && strncmp(last + 1, "MPSS", 4) == 0) {
+		return CFStringCreateWithCString(kCFAllocatorDefault, last + 1, kCFStringEncodingUTF8);
+	}
+	return CFStringCreateWithCString(kCFAllocatorDefault, fw, kCFStringEncodingUTF8);
+}
+
+/*
+ * About's "Modem Firmware" is _CTServerConnectionCopyFirmwareVersion (AboutSettings looks it up by name): CommCenter's
+ * answer first; when it errs or gives nothing, the modem's own revision (short form)
+ */
+extern hk_ct_error_t _CTServerConnectionCopyFirmwareVersion(void *, CFStringRef *) __attribute__((weak_import));
+
+static hk_ct_error_t
+hk_ct_firmware(void *conn, CFStringRef *version)
+{
+	static int told;
+	hk_ct_error_t r = _CTServerConnectionCopyFirmwareVersion(conn, version);
+	CFStringRef mine;
+
+	if (r.domain == 0 && version != NULL && *version != NULL && CFStringGetLength(*version) > 0) {
+		if (told++ < 2) say("About: Modem Firmware: CommCenter's own answer");
+		return r;
+	}
+	if (version == NULL || (mine = hk_fw_short()) == NULL) {
+		if (told++ < 2) say("About: Modem Firmware asked (err %d/%d): the modem's revision not known", r.domain, r.error);
+		return r;
+	}
+	if (*version != NULL) CFRelease(*version);
+	*version = mine;
+	if (told++ < 2) say("About: Modem Firmware answered here (CommCenter err %d/%d)", r.domain, r.error);
+	return (hk_ct_error_t){ 0, 0 };
+}
+
+/* an empty string counts as no answer (BasebandFirmwareVersion may be "" with no baseband daemon) */
+static CFTypeRef
+hk_mg_or_firmware(CFTypeRef r, CFStringRef question)
+{
+	if (r != NULL && CFGetTypeID(r) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)r) == 0) {
+		CFTypeRef mine = hk_mg_firmware(question);
+
+		if (mine != NULL) {
+			CFRelease(r);
+			return mine;
+		}
+	}
+	return r;
+}
+
+static CFTypeRef
+hk_mg_copy_answer(CFStringRef question, CFDictionaryRef options)
+{
+	CFTypeRef r = MGCopyAnswer(question, options);
+
+	if (r == NULL) r = hk_mg_firmware(question);
+	return hk_mg_or_firmware(r, question);
+}
+
+static CFTypeRef
+hk_mg_copy_answer_err(CFStringRef question, CFDictionaryRef options, int *error)
+{
+	CFTypeRef r = MGCopyAnswerWithError(question, options, error);
+
+	if (r == NULL && (r = hk_mg_firmware(question)) != NULL && error != NULL) {
+		*error = 0;
+	}
+	return hk_mg_or_firmware(r, question);
+}
+
+/*
+ * About adds its SEID row when MobileGestalt says the phone has a
+ * secure element (Apple Pay's chip). Answered YES for the About page's own question only: no number is made up (the row's
+ * detail page asks the NFC daemon, which is not here, and stays empty), and nothing else (Wallet) is told there is one.
+ */
+extern bool MGGetBoolAnswer(CFStringRef) __attribute__((weak_import));
+
+static bool
+hk_mg_bool(CFStringRef question)
+{
+	bool r = MGGetBoolAnswer(question);
+
+	if (!r && question != NULL && CFEqual(question, CFSTR("SecureElement")) && from_about(__builtin_return_address(0))) {
+		static int said;
+
+		if (said++ < 2) say("About: SecureElement answered YES for the About page (the SEID row)");
+		return true;
+	}
+	return r;
+}
+
 __attribute__((used)) static struct { const void *replacement, *replacee; } hk_ct_interpose[] __attribute__((section("__DATA,__interpose"))) = {
 	{ (const void *)hk_ct_data_settings, (const void *)_CTServerConnectionGetCellularDataSettings },
 	{ (const void *)hk_ct_radio_dead, (const void *)_CTServerConnectionGetRadioModuleIsDead },
 	{ (const void *)hk_ct_sim_required, (const void *)_CTServerConnectionIsUserIdentityModuleRequired },
 	{ (const void *)hk_netrb_state, (const void *)_NETRBClientGetGlobalServiceState },
+	{ (const void *)hk_ct_firmware, (const void *)_CTServerConnectionCopyFirmwareVersion },
+	{ (const void *)hk_mg_bool, (const void *)MGGetBoolAnswer },
+	{ (const void *)hk_mg_copy_answer, (const void *)MGCopyAnswer },
+	{ (const void *)hk_mg_copy_answer_err, (const void *)MGCopyAnswerWithError },
 };
+
+/* (2026-12-15) the carrier name for Abouts equipment info: as the About pages own carrier row */
+static NSString *
+about_carrier_name(void)
+{
+	return bundle_carrier_name ?: modem_operator();
+}
