@@ -56,7 +56,7 @@ Each item has been checked on the developer's phone.
 | Rear display | The second screen on the back: now playing (music), timer, clock, charging; a Control Center button (tap: on/off, hold: brightness); touch gestures on the rear screen. Mirroring the main screen to it for games is there, off by default (`rear_mirror=2`) |
 | Graphics | The Adreno 840 through Mesa's Turnip (Vulkan): iOS's interface and apps draw with Metal; OpenGL ES apps and games through Mesa's zink |
 | Wi-Fi | The phone's WCN7880 through Linux's ath12k driver and UniXNU's Peach core: joins saved networks by itself after a reset of the Wi-Fi chip |
-| Bluetooth | Pairing; Mirroring; Audio to headphones and speakers |
+| Bluetooth | Pairing; Mirroring; Audio to headphones and speakers; Keyboard and controller support |
 | Calls | VoLTE: incoming and outgoing calls, answer, hang up, speakerphone |
 | Cellular | Mobile data (5G/LTE); Sending and receiving SMS through Messages; Cellular and Personal Hotspot rows in Settings |
 | Sound | Speakers both work; Microphone is functional |
@@ -89,7 +89,7 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 
 - Siri and Apple Intelligence.
 - USB to a computer while iOS runs.
-- The battery percentage is an estimate from the battery's voltage (charging and the cable are shown correctly).
+- The battery percentage is an estimate from the battery's voltage.
 - Pedometer (step counting), NFC reader.
 - AirDrop, CarPlay, Touch ID
 - Dual SIM support
