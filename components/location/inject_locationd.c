@@ -688,8 +688,11 @@ catch_crashes(void)
  * its stack is drained as an item (signal 11 at pc 0x200 or 0, signal 5 or 10: 1 to 6 times a boot, owner's and
  * tester's phones). Why the shared queue loses a waiter under this kernel is NOT known; without it there is no queue
  * that many silos' waiters share.
- * Cohorts only save threads. Silos in one cohort can never dispatch_sync to each other (it would wait for itself), and
- * -[CLDispatchSilo intendToSync] wants every sync to go to a lower cohort, so separate queues add no cycle of waits.
+ * Cohorts only save threads, and silos in one cohort can never dispatch_sync to each other (it would wait for itself).
+ * With them goes what makes them, the feature CoreLocation/CLAutoCohort: -[CLDispatchSilo intendToSync] wants every sync
+ * to go to a lower cohort, and when one does not it writes the pair down and ends locationd (_Exit) for a better map at
+ * the next start. Left on without cohorts, every first sync ended it: 78 starts in one boot, every ~3 s, Maps killed by
+ * the watchdog (test boot, 2026-12-16). +[CLAutoCohortUtilities autoCohortingEnabled] says no, and that check is skipped.
  */
 static id
 no_cohorts(Class self, SEL sel)
@@ -699,18 +702,40 @@ no_cohorts(Class self, SEL sel)
 	return nil;             /* (read only for its NameToCohortMap: nil's is nil, as for a name that has no cohort) */
 }
 
+static bool
+no_auto_cohorts(Class self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return false;
+}
+
+static Method
+class_method(const char *class, const char *selector, const char *types)
+{
+	Class c = objc_getClass(class);
+	Method method = c != Nil ? class_getClassMethod(c, sel_registerName(selector)) : NULL;
+	const char *has = method != NULL ? method_getTypeEncoding(method) : NULL;
+
+	if (has != NULL && strcmp(has, types) == 0) {
+		return method;
+	}
+	say("locationd: +[%s %s] is %s: the silos keep their shared queues\n", class, selector, has == NULL ? "not there" : has);
+	return NULL;
+}
+
 static void
 separate_silos(void)
 {
-	Class silo = objc_getClass("CLSilo");
-	Method method = silo != Nil ? class_getClassMethod(silo, sel_registerName("globalConfiguration")) : NULL;
-	const char *types = method != NULL ? method_getTypeEncoding(method) : NULL;
+	/* both or neither: without the second, the first ends locationd at its first sync */
+	Method configuration = class_method("CLSilo", "globalConfiguration", "@16@0:8");
+	Method automatic = class_method("CLAutoCohortUtilities", "autoCohortingEnabled", "B16@0:8");
 
-	if (types == NULL || strcmp(types, "@16@0:8") != 0) {
-		say("locationd: CLSilo's globalConfiguration is %s: its silos keep their shared queues\n", types == NULL ? "not there" : types);
+	if (configuration == NULL || automatic == NULL) {
 		return;
 	}
-	method_setImplementation(method, (IMP)no_cohorts);
+	method_setImplementation(automatic, (IMP)no_auto_cohorts);
+	method_setImplementation(configuration, (IMP)no_cohorts);
 	say("locationd: no cohorts: each silo has a queue of its own\n");
 }
 
