@@ -3335,42 +3335,75 @@ report_words(const char *what, uint64_t address, uint32_t from, uint32_t to)
 }
 
 /*
- * (2026-12-16) What a pipe of a core that stopped was doing: the end of what it had taken of its two command buffers (the rest is
- * the REM_SIZE register's count). A buffer's length is in the packet that calls it: the ring's for the first, the first's for the
- * second. The first REPORT_DUMPS stalls of a run only.
+ * (2026-12-16) What a pipe of a core that stopped was doing: the commands round the place it had taken its first command buffer to
+ * (REM_SIZE: the words it has not), the second one it was in last, and the shader that one sets up if it is a compute pipeline's. A
+ * buffer's length is in the packet that calls it: the newest in the ring for the first (memory is used again: an older packet can
+ * name the same address with another length), the last before that place for the second. The first REPORT_DUMPS stalls of a run.
  */
 #define REPORT_DUMPS            4
+#define REPORT_SP_CS_BASE       0xa9b4u            /* a6xx.xml */
+
 static void
-report_commands(const char *pipe, uint64_t ib1, uint32_t rem1, uint64_t ib2, uint32_t rem2)
+report_commands(const char *pipe, uint64_t ib1, uint32_t rem1, uint64_t ib2, uint32_t rem2, bool whole)
 {
 	const volatile uint32_t *words = (const volatile uint32_t *)core_ring.memory;
-	uint32_t size1 = 0, size2 = 0, at;
+	uint32_t size1 = 0, size2 = 0, at = 0, from = 0;
 	char what[16];
 
-	for (uint32_t i = 0; i < RING_WORDS && size1 == 0; i++) {
+	for (uint32_t n = 4; n < RING_WORDS && size1 == 0; n++) {
+		uint32_t i = (ring_at + RING_WORDS - n) % RING_WORDS;
+
 		if ((words[i] >> 16 & 0x7f) == CP_INDIRECT_BUFFER && words[i] >> 28 == 7 && words[(i + 1) % RING_WORDS] == (uint32_t)ib1 &&
 		    words[(i + 2) % RING_WORDS] == (uint32_t)(ib1 >> 32)) {
 			size1 = words[(i + 3) % RING_WORDS] & 0xfffff;
 		}
 	}
-	for (uint32_t i = 0; ib2 != 0 && i + 3 < size1 && size2 == 0; i++) {
-		uint32_t header = command_word(ib1 + 4ull * i);
-
-		if ((header >> 16 & 0x7f) == CP_INDIRECT_BUFFER && header >> 28 == 7 && command_word(ib1 + 4ull * (i + 1)) == (uint32_t)ib2 &&
-		    command_word(ib1 + 4ull * (i + 2)) == (uint32_t)(ib2 >> 32)) {
-			size2 = command_word(ib1 + 4ull * (i + 3)) & 0xfffff;
-		}
-	}
-	say("gpu:   %s: ib1 %#llx of %u words, %u to take; ib2 %#llx of %u, %u to take\n", pipe, ib1, size1, rem1, ib2, size2, rem2);
 	if (size1 != 0 && rem1 <= size1) {
 		at = size1 - rem1;
-		snprintf(what, sizeof(what), "%s ib1", pipe);
-		report_words(what, ib1, at > 160 ? at - 160 : 0, at + 8 < size1 ? at + 8 : size1);
 	}
-	if (size2 != 0 && rem2 <= size2) {
-		at = size2 - rem2;
+	for (uint32_t i = at; ib2 != 0 && i >= 4 && size2 == 0; i--) {
+		uint32_t header = command_word(ib1 + 4ull * (i - 4));
+
+		if ((header >> 16 & 0x7f) == CP_INDIRECT_BUFFER && header >> 28 == 7 && command_word(ib1 + 4ull * (i - 3)) == (uint32_t)ib2 &&
+		    command_word(ib1 + 4ull * (i - 2)) == (uint32_t)(ib2 >> 32)) {
+			size2 = command_word(ib1 + 4ull * (i - 1)) & 0xfffff;
+			from = i - 4;
+		}
+	}
+	say("gpu:   %s: ib1 %#llx of %u words, %u to take; ib2 %#llx of %u, %u to take, called at +%u\n", pipe, ib1, size1, rem1, ib2,
+	    size2, rem2, from);
+	if (size1 != 0) {
+		uint32_t before = whole ? 240 : 24, after = whole ? 40 : 0;
+
+		snprintf(what, sizeof(what), "%s ib1", pipe);
+		report_words(what, ib1, at > before ? at - before : 0, at + after < size1 ? at + after : size1);
+	}
+	if (whole && ib2 != 0) {
+		uint32_t n = size2 != 0 && size2 < 160 ? size2 : 96;
+		uint64_t shader = 0;
+
 		snprintf(what, sizeof(what), "%s ib2", pipe);
-		report_words(what, ib2, at > 96 ? at - 96 : 0, at);
+		report_words(what, ib2, 0, n);
+		for (uint32_t i = 0; i + 2 < n; ) {
+			uint32_t header = command_word(ib2 + 4ull * i), reg = header >> 8 & 0x3ffff, count = header & 0x7f;
+
+			if (header >> 28 == 4) {
+				if (reg <= REPORT_SP_CS_BASE && REPORT_SP_CS_BASE + 1 < reg + count) {
+					shader = (uint64_t)command_word(ib2 + 4ull * (i + 2 + REPORT_SP_CS_BASE - reg)) << 32 |
+					    command_word(ib2 + 4ull * (i + 1 + REPORT_SP_CS_BASE - reg));
+				}
+				i += count + 1;
+			} else if (header >> 28 == 7) {
+				i += (header & 0x3fff) + 1;
+			} else {
+				break;
+			}
+		}
+		if (shader != 0) {
+			say("gpu:   %s: its compute shader at %#llx\n", pipe, shader);
+			snprintf(what, sizeof(what), "%s cs", pipe);
+			report_words(what, shader, 0, 384);
+		}
 	}
 }
 
@@ -3412,7 +3445,7 @@ report_more(void)
 		rem2 = G(G8_CP_IB2_REM_SIZE);
 		aperture(PIPE_NONE);
 		if (dumps <= REPORT_DUMPS) {
-			report_commands(pipe == PIPE_BR ? "BR" : "BV", ib1, rem1, ib2, rem2);
+			report_commands(pipe == PIPE_BR ? "BR" : "BV", ib1, rem1, ib2, rem2, pipe == PIPE_BR);
 		}
 		if (ib1 != 0) {
 			report_address("ib1", ib1);
