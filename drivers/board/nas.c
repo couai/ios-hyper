@@ -174,16 +174,18 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	uint16_t message, payload_size;
 	size_t at;
 	bool serving = false, signal = false, success = false, result_seen = false, nr_seen = false, named = false;
-	static bool info_reads, legacy_reads, nr_up;
-	static unsigned nr_missing;
+	static bool info_reads, legacy_reads, nr_up, nr_offered;
+	static unsigned nr_missing, nr_not_offered;
+	uint8_t nr_available = 0xff, nr_restricted = 0;
 	int16_t level = 0, nr_level = 0;
 	uint8_t radio = 0;
 
 	if (state == NULL || data == NULL || length < 7) return -1;
 	if (data[0] != 2 && data[0] != 4) return 0;
 	message = le16(data + 3);
-	if (message != 0x24 && message != 0x4f && message != 0x51 && message != 0x20 && message != 0x44) return 0;
-	if (((message == 0x4f || message == 0x20 || message == 0x44) && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
+	if (message != 0x24 && message != 0x4f && message != 0x51 && message != 0x20 && message != 0x44 &&
+	    message != 0x4d) return 0;
+	if (((message == 0x4f || message == 0x20 || message == 0x44 || message == 0x4d) && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
 	payload_size = le16(data + 5);
 	if ((size_t)payload_size != length - 7) return -1;
 	if (message == 0x4f || message == 0x20) {
@@ -243,6 +245,9 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			 * bars only while registered, from the last reading there is.
 			 */
 			next.registered = value[0] == 1;
+			if (!next.registered) {
+				nr_up = nr_offered = false;     /* (5G was the lost cell's) */
+			}
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
 		} else if (message == 0x24 && type == 0x12 && size >= 5 && size >= (size_t)5 + value[4]) {
@@ -304,10 +309,35 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 		} else if (message == 0x20 && type == 0x01 && size >= 2 && !signal && !info_reads) {
 			/* (11-23) Get Signal Strength, the old question: dBm (signed byte) and the radio interface (4 GSM, 5 UMTS,
 			 * 8 LTE, 12 NR) -- asked as well, for a modem whose Get Signal Info answers nothing we read */
-			level = (int8_t)value[0]; radio = value[1]; signal = true;
+			/* (2026-12-16, issue #7) before the modem has a cell it answers "radio 0, -128 dBm": no reading, but the
+			 * status bar showed it as one bar of LTE at every boot */
+			if (value[1] == 4 || value[1] == 5 || value[1] == 8 || value[1] == 12) {
+				level = (int8_t)value[0]; radio = value[1]; signal = true;
+			}
+		} else if (message == 0x4d && type == 0x4e && size >= 1) {
+			nr_available = value[0];
+		} else if (message == 0x4d && type == 0x4f && size >= 1) {
+			nr_restricted = value[0];
 		}
 	}
 	if (data[0] == 2 && (!result_seen || !success)) return 0;
+	/*
+	 * (2026-12-16, issue #7) Get System Info says whether the LTE cell offers 5G beside it (0x4e, EN-DC) and whether this
+	 * phone is kept from it (0x4f, DCNR restricted). That, not a measured NR leg, is when a phone shows 5G: the leg is let
+	 * go while there is little to send (its strength then reads 0x8000, none), and the type fell back to LTE each time.
+	 * The strength's TLV being there says nothing: on plain LTE this modem sends it too. Taken at once, given up after
+	 * three answers in a row without it. A modem that does not say (no 0x4e) goes by the measured leg alone, as before.
+	 */
+	if (message == 0x4d && nr_available != 0xff) {
+		bool offered = nr_available == 1 && nr_restricted != 1;
+
+		nr_not_offered = offered ? 0 : nr_not_offered + 1;
+		if (offered != nr_offered && (offered || nr_not_offered >= 3)) {
+			nr_offered = offered;
+			hakios_say("nas: 5G is %s on this cell (available %u, restricted %u)\n", offered ? "offered" : "not offered",
+			    nr_available, nr_restricted);
+		}
+	}
 	/*
 	 * (11-23) one reading, not two that alternate (popsicle on 5G NSA: Get Signal Info said NR -119, Get Signal Strength
 	 * LTE -66, every two seconds in turn): the strength from the anchor (LTE / UMTS / GSM) -- Get Signal Info's if it
@@ -331,7 +361,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	} else if (message == 0x20 && signal) {
 		legacy_reads = true;
 	}
-	if (signal && nr_up) {
+	if (signal && (nr_up || (nr_offered && radio == 8))) {
 		radio = 12;
 	}
 	if (signal && level >= -150 && level <= -30) {
@@ -405,10 +435,10 @@ int
 hakios_nas_client_poll(struct hakios_nas_client *client)
 {
 	uint8_t request[7] = {0};
-	const uint16_t messages[3] = {0x24, 0x4f, 0x20};
+	const uint16_t messages[4] = {0x24, 0x4f, 0x20, 0x4d};
 	int error;
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
-	for (unsigned i = 0; i < 3; i++) {
+	for (unsigned i = 0; i < 4; i++) {
 		client->transaction++;
 		if (client->transaction == 0) client->transaction++;
 		request[1] = (uint8_t)client->transaction;

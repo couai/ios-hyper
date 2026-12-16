@@ -162,6 +162,103 @@ plmn_ucs2(void)
 	    "ASCII in UCS-2 as before: \"%s\"", out);
 }
 
+/* (2026-12-16, issue #7) an answer (success) to MESSAGE with the COUNT TLVs of one to six bytes given */
+struct tlv { uint8_t type, size, bytes[6]; };
+
+static size_t
+answer(uint8_t message, const struct tlv *tlvs, unsigned count)
+{
+	size_t at = 14;
+
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 2, frame[1] = 1, frame[3] = message;
+	frame[7] = 2, frame[8] = 4;
+	for (unsigned i = 0; i < count; i++) {
+		frame[at++] = tlvs[i].type, frame[at++] = tlvs[i].size, frame[at++] = 0;
+		memcpy(frame + at, tlvs[i].bytes, tlvs[i].size);
+		at += tlvs[i].size;
+	}
+	frame[5] = (uint8_t)(at - 7);
+	return at;
+}
+
+#define APPLY(state, message, ...) hakios_nas_apply(state, frame, answer(message, (const struct tlv[]){ __VA_ARGS__ }, \
+	sizeof((const struct tlv[]){ __VA_ARGS__ }) / sizeof(struct tlv)))
+#define LTE_90  { 0x14, 6, { 0xc4, 0xf6, 0xa6, 0xff, 0, 0 } }           /* RSSI -60, RSRQ -10, RSRP -90 */
+#define NR_NONE { 0x17, 4, { 0x00, 0x80, 0, 0 } }                       /* the NR leg's strength: none (0x8000) */
+#define NR_81   { 0x17, 4, { 0xaf, 0xff, 0, 0 } }                       /* -81 dBm */
+
+static void
+registered_on_lte(struct hakios_nas_state *state)
+{
+	memset(state, 0, sizeof(*state));
+	hakios_nas_apply(state, frame, serving_system("Net", 3));
+	APPLY(state, 0x4f, LTE_90, NR_NONE);
+}
+
+/* the NR strength's TLV is there on plain LTE too: LTE is shown */
+static void
+lte_stays_lte(void)
+{
+	struct hakios_nas_state state;
+
+	registered_on_lte(&state);
+	CHECK(state.radio_interface == 8 && state.dbm == -90 && state.bars == 4, "LTE, -90 dBm (radio %u, %d)", state.radio_interface, state.dbm);
+	APPLY(&state, 0x4d, { 0x4e, 1, { 0 } }, { 0x4f, 1, { 0 } });
+	APPLY(&state, 0x4f, LTE_90, NR_NONE);
+	CHECK(state.radio_interface == 8, "the cell offers no 5G: LTE (radio %u)", state.radio_interface);
+	APPLY(&state, 0x4d, { 0x4e, 1, { 1 } }, { 0x4f, 1, { 1 } });
+	APPLY(&state, 0x4f, LTE_90, NR_NONE);
+	CHECK(state.radio_interface == 8, "offered, but not to this phone: LTE (radio %u)", state.radio_interface);
+}
+
+/* 5G while the cell offers it, the leg measured or not; the strength is the LTE anchor's; LTE again after three answers without */
+static void
+offered_is_5g(void)
+{
+	struct hakios_nas_state state;
+
+	registered_on_lte(&state);
+	APPLY(&state, 0x4d, { 0x4e, 1, { 1 } }, { 0x4f, 1, { 0 } });
+	for (unsigned i = 0; i < 20; i++) {
+		APPLY(&state, 0x4f, LTE_90, NR_NONE);
+		CHECK(state.radio_interface == 12 && state.dbm == -90, "5G kept, answer %u (radio %u, %d dBm)", i, state.radio_interface, state.dbm);
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		APPLY(&state, 0x4d, { 0x4e, 1, { 0 } }, { 0x4f, 1, { 0 } });
+		APPLY(&state, 0x4f, LTE_90, NR_NONE);
+		CHECK(state.radio_interface == (i < 2 ? 12 : 8), "no longer offered, answer %u (radio %u)", i, state.radio_interface);
+	}
+}
+
+/* a modem that does not say: the measured leg, kept over four answers without it, as before */
+static void
+measured_leg(void)
+{
+	struct hakios_nas_state state;
+
+	registered_on_lte(&state);
+	APPLY(&state, 0x4f, LTE_90, NR_81);
+	CHECK(state.radio_interface == 12 && state.dbm == -90, "5G, the anchor's strength (radio %u, %d)", state.radio_interface, state.dbm);
+	for (unsigned i = 1; i <= 5; i++) {
+		APPLY(&state, 0x4f, LTE_90, NR_NONE);
+		CHECK(state.radio_interface == (i < 5 ? 12 : 8), "missing %u times (radio %u)", i, state.radio_interface);
+	}
+}
+
+/* "radio 0, -128 dBm" before there is a cell is no reading; the old question's real answers still are */
+static void
+no_radio_no_signal(void)
+{
+	struct hakios_nas_state state = { 0 };
+
+	hakios_nas_apply(&state, frame, serving_system("Net", 3));
+	CHECK(APPLY(&state, 0x20, { 0x01, 2, { 0x80, 0 } }) == 0, "nothing changes");
+	CHECK(!state.has_signal && state.bars == 0, "no signal, no bars (%u)", state.bars);
+	CHECK(APPLY(&state, 0x20, { 0x01, 2, { 0xa6, 8 } }) == 1 && state.dbm == -90 && state.radio_interface == 8, "LTE -90 taken (%d, %u)",
+	    state.dbm, state.radio_interface);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -169,7 +266,8 @@ main(int argc, char **argv)
 		{ "plain_name", plain_name }, { "escape_in_name", escape_in_name }, { "utf8_and_zero", utf8_and_zero },
 		{ "long_name", long_name }, { "utf16_chinese", utf16_chinese }, { "utf16_ascii", utf16_ascii },
 		{ "utf16_control", utf16_control }, { "latin1_not_utf16", latin1_not_utf16 }, { "utf16_cut_whole", utf16_cut_whole },
-		{ "plmn_ucs2", plmn_ucs2 },
+		{ "plmn_ucs2", plmn_ucs2 }, { "lte_stays_lte", lte_stays_lte }, { "offered_is_5g", offered_is_5g },
+		{ "measured_leg", measured_leg }, { "no_radio_no_signal", no_radio_no_signal },
 	};
 
 	if (argc < 2) {

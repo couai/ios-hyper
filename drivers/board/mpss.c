@@ -6409,6 +6409,7 @@ radio_name(uint8_t radio)
 }
 
 static void wds_advance(void);
+static volatile bool sim_absent;          /* no card in any slot (slot_watch()) */
 static volatile bool wds_registered;      /* NAS says the modem is registered (set by nas_changed) */
 static void probe_dump(const char *who, const uint8_t *m, size_t length);
 
@@ -6416,7 +6417,12 @@ static void probe_dump(const char *who, const uint8_t *m, size_t length);
 static void
 nas_changed(__unused void *context, const struct hakios_nas_state *state)
 {
+	static const struct hakios_nas_state no_sim;
+
 	nas_changes++;
+	if (sim_absent) {
+		state = &no_sim;        /* (2026-12-16, issue #7) no card: no bars, name or 5G, whatever NAS said last */
+	}
 	cellular_registered = state->registered;
 	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
 	cellular_mcc = state->registered ? state->mcc : 0;
@@ -7364,6 +7370,8 @@ uim_slot_status(const uint8_t *m, size_t length)
 {
 	uint16_t size = 0;
 	const uint8_t *v;
+	static unsigned without_eid;
+
 	if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
 		unsigned at = 1;
 
@@ -7398,7 +7406,7 @@ uim_slot_status(const uint8_t *m, size_t length)
 			at += 1 + n;
 		}
 	}
-	if (cellular_eid[0] == 0) {
+	if (cellular_eid[0] == 0 && without_eid++ < 6) {
 		tell("mpss: uim: slot status answered: %s EID\n", qmi_tlv(m, length, 0x12, &size) != NULL ? "no readable" : "no");
 	}
 }
@@ -7633,6 +7641,97 @@ uim_ask_slots(void)
 	asked_at = now;
 	asked++;
 	(void)qrtr_send(uim_port, uim_node, uim_port_number, question, sizeof(question));
+}
+
+/*
+ * (2026-12-16, issue #7) The SIM taken out while iOS runs: the status bar kept the bars, the carrier and 5G. The slot status is
+ * asked every 5 s on a port of its own (uim_port is open only while the SIM is being set up); no card in any slot, twice in a
+ * row, and what NAS said last is no longer shown (nas_changed()). The card back: shown again as NAS says, and
+ * nas_keep_registered() does the SIM's steps again if the modem does not register by itself. modem_slot_watch_off=1: not.
+ */
+static struct hakios_qrtr_port *slot_port;
+static uint32_t slot_node, slot_port_number;
+
+static void
+slot_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data, *v;
+	uint16_t size = 0;
+	unsigned at = 1, present = 0, absent = 0;
+	static unsigned empty;
+
+	if (length < 7 || node != slot_node || port != slot_port_number || m[0] != 2 || (m[3] | m[4] << 8) != UIM_GET_SLOT_STATUS ||
+	    (v = qmi_tlv(m, length, 0x10, &size)) == NULL || size < 1) {
+		return;
+	}
+	for (unsigned slot = 0; slot < v[0] && at + 10 <= size; slot++) {
+		uint32_t card = (uint32_t)(v[at] | v[at + 1] << 8 | v[at + 2] << 16 | (uint32_t)v[at + 3] << 24);
+
+		present += card == 2;
+		absent += card == 1;
+		at += 10 + v[at + 9];
+	}
+	empty = present == 0 && absent != 0 ? empty + 1 : 0;
+	if (present != 0) {
+		uim_slot_status(m, length);     /* (the ICCID of a card put in later) */
+	}
+	if (sim_absent ? present == 0 : empty < 2) {
+		return;
+	}
+	sim_absent = !sim_absent;
+	if (sim_absent) {
+		cellular_iccid[0] = 0;          /* (the next card has its own) */
+	}
+	tell("mpss: uim: THE SIM IS %s\n", sim_absent ? "GONE: no bars, carrier or 5G shown" : "BACK");
+	nas_changed(NULL, &nas.state);
+}
+
+static void
+slot_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance, uint32_t node,
+    uint32_t port)
+{
+	if (service != QMI_UIM) {
+		return;
+	}
+	if (arrived) {
+		slot_node = node;
+		slot_port_number = port;
+	} else if (node == slot_node && port == slot_port_number) {
+		slot_node = slot_port_number = 0;
+	}
+}
+
+/* on the NAS thread, every turn */
+static void
+slot_watch(void)
+{
+	static uint64_t asked_at;
+	uint8_t question[7] = { 0, 0x48, 0, UIM_GET_SLOT_STATUS & 0xff, UIM_GET_SLOT_STATUS >> 8, 0, 0 };
+	uint64_t now = now_us();
+
+	if (option("modem_slot_watch_off") || (asked_at != 0 && now - asked_at < 5000000ull)) {
+		return;
+	}
+	asked_at = now;
+	if (slot_port == NULL) {
+		slot_port = qrtr_open(slot_receive, slot_server, NULL);
+		if (slot_port != NULL) {
+			qrtr_lookup(slot_port, QMI_UIM, 0, 0);
+		}
+	} else if (slot_port_number != 0) {
+		(void)qrtr_send(slot_port, slot_node, slot_port_number, question, sizeof(question));
+	}
+}
+
+static void
+slot_watch_close(void)
+{
+	if (slot_port != NULL) {
+		qrtr_close(slot_port);
+		slot_port = NULL;
+	}
+	slot_node = slot_port_number = 0;
+	sim_absent = false;
 }
 
 /* The three questions, sent; the answers come to uim_receive() and nas2_receive(). */
@@ -10798,6 +10897,11 @@ nas_keep_registered(void)
 		tries = 0;
 		return;
 	}
+	if (sim_absent) {
+		lost_at = 0;            /* (2026-12-16) nothing to register with; from the card's return on, as a lost one */
+		tries = 0;
+		return;
+	}
 	if (lost_at == 0) {
 		lost_at = now;
 		return;
@@ -10941,6 +11045,7 @@ nas_thread(__unused void *parameter, __unused wait_result_t result)
 		dms_ask_revision();      /* (2026-12-15) for Settings' About: the firmware revision and the IMEI */
 		dms_ask_imei2();         /* (2026-12-15) for Settings' About: the second IMEI */
 		uim_ask_slots();         /* (2026-12-15) for Settings' About: the ICCID and the EID */
+		slot_watch();            /* (2026-12-16) the SIM taken out or put in */
 		if (nas_opened && nas.connected) {
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 			nas_keep_registered();
@@ -10984,6 +11089,7 @@ nas_stop(void)
 		qrtr_close(dms_port);
 		dms_port = NULL;
 	}
+	slot_watch_close();
 	rmtfs_stop();
 	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
 }
