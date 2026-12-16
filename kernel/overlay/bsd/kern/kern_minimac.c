@@ -384,7 +384,7 @@ minisandbox_extension_consume(user_addr_t arg)
 
 /*
  * Request 2, "is this process sandboxed / may it do this" (sandbox_check() of libsystem_sandbox): answered "sandboxed" for
- * Messages' BlastDoor when no operation is named, which it needs to hear before it unpacks a message (sandbox_blastdoor.h).
+ * a BlastDoor service (Messages', Thumbnails', Maps', ...) when no operation is named, which it needs to hear before it unpacks a message (sandbox_blastdoor.h).
  * Every other question goes on getting success and nothing written: "allowed", and for the question without an operation
  * "not sandboxed". Boot-arg sandbox_blastdoor=0: BlastDoor is told it is not sandboxed either, as before (it then stops at
  * its start, and incoming messages are dropped).
@@ -406,7 +406,8 @@ minisandbox_check(user_addr_t arg)
 	}
 	name[0] = '\0';
 	if (args.pid != 0 && args.pid <= 0x7fffffffULL) {
-		proc_name((int)args.pid, name, sizeof(name));
+		/* the long name: in the short one ThumbnailsBlastDoorService is "ThumbnailsBlastD" */
+		proc_best_name_for_pid((int)args.pid, name, sizeof(name));
 	}
 	if (!sandbox_blastdoor_sandboxed(&args, name, minisandbox_blastdoor)) {
 		return 0;
