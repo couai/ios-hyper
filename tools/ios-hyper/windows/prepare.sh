@@ -15,7 +15,8 @@ GO_SHA=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 IPSW_VERSION=3.1.762
 IPSW_SHA=b8015fbe29fac61b74a483c029ad3cd739017436f5dea30413d8d2575e8d0f84
 PACKAGES="git curl python3 python3-venv make clang lld llvm clang-21 lld-21 llvm-21 cmake ninja-build bison flex zstd xz-utils
-	7zip unzip rsync golang-go binutils-aarch64-linux-gnu libssl-dev perl fakeroot"
+	7zip unzip rsync golang-go binutils-aarch64-linux-gnu libssl-dev perl fakeroot
+	autoconf automake m4 uuid-dev glslang-tools spirv-tools mono-devel"
 die() { echo "prepare: $*" >&2; exit 1; }
 at_least() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }    # at_least WANTED HAVE
 
