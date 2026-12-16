@@ -85,6 +85,7 @@
 #include "cache.h"
 #include <sys/board/ipa.h>
 #include <sys/board/nas.h>
+#include "apn.h"
 #include <sys/board/qrtr.h>
 #include <sys/sysctl.h>
 #include <sys/conf.h>                   /* (2026-11-17) /dev/hakios-sms */
@@ -6849,6 +6850,19 @@ static volatile bool wds_bind_sent, wds_start_pending;
 static uint64_t wds_last_try;           /* when the bind or the session was last sent, for the retry */
 static uint32_t wds_handle;
 static void wds_send_start(void);
+/*
+ * (2026-12-16, issue #7) the default profile refused because of its APN (apn.h: why, and what is tried then): the modem's list is
+ * read, and each later start takes the next choice, until one is accepted. That one is kept; another SIM begins at the default.
+ */
+#define WDS_GET_PROFILE_LIST    0x002a
+#define WDS_PROFILE_SETTINGS    0x002b
+static struct apn_list apn_list;
+static unsigned apn_turn;               /* 0: the default profile; n: choice n - 1 */
+static unsigned apn_read;               /* profiles of the list whose APN has been answered */
+static uint64_t apn_asked_at;           /* the list is being read since then (0: not, or done) */
+static void apn_ask_list(void);
+static void apn_ask_next(void);
+static void apn_next(void);
 static void data_session_stop(const char *why);
 static bool data_restart;               /* the data session to be started again (mobile data on, airplane mode off, ended by the network) */
 
@@ -7019,7 +7033,7 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		data_session_stop("ended by the network or the modem");
 		data_restart = data_wanted();
 	} else if (m[0] == 2 && message == WDS_START_NETWORK_INTERFACE) {
-		uint32_t result = ~0u, error = ~0u, reason = ~0u;
+		uint32_t result = ~0u, error = ~0u, reason = ~0u, verbose_type = 0, verbose = 0;
 
 		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
 			result = (uint32_t)(v[0] | v[1] << 8);
@@ -7027,6 +7041,10 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		}
 		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
 			reason = (uint32_t)(v[0] | v[1] << 8);
+		}
+		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
+			verbose_type = (uint32_t)(v[0] | v[1] << 8);
+			verbose = (uint32_t)(v[2] | v[3] << 8);
 		}
 		if (result == 0 && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
 			uint8_t ask[14] = { 0, 0x42, 0, WDS_GET_CURRENT_SETTINGS & 0xff, WDS_GET_CURRENT_SETTINGS >> 8, 7, 0, 0x10, 4, 0,
@@ -7043,11 +7061,46 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 			tell("mpss: wds: THE DATA SESSION IS STARTED (handle %#x); its settings asked for\n", wds_handle);
 			qrtr_send(wds_port, wds_node, wds_port_number, ask, sizeof(ask));
 		} else {
-			tell("mpss: wds: the data session is refused for now: result %u, error %u%s, call end reason %u (will retry)\n",
-			    result, error, error == 70 ? " (invalid operation: the packet domain is not attached yet)" : "", reason);
+			tell("mpss: wds: the data session is refused for now: result %u, error %u%s, call end reason %u (type %u, %u) (will "
+			    "retry)\n", result, error, error == 70 ? " (invalid operation: the packet domain is not attached yet)" : "", reason,
+			    verbose_type, verbose);
+			if (apn_refused(verbose_type, verbose) && !PE_parse_boot_argn("modem_apn", &(char[64]){ 0 }, 64)) {
+				if (apn_turn == 0) {
+					apn_ask_list();
+				}
+				apn_next();
+			}
 			wds_start_pending = false;      /* retried by wds_advance() after a few seconds */
 			wds_last_try = now_us();
 		}
+	} else if (m[0] == 2 && message == WDS_GET_PROFILE_LIST) {
+		/* {count, then for each: type, number, the length of its name, the name} */
+		bzero(&apn_list, sizeof(apn_list));
+		apn_read = 0;
+		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1) {
+			unsigned at = 1;
+
+			for (unsigned i = 0; i < v[0] && at + 3 <= size && apn_list.count < APN_PROFILES; i++) {
+				if (v[at] == 0) {       /* 3GPP */
+					apn_list.profile[apn_list.count++].number = v[at + 1];
+				}
+				at += 3u + v[at + 2];
+			}
+		}
+		tell("mpss: wds: the modem has %u data profiles\n", apn_list.count);
+		apn_ask_next();
+	} else if (m[0] == 2 && message == WDS_PROFILE_SETTINGS) {
+		if (apn_read < apn_list.count) {
+			char *apn = apn_list.profile[apn_read].apn;
+
+			if ((v = qmi_tlv(m, length, 0x14, &size)) != NULL && size < sizeof(apn_list.profile[0].apn)) {
+				memcpy(apn, v, size);
+				apn[size] = 0;
+			}
+			tell("mpss: wds: profile %u: APN \"%s\"\n", apn_list.profile[apn_read].number, apn);
+			apn_read++;
+		}
+		apn_ask_next();
 	} else if (m[0] == 2 && message == WDS_BIND_MUX_DATA_PORT) {
 		uint32_t result = ~0u, error = ~0u;
 
@@ -7216,6 +7269,9 @@ wds_advance(void)
 	if (!data_wanted()) {
 		return;                 /* (2026-12-15) mobile data off or airplane mode (kern.hakios.cellular_mode) */
 	}
+	if (apn_asked_at != 0 && now_us() - apn_asked_at < 10000000ull) {
+		return;                 /* (the list of profiles is being read; without an answer: by the carrier's name alone) */
+	}
 	if (wds_registered && !wds_start_pending && now_us() - wds_last_try >= WDS_RETRY_US) {
 		if (__atomic_exchange_n(&wds_start_pending, true, __ATOMIC_SEQ_CST)) {
 			return;                 /* (the other thread is starting it) */
@@ -7231,6 +7287,7 @@ wds_send_start(void)
 	uint8_t request[7 + 4 + 3 + 100];
 	unsigned at = 7;
 	char apn[64] = "";
+	struct apn_choice choice = { 0 };
 
 	if (wds_port == NULL || wds_port_number == 0) {
 		return;
@@ -7244,10 +7301,61 @@ wds_send_start(void)
 		request[at++] = 0x14; request[at++] = (uint8_t)n; request[at++] = 0;
 		memcpy(request + at, apn, n);
 		at += n;
+	} else if (apn_turn != 0) {
+		if (!apn_choose(&apn_list, cellular_iccid, cellular_mcc, cellular_mnc, apn_turn - 1, &choice)) {
+			apn_turn = 0;           /* all refused: from the default profile again */
+		} else if (choice.profile != 0) {
+			request[at++] = 0x31; request[at++] = 1; request[at++] = 0; request[at++] = choice.profile;
+		} else {
+			size_t n = strlen(choice.apn);
+
+			request[at++] = 0x14; request[at++] = (uint8_t)n; request[at++] = 0;
+			memcpy(request + at, choice.apn, n);
+			at += n;
+		}
 	}
 	request[5] = (uint8_t)(at - 7); request[6] = (uint8_t)((at - 7) >> 8);
-	tell("mpss: wds: about to start the data session (IPv4, %s%s)\n", apn[0] ? "APN " : "the default profile", apn);
+	if (apn_turn != 0) {
+		tell("mpss: wds: about to start the data session (IPv4, choice %u: profile %u, APN \"%s\")\n", apn_turn, choice.profile, choice.apn);
+	} else {
+		tell("mpss: wds: about to start the data session (IPv4, %s%s)\n", apn[0] ? "APN " : "the default profile", apn);
+	}
 	qrtr_send(wds_port, wds_node, wds_port_number, request, at);
+}
+
+/* the modem's list of 3GPP profiles, then each one's settings, one after the other (wds_receive()) */
+static void
+apn_ask_list(void)
+{
+	uint8_t ask[11] = { 0, 0x48, 0, WDS_GET_PROFILE_LIST & 0xff, WDS_GET_PROFILE_LIST >> 8, 4, 0, 0x10, 1, 0, 0 };
+
+	bzero(&apn_list, sizeof(apn_list));
+	apn_read = 0;
+	apn_asked_at = now_us();
+	if (qrtr_send(wds_port, wds_node, wds_port_number, ask, sizeof(ask)) != 0) {
+		apn_asked_at = 0;
+	}
+}
+
+static void
+apn_ask_next(void)
+{
+	uint8_t ask[12] = { 0, 0x49, 0, WDS_PROFILE_SETTINGS & 0xff, WDS_PROFILE_SETTINGS >> 8, 5, 0, 0x01, 2, 0, 0, 0 };
+
+	if (apn_read >= apn_list.count) {
+		apn_asked_at = 0;       /* all read */
+		return;
+	}
+	ask[11] = apn_list.profile[apn_read].number;
+	if (qrtr_send(wds_port, wds_node, wds_port_number, ask, sizeof(ask)) != 0) {
+		apn_asked_at = 0;
+	}
+}
+
+static void
+apn_next(void)
+{
+	apn_turn++;             /* (past the last choice: wds_send_start() goes back to the default profile) */
 }
 
 static void
@@ -7702,6 +7810,7 @@ slot_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	sim_absent = !sim_absent;
 	cellular_no_service = sim_absent || modem_dead;
 	if (sim_absent) {
+		apn_turn = 0;                   /* (and its own APN: the default profile first) */
 		cellular_iccid[0] = 0;          /* (the next card has its own) */
 	}
 	tell("mpss: uim: THE SIM IS %s\n", sim_absent ? "GONE: no bars, carrier or 5G shown" : "BACK");
@@ -8628,19 +8737,6 @@ ipv6_text(char *out, size_t n, const uint8_t *a)
 	}
 }
 
-/* two APN names alike, case left aside (APNs are case-insensitive) */
-static bool
-apn_same(const char *a, const char *b)
-{
-	for (; *a != 0 && *b != 0; a++, b++) {
-		char x = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a, y = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
-
-		if (x != y) {
-			return false;
-		}
-	}
-	return *a == *b;
-}
 
 /*
  * Start Network Interface for the IMS PDN: IPv6, and profile 3 (the captured Swiss flow) or the APN the modem asked for by
