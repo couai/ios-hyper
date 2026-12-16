@@ -5299,10 +5299,40 @@ index 18bf0dde..a6a0e92b 100644
      /// automatic heap gives its range to the next resource it places; a placement heap's texture
      /// is aliasable from the start, so nothing changes. Using the texture after is the program's
 diff --git a/crates/metal2vulkan-runtime/src/texture/heap.rs b/crates/metal2vulkan-runtime/src/texture/heap.rs
-index b77aaa48..f33c13af 100644
+index b77aaa48..4ae492e4 100644
 --- a/crates/metal2vulkan-runtime/src/texture/heap.rs
 +++ b/crates/metal2vulkan-runtime/src/texture/heap.rs
-@@ -1861,6 +1861,16 @@ impl Device {
+@@ -238,7 +238,7 @@ use metal2vulkan::error::{Feature, LinearNeed, Unsupported};
+ use metal2vulkan::metal::format::{footprint, is_depth_stencil, ycbcr_format, Footprint};
+ use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
+ use metal2vulkan::vk::{
+-    Format, FormatFeatureFlags2, ImageAspectFlags, ImageUsageFlags, SampleCountFlags,
++    DriverId, Format, FormatFeatureFlags2, ImageAspectFlags, ImageUsageFlags, SampleCountFlags,
+ };
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+@@ -1802,7 +1802,19 @@ impl Device {
+                 multisample: layout.samples > 1,
+                 shadowable: shadowable(&image.plan, metal.size),
+             };
+-            match held_to_metal(images, metal, shape) {
++            // (ios-hyper) Turnip asks 4 KiB where Metal answers 128 bytes or 16 KiB, so next to every heap
++            // texture was a shadow, its image copied to and from the heap's bytes row by row as the
++            // window server used it, and each GPU stall recorded on the Adreno 840 stood among such
++            // copies (2026-12-16). The texture takes its device's answer, its image bound in the heap.
++            let turnip = self.properties().description.driver_id == Some(DriverId::MESA_TURNIP);
++            let bound = turnip
++                && image.route == AliasRoute::Direct
++                && !(shape.multisample || shape.four_two_two || measured_route);
++            let held = match held_to_metal(images, metal, shape) {
++                HeldToMetal::Shadow if bound => HeldToMetal::Nothing,
++                held => held,
++            };
++            match held {
+                 HeldToMetal::Images => size_and_align = metal,
+                 HeldToMetal::Shadow => {
+                     // A multisample image, which no copy of rows shadows, lies in memory of its
+@@ -1861,6 +1873,16 @@ impl Device {
                  metal_layout = tiles;
              }
          }
@@ -5319,6 +5349,23 @@ index b77aaa48..f33c13af 100644
          // Only a texture an image of binds into the heap's own memory is held to the heap's base,
          // and the routes decide that (`holds_heap_base`).
          check_heap_base(image.route, size_and_align.align)?;
+@@ -2769,7 +2791,16 @@ impl Device {
+     /// `size` bytes of its heap: an image that takes copies, whose tiles fit those bytes, and
+     /// whose moves fit the device (`HeapTiledCopies::fit`); a multisample one, whose samples the
+     /// device moves to and from a buffer ([`sample_moves_run`](Self::sample_moves_run)).
++    ///
++    /// (ios-hyper) Never a single-sample one on Turnip: on the Adreno 840 the dispatch that moves the
++    /// elements (`bind::tiled_texels_module`) stopped the GPU in the window server as apps closed
++    /// (the compute pipeline of both stalls whose shader was recorded, 2026-12-16). Such a texture is
++    /// the shadow of the heap's bytes in rows, whose copies need no dispatch.
+     fn tiles_serve(&self, plan: &ImagePlan, tiled: &TiledTexture, size: u64) -> bool {
++        let turnip = self.properties().description.driver_id == Some(DriverId::MESA_TURNIP);
++        if turnip && plan.samples == SampleCountFlags::COUNT_1 {
++            return false;
++        }
+         let copies = ImageUsageFlags::TRANSFER_SRC | ImageUsageFlags::TRANSFER_DST;
+         let (planes, tight_len) = tight_planes(plan);
+         plan.usage.contains(copies)
 diff --git a/crates/metal2vulkan-runtime/src/texture/surface_two_planes.rs b/crates/metal2vulkan-runtime/src/texture/surface_two_planes.rs
 index 322cb108..1c69338c 100644
 --- a/crates/metal2vulkan-runtime/src/texture/surface_two_planes.rs
