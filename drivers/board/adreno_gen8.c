@@ -3378,6 +3378,25 @@ report_commands(const char *pipe, uint64_t ib1, uint32_t rem1, uint64_t ib2, uin
 		snprintf(what, sizeof(what), "%s ib1", pipe);
 		report_words(what, ib1, at > before ? at - before : 0, at + after < size1 ? at + after : size1);
 	}
+	/* what was before it in the ring: a pipe that waits for idle at the start of a buffer waits for that one's work */
+	for (uint32_t n = 4, seen = 0; whole && size1 != 0 && at < 260 && n < RING_WORDS && seen < 2; n++) {
+		uint32_t i = (ring_at + RING_WORDS - n) % RING_WORDS, size;
+		uint64_t address;
+
+		if ((words[i] >> 16 & 0x7f) != CP_INDIRECT_BUFFER || words[i] >> 28 != 7) {
+			continue;
+		}
+		address = (uint64_t)words[(i + 2) % RING_WORDS] << 32 | words[(i + 1) % RING_WORDS];
+		size = words[(i + 3) % RING_WORDS] & 0xfffff;
+		if (seen == 0) {
+			seen = address == ib1;
+			continue;
+		}
+		seen = 2;
+		say("gpu:   %s: before it %#llx of %u words\n", pipe, address, size);
+		snprintf(what, sizeof(what), "%s was", pipe);
+		report_words(what, address, size > 320 ? size - 320 : 0, size);
+	}
 	if (whole && ib2 != 0) {
 		uint32_t n = size2 != 0 && size2 < 160 ? size2 : 96;
 		uint64_t shader = 0;
@@ -3387,7 +3406,18 @@ report_commands(const char *pipe, uint64_t ib1, uint32_t rem1, uint64_t ib2, uin
 		for (uint32_t i = 0; i + 2 < n; ) {
 			uint32_t header = command_word(ib2 + 4ull * i), reg = header >> 8 & 0x3ffff, count = header & 0x7f;
 
-			if (header >> 28 == 4) {
+			if (header >> 28 == 7 && (header >> 16 & 0x7f) == 0x5c) {      /* CP_CONTEXT_REG_BUNCH: register, value, ... */
+				for (uint32_t k = i + 1; k + 1 < n && k + 1 <= i + (header & 0x3fff); k += 2) {
+					uint32_t r = command_word(ib2 + 4ull * k);
+
+					if (r == REPORT_SP_CS_BASE) {
+						shader |= command_word(ib2 + 4ull * (k + 1));
+					} else if (r == REPORT_SP_CS_BASE + 1) {
+						shader |= (uint64_t)command_word(ib2 + 4ull * (k + 1)) << 32;
+					}
+				}
+				i += (header & 0x3fff) + 1;
+			} else if (header >> 28 == 4) {
 				if (reg <= REPORT_SP_CS_BASE && REPORT_SP_CS_BASE + 1 < reg + count) {
 					shader = (uint64_t)command_word(ib2 + 4ull * (i + 2 + REPORT_SP_CS_BASE - reg)) << 32 |
 					    command_word(ib2 + 4ull * (i + 1 + REPORT_SP_CS_BASE - reg));
