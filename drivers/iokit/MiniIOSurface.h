@@ -71,6 +71,8 @@ struct minisurf_result {
 	uint64_t protectionOptions;             /* 0x60 */
 };
 
+#define MINISURF_ATTACHMENT_YCBCR_MATRIX 0x3a   /* (field 5) */
+
 /* State that every client reads straight from memory shared with the kernel. */
 struct minisurf_shared {
 	uint64_t registryID;                    /* 0x00 */
@@ -82,13 +84,21 @@ struct minisurf_shared {
 	uint8_t  reserved15[3];
 	uint64_t useCount;                      /* 0x18 two 32-bit counters, one per category */
 	uint32_t valuesSeed;                    /* 0x20 */
-	uint32_t ycbcrMatrix;                   /* 0x24 */
+	uint32_t wiringAssertions;              /* 0x24 IOSurfaceClientGetWiringAssertionCount (iOS 16.5: the YCbCr matrix) */
 	uint32_t valuesSize;                    /* 0x28 room needed to fetch the values; 0 = none */
 	uint8_t  pixelSizeCasting;              /* 0x2c */
 	uint8_t  displayable;                   /* 0x2d */
 	uint8_t  sysMemOnly;                    /* 0x2e */
-	uint8_t  reserved2f;
-	uint8_t  attachments[0x70];             /* 0x30 the "bulk attachments" */
+	uint8_t  dataProperties;                /* 0x2f IOSurfaceClientHasDataProperty's bits */
+	uint8_t  memoryRegionUsed;              /* 0x30 */
+	uint8_t  reserved31[3];
+	/*
+	 * 0x34 the "bulk attachments": colour primaries, transfer function, YCbCr matrix (the byte at 0x3a), chroma
+	 * siting, gamma, HDR metadata..., 22 fields in iOS 27's IOSurface (getDirtyMask), which reads them here and
+	 * nowhere else. iOS 16.5 had 15 of them in 0x70 bytes at 0x30: written there, every surface's colour read as
+	 * shifted by 4 bytes and its YCbCr matrix as another field's byte.
+	 */
+	uint8_t  attachments[0x84];             /* 0x34 */
 };
 
 struct minisurf_aux {
@@ -132,6 +142,7 @@ public:
 	IOBufferMemoryDescriptor *      snapshot;
 	uint32_t                        snapshotSeed;
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	uint32_t                        cpuSynced;      /* ... the one a lock last waited for, its rows out of the cache (surfaceSyncWithGPU) */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the
