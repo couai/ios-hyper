@@ -41,8 +41,19 @@ sudo apt install git curl python3 python3-venv make clang lld llvm clang-21 lld-
 
 Then four tools that apt does not have:
 
-- **theos** with the iPhoneOS 16.5 SDK: install theos (https://theos.dev/docs/installation-linux) into `~/theos`, and put
-  `iPhoneOS16.5.sdk` from https://github.com/theos/sdks into `~/theos/sdks/`.
+- **theos** with its toolchain and the iPhoneOS 16.5 SDK, in `~/theos` (theos's own install script stops on Ubuntu 26.04: it
+  asks for a package that Ubuntu no longer has):
+
+  ```sh
+  git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git ~/theos
+  mkdir -p ~/theos/toolchain
+  curl -fL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-$(uname -m).tar.xz |
+      tar -xJ -C ~/theos/toolchain
+  git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git ~/theos-sdks
+  git -C ~/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
+  mv ~/theos-sdks/iPhoneOS16.5.sdk ~/theos/sdks/ && rm -rf ~/theos-sdks
+  ```
+
 - **Rust 1.99.1** with the iOS target: install rustup (https://rustup.rs), then
   `rustup toolchain install 1.99.1 --target aarch64-apple-ios`.
 - **Go 1.26 or newer** (if apt's is older: https://go.dev/dl).

@@ -93,6 +93,21 @@ if [ ! -x "$MU/.venv/bin/python3" ]; then
 	python3 -m venv "$MU/.venv" || die "python3 -m venv failed (sudo apt install python3-venv)"
 	"$MU/.venv/bin/pip" -q install -r "$MU/pip-requirements.txt" || die "pip could not install Mu-Silicium's requirements"
 fi
+# nasm: stuart gets it with NuGet under Mono, which on Ubuntu 26.04 refuses the server's certificate (issue #12). Fetched here
+# instead, checked, and put into NuGet's own package folder, where stuart looks first.
+NASM=20016.1.1
+NASM_SHA=534b21331f70f13c14c03e08bc29968fbe4c5b1219bbcf4b777c4ff158b9e584
+NASM_URL=https://pkgs.dev.azure.com/projectmu/622a787f-4403-4c43-b89f-e6634fa4b4a3/_packaging/d63724fd-115e-4847-b165-b57320974fce/nuget/v3/flat2
+NASM_DIR=${NUGET_PACKAGES:-$HOME/.nuget/packages}/mu_nasm/$NASM
+command -v mono > /dev/null || die "no mono (sudo apt install mono-devel)"
+if [ ! -d "$NASM_DIR/mu_nasm" ]; then
+	rm -rf "$NASM_DIR.new"; mkdir -p "$NASM_DIR.new"
+	curl -fsSL --retry 5 -o "$NASM_DIR.new/mu_nasm.nupkg" "$NASM_URL/mu_nasm/$NASM/mu_nasm.$NASM.nupkg" || die "could not download mu_nasm"
+	echo "$NASM_SHA  $NASM_DIR.new/mu_nasm.nupkg" | sha256sum -c --quiet || die "mu_nasm is not the expected file (checksum)"
+	unzip -q "$NASM_DIR.new/mu_nasm.nupkg" 'mu_nasm/*' -d "$NASM_DIR.new" || die "could not unpack mu_nasm"
+	chmod +x "$NASM_DIR".new/mu_nasm/Linux-*/*      # (the package carries no execute permission)
+	rm -rf "$NASM_DIR"; mv "$NASM_DIR.new" "$NASM_DIR"
+fi
 # (the tools stuart fetches -- BaseTools, nasm, the crypto binaries -- are brought up to date first: they remember the
 # folder they were fetched into, and a moved tree refuses them otherwise)
 (cd "$MU" && CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- "$MU/.venv/bin/python3" Platforms/Xiaomi/popsiclePkg/DeviceBuild.py \
