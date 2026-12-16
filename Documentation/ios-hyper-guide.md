@@ -29,6 +29,24 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
   from Apple's servers (sites such as ipsw.me list Apple's own download links). It must be exactly this one.
 - **Optional, for App Store downloads:** a Mac with Apple silicon, signed in to the App Store with your Apple ID.
 
+## The easy way on Windows
+
+On a Windows PC a program does sections 1 to 7 for you and asks before each step:
+
+1. Get the phone ready as in section 0: unlocked, rooted, USB debugging on, HyperOS running, cable connected.
+2. Download this project (on its GitHub page: **Code > Download ZIP**) and unpack it.
+3. Open `tools\ios-hyper\windows` and double-click **`ios-hyper.cmd`**. If Windows warns about a file from the internet,
+   choose *More info > Run anyway*.
+
+It checks the PC and the phone, offers to install what is missing (Ubuntu, the build tools, adb), downloads iOS from Apple,
+copies your phone's own files, and builds. Then it asks whether to put iOS on the phone: the storage, the boot menu, one try
+from memory, and only then the menu for good. It has the same checks and backups as the steps below, because it runs the
+same scripts. It can be closed and started again at any time: it goes on where it was.
+
+`ios-hyper.cmd -CheckOnly` only checks and changes nothing; `-BuildOnly` stops before the phone; `-Language zh` is Chinese.
+
+This is new: please report how it went. The sections below are the same by hand, and for Linux.
+
 ## 1. Install the build tools
 
 On Ubuntu (or in WSL's Ubuntu):

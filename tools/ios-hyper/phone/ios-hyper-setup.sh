@@ -2,6 +2,7 @@
 # ios-hyper-setup.sh (2026-12-12) -- run as root on HyperOS (slot a): makes slot b the iOS boot menu.
 #
 #   sh ios-hyper-setup.sh BOOT_B_IMAGE [SHA256]
+#   sh ios-hyper-setup.sh --check BOOT_B_IMAGE [SHA256]     only step 1, the checks: changes nothing
 #
 # 1. checks: running from slot a, root, the image's checksum, slot b's core firmware identical to slot a's
 #    (xbl, tz, hyp, abl, uefi, aop, devcfg, ...: no anti-rollback question can come up)
@@ -15,6 +16,8 @@
 # Plain HyperOS again: touch /data/adb/ios-hyper.off (or delete /data/adb/service.d/ios-hyper.sh), then fastboot set_active a.
 # Undo: fastboot set_active a (or nothing: slot a stays the active one until the switch).
 set -e
+CHECK=
+if [ "$1" = --check ]; then CHECK=1; shift; fi
 IMG=$1
 WANT=$2
 BN=/dev/block/by-name
@@ -44,6 +47,7 @@ for p in xbl xbl_config abl tz hyp uefi uefisecapp aop aop_config devcfg keymast
 	[ "$A" = "$B" ] || die "slot b's $p differs from slot a's: not going on (firmware versions)"
 done
 say "slot b's core firmware is identical to slot a's"
+[ -z "$CHECK" ] || { say "only checked: nothing was changed"; exit 0; }
 
 mkdir -p $BK
 # (recovery: vbmeta chains it; an empty one = slot refused. vbmeta: the two slots' copies can differ in a few bytes on a

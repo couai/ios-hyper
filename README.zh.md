@@ -23,6 +23,10 @@
 
 **[分步指南](Documentation/ios-hyper-guide.md)**（目前只有英文版）：需要准备什么、如何构建、如何安装、如何撤销。
 
+**Windows 用户可以使用一键安装程序：** 下载本项目（**Code > Download ZIP**），解压后双击
+`tools\ios-hyper\windows\ios-hyper.cmd`。它会检查电脑和手机、从 Apple 下载 iOS、完成构建，并在每个会写入手机的步骤之前询问你。
+程序支持中文。
+
 简要步骤：
 
 ```sh
