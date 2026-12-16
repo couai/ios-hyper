@@ -798,6 +798,8 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define HID_CLIENT_RATE_CONTROLLED      3       /* what IOHIDEventSystemClientCreate() makes */
 #define HID_PAGE_DIGITIZER              0x0d
 #define HID_USAGE_TOUCH_SCREEN          0x04
+#define HID_PAGE_DESKTOP                0x01
+#define HID_USAGE_KEYBOARD              0x06
 #define HID_PAGE_CONSUMER               0x0c
 #define HID_USAGE_CONSUMER_CONTROL      0x01
 #define HID_USAGE_POWER                 0x30    /* the lock button */
@@ -963,11 +965,12 @@ static const struct virtual_service_callbacks service_callbacks = {
  * how fast the machine is and on how many processors it has, so no fixed delay avoids it:
  * the service is made again until the server has opened it.
  *
- * KEPT, if not NULL, is given the service's own state, for a caller that reads what clients set on it.
+ * KEPT, if not NULL, is given the service's own state, for a caller that reads what clients set on it. MORE, if not
+ * NULL, are properties of its own, over those every service of ours has (a keyboard's, which is not built in).
  */
 static IOHIDServiceClientRef
-make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
-    struct service **kept)
+make_service_with(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    struct service **kept, CFDictionaryRef more)
 {
 	struct service *made = calloc(1, sizeof(*made));
 	IOHIDServiceClientRef service = NULL;
@@ -995,6 +998,14 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
 	if (display) {
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
+	}
+	if (more != NULL && CFDictionaryGetCount(more) <= 16) {
+		const void *keys[16], *values[16];
+
+		CFDictionaryGetKeysAndValues(more, keys, values);
+		for (CFIndex i = 0; i < CFDictionaryGetCount(more); i++) {
+			CFDictionarySetValue(properties, keys[i], values[i]);
+		}
 	}
 	/* (the dictionary holds what it was given: these references are let go) */
 	CFRelease(name);
@@ -1027,6 +1038,13 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
 		service = NULL;
 	}
 	return service;
+}
+
+static IOHIDServiceClientRef
+make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    struct service **kept)
+{
+	return make_service_with(client, product, page, usage, display, kept, NULL);
 }
 
 static IOHIDServiceClientRef
@@ -1347,6 +1365,8 @@ cm_orientation_hooks(void)
 #include "hid_gyro.h"
 /* ... and the sensor hub's ambient light, proximity, compass and barometer (2026-12-02) */
 #include "hid_hub.h"
+/* ... and the keyboards bluetoothd connects, each as one more */
+#include "hid_devices.h"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a
@@ -1420,6 +1440,7 @@ input_thread(__unused void *arg)
 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
 		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
+		hid_start(client);              /* (Bluetooth keyboards, as they come: hid_devices.h) */
 		hub_start(client, buttons);     /* (light, proximity, compass, barometer, raise to wake: hid_hub.h; before the line below) */
 	}
 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);

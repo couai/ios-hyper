@@ -26,3 +26,9 @@ config IOKIT_KEYSTORE
 	def_bool y
 	help
 	  AppleKeyStore for a device without a passcode (MiniAppleKeyStore.cpp).
+
+config IOKIT_HID_RESOURCE
+	def_bool y
+	help
+	  IOHIDResource: the HID devices programs make through IOHIDUserDevice (bluetoothd's keyboards and game
+	  controllers), to /dev/hakios-hid for backboardd (MiniIOHIDResource.cpp, board/hid.c).
