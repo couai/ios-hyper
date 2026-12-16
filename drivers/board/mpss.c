@@ -4202,7 +4202,7 @@ hakios_mpss_qrtr(void)
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
 static volatile bool link_wanted, link_runs;
-static volatile bool modem_dead;        /* (2026-12-16) it crashed: until the next boot nothing is asked of it (nas_thread()) */
+static volatile bool modem_dead;          /* (2026-12-16) it crashed: until the next boot nothing is asked of it (nas_thread()) */
 
 /* Everything the modem says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
 static void
@@ -6412,6 +6412,11 @@ radio_name(uint8_t radio)
 
 static void wds_advance(void);
 static volatile bool sim_absent;          /* no card in any slot (slot_watch()) */
+/* (2026-12-16, issue #7) no card, or the modem crashed: there is nothing to search with (components/cellular/cellular.m: still,
+ * empty bars instead of the searching ones) */
+static int cellular_no_service;
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_no_service, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_no_service, 0,
+    "1: no SIM in any slot, or the modem crashed");
 static volatile bool wds_registered;      /* NAS says the modem is registered (set by nas_changed) */
 static void probe_dump(const char *who, const uint8_t *m, size_t length);
 
@@ -7695,6 +7700,7 @@ slot_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 		return;
 	}
 	sim_absent = !sim_absent;
+	cellular_no_service = sim_absent || modem_dead;
 	if (sim_absent) {
 		cellular_iccid[0] = 0;          /* (the next card has its own) */
 	}
@@ -11075,7 +11081,8 @@ nas_thread(__unused void *parameter, __unused wait_result_t result)
 				    "boot\n", now_us() / 1000000ull, text, sim_absent ? "out" : "in", slot_questions, nas_polls);
 				wds_handle = 0;
 				data_session_stop("the modem crashed");
-				cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+				cellular_no_service = 1;        /* (cellular_up stays: at 0 the status bar is no longer looked after) */
+				cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
 				cellular_operator[0] = 0;
 			}
 			sleep_ms(100);

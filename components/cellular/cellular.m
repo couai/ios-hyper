@@ -2031,6 +2031,16 @@ cc27_toggle(id self, const char *how)
 static id cc27_last_weak;
 static void cc27_remember(id vc) { objc_storeWeak(&cc27_last_weak, vc); }
 
+/* no SIM in any slot, or the modem crashed (drivers/board/mpss.c) */
+static bool
+no_service(void)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+
+	return sysctlbyname("kern.hakios.cellular_no_service", &v, &n, NULL, 0) == 0 && v != 0;
+}
+
 typedef id (*cell_entry_fn)(Class, SEL, long long, id, id, id, BOOL, BOOL, BOOL, BOOL, BOOL, long long, BOOL, long long,
     long long, BOOL);
 static cell_entry_fn orig_cell_entry;
@@ -2043,6 +2053,13 @@ my_cell_entry(Class cls, SEL _cmd, long long type, id string, id crossfade, id b
 {
 	if (!data_switch_on()) {
 		type = 0;       /* (no network type while mobile data is off) */
+	}
+	if (status == 3) {
+		type = 0;       /* (2026-12-16, issue #7: searching, the bar said LTE -- there is no network to name) */
+		if (no_service()) {
+			status = 5;     /* without a SIM nothing is searched for: the bars stand still, empty */
+			display = 0;
+		}
 	}
 	return orig_cell_entry(cls, _cmd, type, string, crossfade, badge, wifi_calling, forwarding, sos_disabled, sos, bootstrap,
 	    status, low_data, raw, display, display_raw);
@@ -2387,6 +2404,27 @@ hakios_cellular_init(void)
 					hook_cell_entry();
 				}
 			});
+			/*
+			 * (2026-12-16) the SIM taken out or put in: sb_cellular.c publishes when bars, name or type change, and the
+			 * modem may have said "not registered" before the empty slot was seen
+			 */
+			static dispatch_source_t watch;
+
+			watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+			dispatch_source_set_timer(watch, dispatch_time(DISPATCH_TIME_NOW, 12 * (int64_t)NSEC_PER_SEC), 5 * NSEC_PER_SEC,
+			    NSEC_PER_SEC);
+			dispatch_source_set_event_handler(watch, ^{
+				static bool was;
+				bool now = no_service();
+
+				if (now != was) {
+					was = now;
+					@autoreleasepool {
+						statusbar_republish();
+					}
+				}
+			});
+			dispatch_resume(watch);
 		}
 		/* (2026-12-15) airplane mode as iOS kept it, to the kernel (a restart with it on stays in airplane mode) */
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
