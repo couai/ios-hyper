@@ -4,6 +4,8 @@
  * It only consumes reports. It never changes modem registration or radio power.
  */
 #include <sys/board/nas.h>
+
+uint8_t hakios_nas_nr_available = 255, hakios_nas_nr_restricted = 255;
 #include <sys/systm.h>
 #include <sys/board/qrtr.h>
 #include "log.h"
@@ -331,6 +333,8 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	if (message == 0x4d && nr_available != 0xff) {
 		bool offered = nr_available == 1 && nr_restricted != 1;
 
+		hakios_nas_nr_available = nr_available;
+		hakios_nas_nr_restricted = nr_restricted;
 		nr_not_offered = offered ? 0 : nr_not_offered + 1;
 		if (offered != nr_offered && (offered || nr_not_offered >= 3)) {
 			nr_offered = offered;

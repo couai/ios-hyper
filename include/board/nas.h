@@ -6,6 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* the last Get System Info: does the LTE cell offer 5G, and is this phone kept from it (255: not told) */
+extern uint8_t hakios_nas_nr_available, hakios_nas_nr_restricted;
+
 struct hakios_nas_state {
 	bool registered;
 	bool has_signal;

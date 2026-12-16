@@ -4202,6 +4202,7 @@ hakios_mpss_qrtr(void)
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
 static volatile bool link_wanted, link_runs;
+static volatile bool modem_dead;        /* (2026-12-16) it crashed: until the next boot nothing is asked of it (nas_thread()) */
 
 /* Everything the modem says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
 static void
@@ -4247,6 +4248,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				gave_up = true;
 				printf("mpss: link: THE MODEM SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
+				modem_dead = true;
 			}
 		}
 		for (;;) {
@@ -6476,10 +6478,12 @@ void hakios_cell_nas_summary(char *out, size_t size);
 void
 hakios_cell_nas_summary(char *out, size_t size)
 {
-	snprintf(out, size, "NAS %s%s, %s %d dBm, %d bars, network \"%s\", %u changes, asked %u answered %u, data session %s",
+	snprintf(out, size, "NAS %s%s, %s %d dBm, %d bars, network \"%s\", %u changes, asked %u answered %u, data session %s; 5G on this "
+	    "cell %u, kept from it %u (255: not told); SIM %s%s",
 	    nas_opened ? "" : "(closed) ", nas.connected ? (cellular_registered ? "registered" : "NOT REGISTERED") : "NOT THERE",
 	    radio_name((uint8_t)cellular_radio), cellular_dbm, cellular_bars, cellular_operator, nas_changes, nas_polls, nas.answers,
-	    wds_registered ? "allowed" : "not allowed");
+	    wds_registered ? "allowed" : "not allowed", hakios_nas_nr_available, hakios_nas_nr_restricted, sim_absent ? "out" : "in",
+	    modem_dead ? "; THE MODEM CRASHED" : "");
 }
 
 /* A datagram for our DMS port: the answer to our one question. From the link's thread. */
@@ -6820,6 +6824,7 @@ static bool keep;                       /* (defined below: the DSP and the link 
 #define QMI_WDS                 0x01
 #define WDS_START_NETWORK_INTERFACE 0x0020
 #define WDS_STOP_NETWORK_INTERFACE 0x0021
+#define WDS_PACKET_SERVICE_STATUS 0x0022        /* indication: TLV 0x01, 1 = disconnected, 2 = connected */
 #define WDS_GET_CURRENT_SETTINGS 0x002d
 #define WDS_BIND_MUX_DATA_PORT  0x00a2
 #define WDS_SET_IP_FAMILY       0x004d
@@ -6840,6 +6845,7 @@ static uint64_t wds_last_try;           /* when the bind or the session was last
 static uint32_t wds_handle;
 static void wds_send_start(void);
 static void data_session_stop(const char *why);
+static bool data_restart;               /* the data session to be started again (mobile data on, airplane mode off, ended by the network) */
 
 /*
  * Before the session, the modem is told where its data goes and how it is framed, in the order
@@ -6997,7 +7003,17 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 	}
 	probe_dump("wds", m, length);
 	message = (uint16_t)(m[3] | m[4] << 8);
-	if (m[0] == 2 && message == WDS_START_NETWORK_INTERFACE) {
+	if (m[0] == 4 && message == WDS_PACKET_SERVICE_STATUS && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1 &&
+	    v[0] == 1 && (wds_up || cellular_data)) {
+		/*
+		 * (2026-12-16, issue #7) The network, or the SIM taken out, ended the session. Not looked at before: en1 stayed up
+		 * with the old address and mobile data was dead until the next boot. Let go of, and started again once registered
+		 * (cellular_mode_apply(), every 2 s). Our own stop has cleared both flags before its indication comes.
+		 */
+		wds_handle = 0;         /* (it is gone: nothing to ask the modem to stop) */
+		data_session_stop("ended by the network or the modem");
+		data_restart = data_wanted();
+	} else if (m[0] == 2 && message == WDS_START_NETWORK_INTERFACE) {
 		uint32_t result = ~0u, error = ~0u, reason = ~0u;
 
 		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
@@ -7650,7 +7666,7 @@ uim_ask_slots(void)
  * nas_keep_registered() does the SIM's steps again if the modem does not register by itself. modem_slot_watch_off=1: not.
  */
 static struct hakios_qrtr_port *slot_port;
-static uint32_t slot_node, slot_port_number;
+static uint32_t slot_node, slot_port_number, slot_questions;
 
 static void
 slot_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
@@ -7719,7 +7735,7 @@ slot_watch(void)
 			qrtr_lookup(slot_port, QMI_UIM, 0, 0);
 		}
 	} else if (slot_port_number != 0) {
-		(void)qrtr_send(slot_port, slot_node, slot_port_number, question, sizeof(question));
+		slot_questions += qrtr_send(slot_port, slot_node, slot_port_number, question, sizeof(question)) == 0;
 	}
 }
 
@@ -10950,7 +10966,6 @@ nas_keep_registered(void)
  * the modem's answers, which the link's thread brings. A step the modem refuses is tried again after 5 s.
  */
 static uint64_t mode_retry_at;
-static bool data_restart;               /* the data session to be started again (mobile data on, airplane mode off) */
 
 static bool
 cellular_mode_pending(void)
@@ -11041,6 +11056,31 @@ static void
 nas_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	while (nas_wanted) {
+		if (modem_dead) {
+			static bool shown;
+
+			/* (2026-12-16) bars, carrier and en1 of before the crash stayed, and every question waited 5 s for nothing */
+			if (!shown) {
+				char text[257];
+				uint32_t size = 0, at = smem_item(ITEM_CRASH_REASON, &size);
+
+				shown = true;
+				bzero(text, sizeof(text));
+				if (at != 0 && size != 0) {
+					smem_peek(at, text, size < sizeof(text) - 1 ? size : sizeof(text) - 1);
+					printable(text, sizeof(text), text, sizeof(text));
+				}
+				/* (a line that starts so is kept whatever the log loses: loader_keep_wanted()) */
+				tell("hakios: crash of the modem at %llu s: \"%s\" (SIM %s, slots asked %u times, NAS %u); no service until the next "
+				    "boot\n", now_us() / 1000000ull, text, sim_absent ? "out" : "in", slot_questions, nas_polls);
+				wds_handle = 0;
+				data_session_stop("the modem crashed");
+				cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+				cellular_operator[0] = 0;
+			}
+			sleep_ms(100);
+			continue;
+		}
 		cellular_mode_apply();
 		dms_ask_revision();      /* (2026-12-15) for Settings' About: the firmware revision and the IMEI */
 		dms_ask_imei2();         /* (2026-12-15) for Settings' About: the second IMEI */
