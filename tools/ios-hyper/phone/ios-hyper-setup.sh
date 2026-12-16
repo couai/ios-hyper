@@ -7,7 +7,7 @@
 #    (xbl, tz, hyp, abl, uefi, aop, devcfg, ...: no anti-rollback question can come up)
 # 2. backs up every slot b partition it writes, into /data/local/tmp/ios-hyper-backup/ (pull them to a computer)
 # 3. copies from slot a to slot b what differs or is empty there and the bootloader needs:
-#    imagefv modem modemfirmware dsp bluetooth pdp_cdb vendor_boot init_boot dtbo   (slot a is only read)
+#    imagefv modem modemfirmware dsp bluetooth pdp_cdb vendor_boot init_boot dtbo recovery vbmeta   (slot a is only read)
 # 4. writes BOOT_B_IMAGE into boot_b and reads it back
 # 5. installs ios-hyper-service.sh (next to this script) as /data/adb/service.d/ios-hyper.sh: after every HyperOS start
 #    it makes slot b active again, so every power-on shows the menu (Volume Up / Down move, Power confirms)
@@ -38,7 +38,7 @@ BSZ=$(blockdev --getsize64 $BN/boot_b)
 head -c 8 "$IMG" | grep -q ANDROID! || die "not a boot image"
 
 for p in xbl xbl_config abl tz hyp uefi uefisecapp aop aop_config devcfg keymaster qupfw cpucp shrm tz_qti_config \
-	tz_ac_config hyp_ac_config xbl_ac_config secretkeeper soccp tme_fw tme_config tme_seq_patch featenabler vbmeta; do
+	tz_ac_config hyp_ac_config xbl_ac_config secretkeeper soccp tme_fw tme_config tme_seq_patch featenabler; do
 	[ -e $BN/${p}_a ] && [ -e $BN/${p}_b ] || continue
 	A=$(sha256sum $BN/${p}_a | cut -c1-32); B=$(sha256sum $BN/${p}_b | cut -c1-32)
 	[ "$A" = "$B" ] || die "slot b's $p differs from slot a's: not going on (firmware versions)"
@@ -46,7 +46,9 @@ done
 say "slot b's core firmware is identical to slot a's"
 
 mkdir -p $BK
-COPY="imagefv modem modemfirmware dsp bluetooth pdp_cdb vendor_boot init_boot dtbo recovery"   # (recovery: vbmeta chains it; an empty one = slot refused)
+# (recovery: vbmeta chains it; an empty one = slot refused. vbmeta: the two slots' copies can differ in a few bytes on a
+# phone whose firmware is the same in both, issue #11; slot a's is the one that starts HyperOS, with these partitions)
+COPY="imagefv modem modemfirmware dsp bluetooth pdp_cdb vendor_boot init_boot dtbo recovery vbmeta"
 for p in $COPY boot; do
 	[ -e $BK/${p}_b.img ] || dd if=$BN/${p}_b of=$BK/${p}_b.img bs=4M 2>/dev/null
 done
