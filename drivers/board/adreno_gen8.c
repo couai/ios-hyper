@@ -2757,6 +2757,8 @@ preempt_poll(void)
 	return false;
 }
 
+static uint32_t gen8_recoveries_run;    /* in this run, never begun again */
+
 static void
 preempt_say(void)
 {
@@ -2769,6 +2771,7 @@ preempt_say(void)
 	    preempt_stat.completed, preempt_stat.faulted, ns / 1000, longest / 1000, preempt_stat.submitted[0],
 	    preempt_stat.submitted[1], preempt_stat.full[0], preempt_stat.full[1], cur_ring,
 	    preempt_state == PREEMPT_FAULTED ? " (FAULTED: no more switches)" : "");
+	say("gpu: the core recovered %u times in this run so far\n", gen8_recoveries_run);   /* (a line of its own: 192 bytes each) */
 }
 
 static void
@@ -3630,6 +3633,7 @@ gen8_gpu_recover(void)
 		return false;
 	}
 	gen8_recoveries++;
+	gen8_recoveries_run++;
 	if (preempt_on) {
 		lck_mtx_lock(preempt_lock);
 	}
