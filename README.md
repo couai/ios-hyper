@@ -27,6 +27,7 @@ files you have: Apple's iOS download (IPSW) and your own phone's firmware, which
 **On Windows, a program does it with you:** download this project (**Code > Download ZIP**), unpack it and double-click
 `tools\ios-hyper\windows\ios-hyper.cmd`. It checks your PC and phone, downloads iOS from Apple, builds, and asks before every
 step that writes to the phone ([more](Documentation/ios-hyper-guide.md#the-easy-way-on-windows)).
+It is new: its build was tested on a fresh Ubuntu, its phone steps not yet on a real phone, so back up first.
 
 In short:
 

@@ -45,7 +45,11 @@ same scripts. It can be closed and started again at any time: it goes on where i
 
 `ios-hyper.cmd -CheckOnly` only checks and changes nothing; `-BuildOnly` stops before the phone; `-Language zh` is Chinese.
 
-This is new: please report how it went. The sections below are the same by hand, and for Linux.
+It needs about 80 GB of free space on C: and 1 to 2 hours for the first build.
+
+This is new. Checking, installing the tools and the whole build were tested on a freshly installed Ubuntu. Putting iOS on
+the phone through this program was only tested on a simulated phone; the scripts it runs there are the ones of sections 5
+to 7. Back up your phone first, and please report how it went. The sections below are the same by hand, and for Linux.
 
 ## 1. Install the build tools
 
@@ -54,7 +58,7 @@ On Ubuntu (or in WSL's Ubuntu):
 ```sh
 sudo apt install git curl python3 python3-venv make clang lld llvm clang-21 lld-21 llvm-21 cmake ninja-build bison flex \
     zstd xz-utils 7zip unzip rsync golang binutils-aarch64-linux-gnu libssl-dev adb fastboot \
-    autoconf automake m4 perl uuid-dev glslang-tools spirv-tools mono-devel
+    autoconf automake m4 perl uuid-dev glslang-tools spirv-tools mono-devel libncurses-dev libcrypt-dev
 ```
 
 Then four tools that apt does not have:

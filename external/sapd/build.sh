@@ -15,7 +15,13 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 HERE=$EXT_DIR/sapd
 ext_need sdk ldid go cmake ninja curl patch
 [ -x "$DARWIN_LD" ] || ext_die "no ld64 at $DARWIN_LD (theos' toolchain, or DARWIN_LD=FILE)"
-command -v ldid > /dev/null || { PATH=$(dirname "$LDID"):$PATH; export PATH; }       # (build-ios.sh calls ldid by name)
+# build-ios.sh calls ldid by name. Only ldid goes on PATH: theos' folder also has an ld (Apple's ld64), which gcc and go
+# would then take for this computer's own linker
+if ! command -v ldid > /dev/null; then
+	mkdir -p "$EXT/ldid-bin"
+	ln -sf "$LDID" "$EXT/ldid-bin/ldid"
+	PATH=$EXT/ldid-bin:$PATH; export PATH
+fi
 ext_file https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz \
 	ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4 "$EXT/unicorn-2.1.4.tar.gz"
 D=$EXT/sapd

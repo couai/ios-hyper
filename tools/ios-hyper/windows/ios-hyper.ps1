@@ -204,6 +204,18 @@ function Test-Phone {
     }
 }
 
+# a phone that is not there stops only what needs it: not a build whose phone files are already copied
+function Test-PhoneForBuild {
+    $script:HaveFiles = (Invoke-Ubuntu 'test -f ~/ios-hyper-files/phone/SOURCE.txt && echo yes') -contains 'yes'
+    $before = $script:Problems
+    Test-Phone
+    $script:PhoneLater = $script:HaveFiles -and $script:Problems.Count -gt $before.Count
+    if ($script:PhoneLater) {
+        $script:Problems = $before
+        Write-Note (T "The build does not need the phone: its files are already copied. It is needed again to put iOS on it." '构建不需要手机：手机文件已经复制。安装 iOS 时才再次需要手机。')
+    }
+}
+
 # ---- the PC's steps
 function Install-Tools {
     if (-not $script:MissingTools.Count) { return }
@@ -250,6 +262,7 @@ mv "`$F.part" "`$F"
 
 function Copy-PhoneFiles {
     Write-Title (T "Your phone's own files (about 500 MB, only read)" '您手机自己的文件（约 500 MB，只读取）')
+    if ($script:HaveFiles) { Write-Good (T 'already copied (to copy again, e.g. after a HyperOS update, delete ~/ios-hyper-files/phone in Ubuntu)' '已经复制（如需重新复制，例如澎湃OS更新后，请删除 Ubuntu 中的 ~/ios-hyper-files/phone）'); return }
     $adb = $script:Adb.Replace('\', '/')
     Invoke-Ubuntu @"
 set -e
@@ -383,8 +396,7 @@ try {
     Write-Host (T 'This program checks and builds on this PC first. It asks before every step that writes to your phone.' '本程序先在这台电脑上检查和构建。每个会写入手机的步骤都会先询问您。')
     $script:MissingTools = @()
     Test-Computer
-    if (-not $script:Problems.Count) { Test-Tools }
-    Test-Phone
+    if ($script:Problems.Count) { Test-Phone } else { Test-Tools; Test-PhoneForBuild }
     if ($script:Problems.Count) {
         Write-Title (T "Not ready yet: $($script:Problems.Count) thing(s) to fix" "尚未就绪：有 $($script:Problems.Count) 个问题需要解决")
         $script:Problems | ForEach-Object { Write-Host "  - $_" }
@@ -406,6 +418,10 @@ try {
     if ($BuildOnly -or -not (Read-Yes (T 'Put it on the phone now? (You are asked again before each step)' '现在安装到手机吗？（每一步之前都会再次询问）') -Phone)) {
         Write-Line (T "Your phone has not been changed. Start this again to go on, or follow the guide's sections 5 to 7: $Guide" "手机未做任何更改。重新运行即可继续，或按照指南第 5 到 7 节操作：$Guide")
         exit 0
+    }
+    if ($script:PhoneLater) {
+        Test-Phone
+        if ($script:Problems.Count) { throw (T 'The phone is not ready (above). Start this again when it is; the build is kept.' '手机尚未就绪（见上）。准备好后请重新运行；构建结果会保留。') }
     }
     Install-Phone
 } catch {
