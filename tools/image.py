@@ -116,13 +116,30 @@ def payload_entries(data):
 # ---- the boot image -------------------------------------------------------------------------------------------------
 
 def boot_image_parts(data):
-    """(header version, the kernel's bytes) of an Android boot image, version 0 to 2."""
+    """(header version, the kernel's bytes) of an Android boot image, version 0 to 2, 3 or 4."""
     if data[:8] != b'ANDROID!':
         die('not an Android boot image')
     kernel_size, = struct.unpack_from('<I', data, 8)
-    page, version = struct.unpack_from('<II', data, 36)
-    if version not in (0, 1, 2) or page == 0:
-        die(f'a boot image of header version {version}, page {page}: only 0 to 2 are read here')
+    if len(data) >= 44:
+        version, = struct.unpack_from('<I', data, 40)
+    else:
+        die('a boot image shorter than its header')
+    if version in (0, 1, 2):
+        page, version = struct.unpack_from('<II', data, 36)
+        if page == 0:
+            die(f'a boot image of header version {version}, page {page}: only 0 to 4 are read here')
+    elif version in (3, 4):
+        # boot_img_hdr_v3/v4: header one 4096-byte page; header_size at offset 20 (1580 / 1584), then
+        # kernel page(s) and ramdisk page(s); v4 has a 4096-byte signature block after the ramdisk.
+        header_size, = struct.unpack_from('<I', data, 20)
+        want = 1584 if version == 4 else 1580
+        if header_size != want:
+            die(f'a boot image of header version {version}: header_size {header_size}, wanted {want}')
+        page = 4096
+    else:
+        die(f'a boot image of header version {version}: only 0 to 4 are read here')
+    if page == 0 or page + kernel_size > len(data):
+        die(f'a boot image of header version {version}, page {page}: kernel past the image end')
     return version, data[page:page + kernel_size]
 
 

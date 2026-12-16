@@ -38,6 +38,8 @@ PAYLOAD_MAX = 0x04000000         # what the payload reservation of the UEFI's me
 # The bootloaders that start these UEFIs take the kernel from its place in the file and ignore them.
 BASE, KERNEL_OFFSET, RAMDISK_OFFSET, TAGS_OFFSET, DTB_OFFSET = 0x10000000, 0x00008000, 0x01000000, 0x00000100, 0x01f00000
 PAGE = 2048
+BOOT_ARGS_SIZE, BOOT_EXTRA_ARGS_SIZE = 512, 1024
+BOOT_IMAGE_V4_SIGNATURE_SIZE = 4096
 RAMDISK = b'dummy'               # a bootloader may refuse an image without one; the UEFI never reads it
 UEFI_FILES = ('SILICIUM_UEFI.fd', 'BootShim.bin', 'device-tree.dtb')
 
@@ -56,9 +58,25 @@ def uefi_board(name):
 
 
 def boot_image(kernel, header_version):
-    """An Android boot image, version 0, 1 or 2, of a kernel and the placeholder ramdisk."""
-    if header_version not in (0, 1, 2):
-        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1 and 2 are made here')
+    """An Android boot image, version 0, 1, 2 or 4, of a kernel and the placeholder ramdisk."""
+    if header_version not in (0, 1, 2, 4):
+        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1, 2 and 4 are made here')
+    if header_version >= 3:
+        # boot_img_hdr_v3/v4: no sha1/load addresses (the bootloader loads from its own map); page size 4096;
+        # v4 adds signature_size (4096) and a 4096-byte boot signature block at the end (zeros: unlocked boot).
+        header_size = 1584 if header_version == 4 else 1580
+        header = struct.pack('<8sIIII', b'ANDROID!', len(kernel), len(RAMDISK), 0, header_size)
+        header += struct.pack('<4I', 0, 0, 0, 0)
+        header += struct.pack('<I', header_version)
+        header += b'\0' * (BOOT_ARGS_SIZE + BOOT_EXTRA_ARGS_SIZE)
+        if header_version == 4:
+            header += struct.pack('<I', BOOT_IMAGE_V4_SIGNATURE_SIZE)
+        def page_v3(data):
+            return data + b'\0' * (-len(data) % 4096)
+        out = page_v3(header) + page_v3(kernel) + page_v3(RAMDISK)
+        if header_version == 4:
+            out += b'\0' * BOOT_IMAGE_V4_SIGNATURE_SIZE
+        return out
     sha = hashlib.sha1()
     for part in (kernel, RAMDISK, b''):                   # kernel, ramdisk, second stage
         sha.update(part)
