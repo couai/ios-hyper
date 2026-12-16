@@ -97,6 +97,7 @@ and patched there; none of their code is kept here, except our patch files, whic
 | [ldid](https://github.com/ProcursusTeam/ldid) | AGPL-3.0 | Signing, *fetched* (Procursus package) |
 | [theos](https://github.com/theos/theos) and its iPhoneOS 16.5 SDK | per component | Toolchain on the build machine (not distributed) |
 | [ipsw](https://github.com/blacktop/ipsw) (blacktop) | MIT | Unpacking Apple's IPSW on the build machine |
+| [arm64-opencore](https://github.com/shimoku74/arm64-opencore) (shimoku74) | APSL-2.0 | `drivers/iokit/MiniIOHIDResource.cpp` and `drivers/board/hid.c` (Bluetooth keyboards), and what iOS 27 asks of IOSurface (`drivers/iokit/MiniIOSurface.cpp`) |
 | [ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (DenialOfGravity) and other Darwin phone ports | MIT / APSL-2.0 | Ideas for calls, location and modem bridging, credited beside the code |
 
 Data that comes from **your** phone or from Apple is never part of this repository; the build makes it from your own

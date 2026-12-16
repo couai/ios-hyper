@@ -98,6 +98,20 @@ port of iOS built on it, APSL 2.0):
 | `0x10` | LE Read Periodic Advertiser List Size answered: after the one extended-advertising command of the initialisation, a controller may refuse legacy LE scanning. |
 | `0x20` | LE commands a Qualcomm controller refuses answered done, never sent: 0x2007 (Read Advertising Physical Channel Tx Power, 0 dBm: bluetoothd restarts when it fails), 0x2024, 0x2031, 0x2074, 0x207d (the iOS 16.5 port on popsicle). |
 
+## Keyboards and game controllers
+
+Once a keyboard, mouse or game controller is connected, bluetoothd makes a HID device of its own through IOKit's
+`IOHIDResource`; where there is none it drops the connection. `drivers/iokit/MiniIOHIDResource.cpp` is that service, and
+hands the device and its reports to `/dev/hakios-hid` (`drivers/board/hid.c`). In the window server
+`userland/userland/src/hid_devices.h` reads them, and `hid_keys.h` makes key events of a keyboard's reports.
+
+- **Keyboards**: their keys and media keys. The host test holds it; no keyboard has been tried on a phone yet.
+- **Game controllers**: a DualShock 4 stays connected and its reports arrive. Nothing gives them to games yet.
+- **Mice**: nothing is made of their reports.
+
+The log says `hid: bluetoothd made device 1, "...": a report descriptor of N bytes` and
+`hid: device 1: a report of N bytes`.
+
 ## What the log says
 
 `tools/logcheck.py` (and the end of `./bench run`) has three rows for it: the controller (`bt-uart:`), the service
@@ -128,6 +142,7 @@ What each failure means: [troubleshooting.md](troubleshooting.md), "Bluetooth". 
 | `workbench/bt_hci_test.c` | Packets' lengths; what is answered here and what goes to the controller; the controller's events as bluetoothd is to see them. |
 | `workbench/bt_qca_test.c` | The firmware's files told apart, every byte in segments, which answers each mode leaves out, what an answer says. |
 | `workbench/bt_queue_test.c` | The line and the ring, held to a plain list over twenty thousand steps. |
+| `workbench/hid_keys_test.c` | A keyboard's report descriptor and reports made into keys going down and up, and broken ones that must do no harm. |
 | `workbench/bt_host_test.c` | The kernel control, one socket at a time: a second refused while one is connected, and the first one's half-written packet reaching the controller whole; what comes from a socket that is not the connected one refused. |
 
 `bt_host.c` itself -- Skywalk, the kernel control, the nodes -- is the kernel's glue around those, and is compiled by the
