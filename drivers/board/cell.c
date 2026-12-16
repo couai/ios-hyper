@@ -513,7 +513,7 @@ cell_poll(void)
 			printf("cell: rings: %s\n", rings);
 			{
 				extern void hakios_cell_nas_summary(char *, size_t);
-				char nas_line[200];
+				char nas_line[360];
 
 				hakios_cell_nas_summary(nas_line, sizeof(nas_line));
 				printf("cell: %s\n", nas_line);
