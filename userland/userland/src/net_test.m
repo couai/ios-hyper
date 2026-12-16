@@ -742,13 +742,14 @@ host_name(void)
 	CFTypeRef host = system != NULL && CFGetTypeID(system) == CFDictionaryGetTypeID() ?
 	    CFDictionaryGetValue(system, CFSTR("HostName")) : NULL;
 	if (host != NULL) {
-		SCPreferencesUnlock(prefs);
-		CFRelease(prefs);
+		/* (read before prefs goes: the string is prefs' own, and was read after it -- signal 11 here every boot) */
 		if (CFGetTypeID(host) == CFStringGetTypeID()) {
 			printf("net_test: name: host name there (%ld characters): left as it is\n", (long)CFStringGetLength(host));
 		} else {
 			printf("net_test: name: host name there, not a string: left as it is\n");
 		}
+		SCPreferencesUnlock(prefs);
+		CFRelease(prefs);
 		return;
 	}
 	if (computer == NULL || CFGetTypeID(computer) != CFStringGetTypeID() || CFStringGetLength(computer) == 0) {

@@ -59,6 +59,10 @@ SKIP_SYSTEM_LIBRARY = ('PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
 # components/cellular/cellular.m)
 FRAMEWORKS = ('System/Library/Frameworks/', 'System/Library/PrivateFrameworks/')
 SMALL = 4 << 20
+# what finds dates, addresses and phone numbers in text, one file for each part of the world (DataDetectorsCore, 4 to
+# 6 MB; only India's and the default one are under SMALL). Without its region's, DDScannerCreate fails with EINVAL and
+# suggestd ends by signal 6 again and again (DDScannerCreationError; issue #10, a phone in Chinese)
+DETECTORS = 'System/Library/PrivateFrameworks/DataDetectorsCore.framework/com.apple.datadetectorscore.cache.'
 # never from frameworks: machine-learning models, shader libraries, sound and video, big tables.
 # (Not the data models, .mom: an application that keeps its data with Core Data dies without its
 # model -- Notes did; nor the animations and vector pictures the interface is drawn with.)
@@ -267,6 +271,8 @@ def wanted_file(path, size):
         if path.startswith(VISION) and FACE_MODELS.search(path[len(VISION):]):
             return True
         if path.startswith(WHOLE_MODELS):
+            return True
+        if path.startswith(DETECTORS):
             return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))

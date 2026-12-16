@@ -679,6 +679,41 @@ catch_crashes(void)
 	sigaction(SIGBUS, &sa, NULL);
 }
 
+/*
+ * (2026-12-16, issue #10) Each silo gets a serial queue of its own. +[CLSilo setGlobalConfiguration:] (LocationSupport,
+ * 24A437) keeps one thing, "NameToCohortMap": silo name -> cohort number, "default" for every name not in it. A silo
+ * that finds its name there (-[CLDispatchSilo initWithIdentifier:]) has its queue target a serial queue shared by the
+ * whole cohort, "Cohort:N"; one that does not targets the global queue. Here nearly every silo lands on "Cohort:0", and
+ * every crash above is on that queue: the record of a dispatch_sync waiter still on it after the waiter has left, so
+ * its stack is drained as an item (signal 11 at pc 0x200 or 0, signal 5 or 10: 1 to 6 times a boot, owner's and
+ * tester's phones). Why the shared queue loses a waiter under this kernel is NOT known; without it there is no queue
+ * that many silos' waiters share.
+ * Cohorts only save threads. Silos in one cohort can never dispatch_sync to each other (it would wait for itself), and
+ * -[CLDispatchSilo intendToSync] wants every sync to go to a lower cohort, so separate queues add no cycle of waits.
+ */
+static id
+no_cohorts(Class self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return nil;             /* (read only for its NameToCohortMap: nil's is nil, as for a name that has no cohort) */
+}
+
+static void
+separate_silos(void)
+{
+	Class silo = objc_getClass("CLSilo");
+	Method method = silo != Nil ? class_getClassMethod(silo, sel_registerName("globalConfiguration")) : NULL;
+	const char *types = method != NULL ? method_getTypeEncoding(method) : NULL;
+
+	if (types == NULL || strcmp(types, "@16@0:8") != 0) {
+		say("locationd: CLSilo's globalConfiguration is %s: its silos keep their shared queues\n", types == NULL ? "not there" : types);
+		return;
+	}
+	method_setImplementation(method, (IMP)no_cohorts);
+	say("locationd: no cohorts: each silo has a queue of its own\n");
+}
+
 __attribute__((constructor))
 static void
 locationd_silo_init(void)
@@ -694,6 +729,7 @@ locationd_silo_init(void)
 	console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
 	catch_crashes();
 	start_cpu_watch();
+	separate_silos();
 	guard_bundle_paths();
 	signer = objc_getClass("CLMescalSigner");
 	method = signer != Nil ? class_getInstanceMethod(signer, sel_registerName("initInSilo:")) : NULL;
