@@ -3305,13 +3305,86 @@ report_address(const char *what, uint64_t address)
 	    entry ? "mapped" : "NOT MAPPED", entry, n);
 }
 
+extern unsigned int ml_phys_read_word(vm_offset_t paddr);
+
+/* a word of the commands the core was given, by its address there (0 where nothing is mapped) */
+static uint32_t
+command_word(uint64_t address)
+{
+	uint32_t at;
+	uint64_t *leaf = space_leaf(&core_space, address, false, &at), entry = leaf != NULL ? leaf[address >> 12 & 0x1ff] : 0;
+
+	return entry & 1 ? ml_phys_read_word((vm_offset_t)((entry & PTE_ADDRESS) + (address & 0xfff))) : 0;
+}
+
+/* words [from, to) of a command buffer, eight a line; lines of nothing but zeros left out */
+static void
+report_words(const char *what, uint64_t address, uint32_t from, uint32_t to)
+{
+	for (from &= ~7u; from < to; from += 8) {
+		uint32_t w[8], any = 0;
+
+		for (uint32_t i = 0; i < 8; i++) {
+			w[i] = command_word(address + 4ull * (from + i));
+			any |= w[i];
+		}
+		if (any != 0) {
+			say("gpu:   %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n", what, from, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+		}
+	}
+}
+
+/*
+ * (2026-12-16) What a pipe of a core that stopped was doing: the end of what it had taken of its two command buffers (the rest is
+ * the REM_SIZE register's count). A buffer's length is in the packet that calls it: the ring's for the first, the first's for the
+ * second. The first REPORT_DUMPS stalls of a run only.
+ */
+#define REPORT_DUMPS            4
+static void
+report_commands(const char *pipe, uint64_t ib1, uint32_t rem1, uint64_t ib2, uint32_t rem2)
+{
+	const volatile uint32_t *words = (const volatile uint32_t *)core_ring.memory;
+	uint32_t size1 = 0, size2 = 0, at;
+	char what[16];
+
+	for (uint32_t i = 0; i < RING_WORDS && size1 == 0; i++) {
+		if ((words[i] >> 16 & 0x7f) == CP_INDIRECT_BUFFER && words[i] >> 28 == 7 && words[(i + 1) % RING_WORDS] == (uint32_t)ib1 &&
+		    words[(i + 2) % RING_WORDS] == (uint32_t)(ib1 >> 32)) {
+			size1 = words[(i + 3) % RING_WORDS] & 0xfffff;
+		}
+	}
+	for (uint32_t i = 0; ib2 != 0 && i + 3 < size1 && size2 == 0; i++) {
+		uint32_t header = command_word(ib1 + 4ull * i);
+
+		if ((header >> 16 & 0x7f) == CP_INDIRECT_BUFFER && header >> 28 == 7 && command_word(ib1 + 4ull * (i + 1)) == (uint32_t)ib2 &&
+		    command_word(ib1 + 4ull * (i + 2)) == (uint32_t)(ib2 >> 32)) {
+			size2 = command_word(ib1 + 4ull * (i + 3)) & 0xfffff;
+		}
+	}
+	say("gpu:   %s: ib1 %#llx of %u words, %u to take; ib2 %#llx of %u, %u to take\n", pipe, ib1, size1, rem1, ib2, size2, rem2);
+	if (size1 != 0 && rem1 <= size1) {
+		at = size1 - rem1;
+		snprintf(what, sizeof(what), "%s ib1", pipe);
+		report_words(what, ib1, at > 160 ? at - 160 : 0, at + 8 < size1 ? at + 8 : size1);
+	}
+	if (size2 != 0 && rem2 <= size2) {
+		at = size2 - rem2;
+		snprintf(what, sizeof(what), "%s ib2", pipe);
+		report_words(what, ib2, at > 96 ? at - 96 : 0, at);
+	}
+}
+
 /* the submission each ring stands at, and whose it is; the addresses in the core's hands; the last speed vote */
 static void
 report_more(void)
 {
 	uint32_t context = smmu_context(&core_space);
 	uint64_t ib1, ib2, now = mach_absolute_time(), ns;
+	static uint32_t dumps;
+	uint32_t rem1, rem2;
 
+	dumps++;
+	say("gpu:   busy: %08x %08x, slices %08x %08x\n", G(G8_RBBM_STATUS), G(0x13), G(0x15), G(0x16));   /* a6xx.xml, A8XX */
 	for (uint32_t r = 0; preempt_on && r < RINGS; r++) {
 		uint32_t done = scratch_word(RING_FENCE_AT(r)), oldest = 0;
 		int32_t pid = 0;
@@ -3335,7 +3408,12 @@ report_more(void)
 		ib2 = (uint64_t)G(G8_CP_IB2_BASE + 1) << 32 | G(G8_CP_IB2_BASE);
 		say("gpu:   %s: sqe %08x ib2 %#llx rem %u\n", pipe == PIPE_BR ? "BR" : "BV", G(G8_CP_SQE_STATUS_PIPE), ib2,
 		    G(G8_CP_IB2_REM_SIZE));
+		rem1 = G(G8_CP_IB1_REM_SIZE);
+		rem2 = G(G8_CP_IB2_REM_SIZE);
 		aperture(PIPE_NONE);
+		if (dumps <= REPORT_DUMPS) {
+			report_commands(pipe == PIPE_BR ? "BR" : "BV", ib1, rem1, ib2, rem2);
+		}
 		if (ib1 != 0) {
 			report_address("ib1", ib1);
 		}
@@ -3442,7 +3520,12 @@ preempt_restart(void)
 	return ring_run("take the second ring again (recovery)");
 }
 
-#define GEN8_RECOVERIES         5
+/*
+ * (2026-12-16) So many, each within a minute of the one before, and the GPU is given up for the run. It was five with less than ten
+ * minutes between them: a core that hung now and then, recovered well each time, would have left the phone without a picture.
+ */
+#define GEN8_RECOVERIES         8
+#define GEN8_RECOVERIES_S       60
 static uint32_t gen8_recoveries;
 
 static bool
@@ -3472,10 +3555,10 @@ gen8_gpu_recover(void)
 	if (!kept) {
 		return false;
 	}
-	/* (so many in a row: ten minutes without one, and the count starts again) */
+	/* (so many in a row: a minute without one, and the count starts again) */
 	now = mach_absolute_time();
 	absolutetime_to_nanoseconds(now - recovered, &ns);
-	if (ns >= 600 * NSEC_PER_SEC) {
+	if (ns >= GEN8_RECOVERIES_S * NSEC_PER_SEC) {
 		gen8_recoveries = 0;
 	}
 	recovered = now;

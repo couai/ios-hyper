@@ -284,6 +284,12 @@ static struct {
  */
 #define GPU_OWNERS              512
 #define GPU_BLAME_S             60
+/*
+ * (2026-12-16) The window server draws everybody's frames, and ending it takes every app along (a respring): the second hang of
+ * its within the minute did that twice on 12-16, after recoveries that had worked. It is ended at the fourth only.
+ */
+#define GPU_BLAME_SERVER        4
+static unsigned gGPUServerHangs;
 static struct {
 	uint32_t fence;
 	int32_t pid;
@@ -349,6 +355,20 @@ gpuBlame(int pid, uint32_t fence)
 	proc_name(pid, name, sizeof(name));
 	if (gGPUGuiltyAt != 0) {
 		absolutetime_to_nanoseconds(now - gGPUGuiltyAt, &ns);
+	}
+	if (strncmp(name, "backboardd", sizeof(name)) == 0) {
+		bool again = pid == gGPUGuiltyPid && gGPUGuiltyAt != 0 && ns < (uint64_t)GPU_BLAME_S * NSEC_PER_SEC;
+
+		gGPUServerHangs = again ? gGPUServerHangs + 1 : 1;
+		if (gGPUServerHangs < GPU_BLAME_SERVER) {
+			blameSay("HakiosGPU: hang blame v2: the core hung on the window server's submission %u (%u of %u, each within %u s of "
+			    "the first)\n", fence, gGPUServerHangs, GPU_BLAME_SERVER, GPU_BLAME_S);
+			if (!again) {
+				gGPUGuiltyPid = pid;
+				gGPUGuiltyAt = now;
+			}
+			return;
+		}
 	}
 	if (pid == gGPUGuiltyPid && gGPUGuiltyAt != 0 && ns < (uint64_t)GPU_BLAME_S * NSEC_PER_SEC) {
 		blameSay("HakiosGPU: hang blame v1: %s[%d] HUNG THE GPU AGAIN (submission %u, %llu s after the first): ENDED, so that "
