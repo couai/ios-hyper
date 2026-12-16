@@ -152,10 +152,10 @@ index da00db89..4a4f13bf 100644
  /// Debug records (`DEBUG_RECORD_VALUE` … `DEBUG_RECORD_LABEL`, LLVM 19+): debug info, which the IR
  /// does not keep, like `DEBUG_LOC`.
 diff --git a/crates/metal2vulkan-air/src/bitcode/decoded.rs b/crates/metal2vulkan-air/src/bitcode/decoded.rs
-index a3440aee..63ab09d9 100644
+index a3440aee..5e0f0e94 100644
 --- a/crates/metal2vulkan-air/src/bitcode/decoded.rs
 +++ b/crates/metal2vulkan-air/src/bitcode/decoded.rs
-@@ -149,6 +149,8 @@ pub fn decode(bitcode: &[u8], m: &mut Meter) -> Result<Decoded, Error> {
+@@ -149,14 +149,20 @@ pub fn decode(bitcode: &[u8], m: &mut Meter) -> Result<Decoded, Error> {
  
  /// [`decode`], keeping what `opts` asks for beyond what translation reads.
  pub fn decode_with(bitcode: &[u8], opts: DecodeOptions, m: &mut Meter) -> Result<Decoded, Error> {
@@ -164,6 +164,19 @@ index a3440aee..63ab09d9 100644
      let (_, stream) = container::bitcode_stream(bitcode)?;
      let tables = decode_module(stream, opts, m)?;
      let pointees = PointeeTable::build(&tables, m)?;
+     let ModuleTables {
+         parts, enum_attrs, ..
+     } = tables;
++    let mut parts = parts;
++    let inline = abi::inline_samplers(&mut parts, m)?;
+     let module = Module::new(parts, m)?;
+-    let abi = abi::decode(&module, &pointees, m)?;
++    let mut abi = abi::decode(&module, &pointees, m)?;
++    m.reserve(&mut abi.static_samplers, inline.len())?;
++    abi.static_samplers.extend(inline);
+     Ok(Decoded {
+         module,
+         abi,
 diff --git a/crates/metal2vulkan-air/src/bitcode/function.rs b/crates/metal2vulkan-air/src/bitcode/function.rs
 index 77d54ce1..4645a087 100644
 --- a/crates/metal2vulkan-air/src/bitcode/function.rs
@@ -1745,7 +1758,7 @@ index 5094dec3..a7ae62df 100644
                  let v = s.op(B, code, 0)?;
                  let offset = s.op(B, code, 1)?;
 diff --git a/crates/metal2vulkan-air/src/bitcode/tests.rs b/crates/metal2vulkan-air/src/bitcode/tests.rs
-index 049e47e2..5d7bbe27 100644
+index 049e47e2..96a4edf1 100644
 --- a/crates/metal2vulkan-air/src/bitcode/tests.rs
 +++ b/crates/metal2vulkan-air/src/bitcode/tests.rs
 @@ -329,11 +329,15 @@ fn with_body(extra: impl FnOnce(&mut Writer)) -> Result<ModuleTables, Error> {
@@ -1786,6 +1799,63 @@ index 049e47e2..5d7bbe27 100644
          })
      );
      let e = with_body(|w| block(w, codes::PARAMATTR_BLOCK, &[(1, vec![0, 0])])).unwrap_err();
+@@ -1735,3 +1739,56 @@ fn typed_and_opaque_fixtures_agree_modulo_pointees() {
+     }
+     assert!(compared > 0);
+ }
++
++/// (hakios 2026-12-16) Metal 1.x libraries spell a constexpr sampler as the address its one word would be. Each gets a
++/// global (one for a word used twice), its state, and the uses; an address without bit 63 and a word that is no
++/// sampler state stay as they are.
++#[test]
++fn an_inline_sampler_word_becomes_a_global() {
++    let Some(tool) = llvm_as() else {
++        eprintln!("skipped: no llvm-as");
++        return;
++    };
++    let scratch = Scratch::new();
++    let word = |w: u64| {
++        format!(
++            "ptr addrspace(2) inttoptr (i64 {} to ptr addrspace(2))",
++            w as i64
++        )
++    };
++    // linear filters, clamped to the edge, compare never, LOD 0 to the largest half
++    let state = 0x007b_ff00_0008_0a49_u64;
++    let inline = word(state | 1 << 63);
++    let text = format!(
++        "target datalayout = \"e-p:64:64:64-i64:64:64-n8:16:32\"\n\
++         target triple = \"air64-apple-ios8.0.0\"\n\
++         declare void @use(ptr addrspace(2))\n\
++         define void @f() {{\n  call void @use({inline})\n  call void @use({inline})\n  \
++         call void @use({})\n  call void @use({})\n  ret void\n}}\n",
++        word(state),
++        word(1 << 63 | 7),
++    );
++    let ll = scratch.0.join("s.ll");
++    std::fs::write(&ll, text).unwrap();
++    let bytes = assemble(&tool, &[ll.as_os_str()], &scratch.0.join("s.bc")).expect("llvm-as");
++    let mut m = Meter::new(&Budget::default());
++    let d = super::decode(&bytes, &mut m).unwrap();
++    let [sampler] = &d.abi.static_samplers[..] else {
++        panic!("{:?}", d.abi.static_samplers);
++    };
++    let expected = crate::abi::SamplerState::from_words([state, 0]).unwrap();
++    assert_eq!(sampler.state, expected);
++    let body = (d.module.parts().funcs.values())
++        .find_map(|f| f.body.as_ref())
++        .unwrap();
++    let mut at_global = Vec::new();
++    for inst in body.insts.values() {
++        inst.kind.for_each_value(|v| {
++            if let crate::ir::Value::Const(k) = v {
++                let c = &d.module.consts().get(k).unwrap().value;
++                at_global.push(*c == crate::ir::Const::GlobalAddr(sampler.global));
++            }
++        });
++    }
++    assert_eq!(at_global, [true, true, false, false]);
++}
 diff --git a/crates/metal2vulkan-air/src/bitcode/types.rs b/crates/metal2vulkan-air/src/bitcode/types.rs
 index c1e967ac..126fa226 100644
 --- a/crates/metal2vulkan-air/src/bitcode/types.rs
@@ -8089,3 +8159,127 @@ index 87531f0b..1fbc6c81 100644
      mesa_on(
          DriverFact::ColorBlockDecodeIsMetals,
          DriverId::MESA_RADV,
+diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
+index d190cfcd..3ee92acb 100644
+--- a/crates/metal2vulkan-air/src/abi/mod.rs
++++ b/crates/metal2vulkan-air/src/abi/mod.rs
+@@ -92,6 +92,8 @@ pub fn decode(
+     Ok(abi)
+ }
+ 
++pub(crate) use sampler::inline_samplers;
++
+ /// The decoded AIR metadata ABI of one module.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct AirAbi {
+diff --git a/crates/metal2vulkan-air/src/abi/sampler.rs b/crates/metal2vulkan-air/src/abi/sampler.rs
+index e368c79f..77635b7d 100644
+--- a/crates/metal2vulkan-air/src/abi/sampler.rs
++++ b/crates/metal2vulkan-air/src/abi/sampler.rs
+@@ -31,9 +31,14 @@
+ //! compile time from the profile, not here.
+ 
+ use super::md::Site;
++use super::StaticSampler;
++use crate::budget::Meter;
+ use crate::error::AbiError;
+ use crate::error::Error;
+-use crate::ir::{Const, GlobalId, Module, Type};
++use crate::ir::{
++    AddrSpace, CastOp, Const, ConstExpr, ConstId, Constant, Global, GlobalId, Linkage, Module,
++    ModuleParts, Type, UnnamedAddr, Value, Visibility,
++};
+ 
+ /// A half-precision value, kept as its exact bits.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -265,6 +270,90 @@ impl SamplerState {
+     }
+ }
+ 
++/// (hakios 2026-12-16) Libraries built for iOS 8 to 10 and the like (metallib 2.1, Metal language 1.x) hold a constexpr
++/// sampler as no global at all: the sampler argument is the one-word form itself, spelled as an address,
++/// `inttoptr (i64 0x8000_xxxx_xxxx_xxxx to ptr addrspace(2))`. Give each such word a global as later compilers do, and
++/// every use that global's address, so nothing after the decode meets the old spelling. Bit 63 is set in every one-word
++/// sampler and in no address; a word that decodes to no sampler state is left as it is.
++pub(crate) fn inline_samplers(
++    parts: &mut ModuleParts,
++    meter: &mut Meter,
++) -> Result<Vec<StaticSampler>, Error> {
++    let mut found: Vec<(ConstId, ConstId, u64)> = Vec::new();
++    for (id, c) in parts.consts.iter() {
++        meter.tick(1)?;
++        let Const::Expr(ConstExpr::Cast {
++            op: CastOp::IntToPtr,
++            ops: [word],
++        }) = &c.value
++        else {
++            continue;
++        };
++        let space = AddrSpace::Constant;
++        if parts.types.get(c.ty) != Some(&Type::Ptr { space }) {
++            continue;
++        }
++        let Some((w, ty)) = parts.consts.get(*word).and_then(|w| match w.value {
++            Const::Int(v) => Some((v, w.ty)),
++            _ => None,
++        }) else {
++            continue;
++        };
++        if w >> 63 == 1 && parts.types.get(ty) == Some(&Type::Int(64)) {
++            meter.reserve(&mut found, 1)?;
++            found.push((id, *word, w));
++        }
++    }
++    let mut samplers = Vec::new();
++    let mut moved: Vec<(ConstId, ConstId)> = Vec::new();
++    for (id, word, w) in found {
++        let Some(state) = SamplerState::from_words([w & !(1 << 63), 0]) else {
++            continue;
++        };
++        let (Some(ty), Some(value_ty)) = (parts.consts.ty(id), parts.consts.ty(word)) else {
++            continue;
++        };
++        let name = format!("__air_inline_sampler_state.{}", samplers.len());
++        let global = Global {
++            name: parts.symbols.intern(name.as_bytes(), meter)?,
++            value_ty,
++            space: AddrSpace::Constant,
++            constant: true,
++            init: Some(word),
++            externally_initialized: false,
++            linkage: Linkage::Internal,
++            visibility: Visibility::Default,
++            unnamed_addr: UnnamedAddr::Significant,
++            align: None,
++            section: None,
++        };
++        let global = parts.globals.push(global, meter)?;
++        let value = Const::GlobalAddr(global);
++        let addr = parts.consts.intern(Constant { ty, value }, meter)?;
++        meter.reserve(&mut moved, 1)?;
++        moved.push((id, addr));
++        meter.reserve(&mut samplers, 1)?;
++        samplers.push(StaticSampler { global, state });
++    }
++    if moved.is_empty() {
++        return Ok(samplers);
++    }
++    for f in parts.funcs.values_mut() {
++        let Some(body) = &mut f.body else { continue };
++        for inst in body.insts.values_mut() {
++            meter.tick(1)?;
++            inst.kind.for_each_value_mut(|v| {
++                if let Value::Const(k) = v {
++                    if let Some((_, to)) = moved.iter().find(|(from, _)| from == k) {
++                        *k = *to;
++                    }
++                }
++            });
++        }
++    }
++    Ok(samplers)
++}
++
+ /// Decode the state stored in constexpr-sampler global `g`: a constant with an `i64` or
+ /// `[2 x i64]` initializer.
+ pub(super) fn decode_global(m: &Module, g: GlobalId, site: &Site) -> Result<SamplerState, Error> {
