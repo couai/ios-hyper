@@ -35,7 +35,8 @@ On Ubuntu (or in WSL's Ubuntu):
 
 ```sh
 sudo apt install git curl python3 python3-venv make clang lld llvm clang-21 lld-21 llvm-21 cmake ninja-build bison flex \
-    zstd xz-utils p7zip-full unzip rsync golang binutils-aarch64-linux-gnu libssl-dev adb fastboot
+    zstd xz-utils 7zip unzip rsync golang binutils-aarch64-linux-gnu libssl-dev adb fastboot \
+    autoconf automake m4 perl uuid-dev glslang-tools spirv-tools mono-devel
 ```
 
 Then four tools that apt does not have:
