@@ -45,7 +45,10 @@ if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$SUM" ]; then
 	git -C "$MU" -c advice.detachedHead=false checkout -q -f "$PIN"
 	git -C "$MU" submodule -q foreach --recursive 'git checkout -q -f . && git clean -q -fdx' 2>/dev/null || true
 	git -C "$MU" clean -q -fdx -e Build -e .venv
-	git -C "$MU" submodule -q update --init --recursive --force || die "could not fetch Mu-Silicium's submodules"
+	# --checkout: OpenSSL's .gitmodules asks for "update = rebase" on gost-engine, and a rebase refuses a submodule left with
+	# changes by an interrupted fetch ("Please commit your changes or stash them ... Unable to rebase", issue #13); a checkout
+	# puts every submodule at the commit its parent records, as --force means.
+	git -C "$MU" submodule -q update --init --recursive --force --checkout || die "could not fetch Mu-Silicium's submodules"
 	while read -r path commit; do
 		[ "$(git -C "$MU/$path" rev-parse HEAD)" = "$commit" ] || die "$path is not at $commit (uefi/BASE.txt)"
 	done < <(awk '$1 == "submodule" {print $2, $3}' "$HERE/BASE.txt")
