@@ -7,7 +7,7 @@
 # Sources (all fetched):
 #   AdrenoMetal   https://github.com/UniXNU/AdrenoMetal at 243d63c (MIT), with adrenometal-243d63c.patch: upstream HakiOS's
 #                 iOS 16 SDK changes (tools/m2v/adrenometal-ios16.patch) and ours (Turnip surface naming, rotated
-#                 surfaces, video surfaces, grey+alpha images, GPU wait limits)
+#                 surfaces, video surfaces, grey+alpha images, GPU wait limits, Core Image's kernels from source)
 #   metal2vulkan  https://github.com/steelbrain/metal2vulkan at 624bab3 (GPL-2.0-or-later / LGPL-3.0-or-later), with
 #                 metal2vulkan-624bab3.patch: AdrenoMetal's bridge/patches/00*.patch, upstream HakiOS's
 #                 tools/m2v/metal2vulkan-hakios.patch and ours (YCbCr on Turnip, GPU wait limits)
