@@ -373,6 +373,7 @@ GenericARMPE::start(IOService * provider)
 	MiniIOSurfaceStart(this);
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleKeyStoreStart();
+	MiniAppleCredentialManagerStart();
 	MiniIONetworkStackStart();
 	MiniIOHIDResourceStart();
 	return true;

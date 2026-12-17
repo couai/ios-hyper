@@ -337,6 +337,7 @@ F:	security/
 F:	crypto/
 F:	components/sep/
 F:	drivers/iokit/MiniAppleKeyStore.cpp
+F:	drivers/iokit/MiniAppleCredentialManager.cpp
 T:	workbench/minicrypto_test.c
 
 STORAGE
