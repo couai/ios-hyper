@@ -88,6 +88,13 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- **Choicy's settings hold in the tweak loader.** Before it opens anything, the loader reads Choicy's
+  `com.opa334.choicyprefs.plist` (the prefix's `/var/mobile/Library/Preferences`, else the system's; never written) and
+  keeps it as Choicy does: an application (by its bundle identifier) or daemon (by its file name) with tweak injection
+  disabled opens none, its allow or deny list and the global deny list hold, with Choicy's environment overrides and
+  the tweaks it always keeps; `"   Choicy"` itself still opens. Nothing opens with `_SafeMode=1`/`_MSSafeMode=1`, as in
+  ElleKit. One log line names what Choicy's settings kept out (`components/tweaks/choicy.h`, `workbench/choicy_test.c`).
+  Not yet seen on a phone.
 - **Tweaks open in ElleKit's order.** The tweak loader opens the tweaks of both TweakInject directories together,
   bytewise by file name (`   Choicy.dylib` first), as ElleKit's injector does, and a tweak manager's (`IsTweakManager`,
   Choicy's) just before the first other tweak it opens, never on its own (`components/tweaks/tweak_order.h`,
