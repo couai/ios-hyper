@@ -20,7 +20,7 @@ files you have: Apple's iOS download (IPSW) and your own phone's firmware, which
 > (Settings > About phone) and where it stops: an error from a script (its text), no boot menu, the menu but iOS never
 > starts, or straight back to HyperOS.
 
-> **WARNING:** A user has reported receiving an account ban after using WeChat.
+> **WARNING:** A user has reported receiving an account ban after using WeChat. Use WeChat at your own risk.
 
 ## Start here
 
