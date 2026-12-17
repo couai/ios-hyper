@@ -209,7 +209,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
 /hakios/lib/libhakios-statusbar.dylib @apps
-/hakios/lib/libhakios-tweaks.dylib Sileo @apps
+/hakios/lib/libhakios-tweaks.dylib Sileo @apps /containers/Bundle/Application/ /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -223,6 +223,10 @@ CONF
 # (11-23: Sileo named by itself: it lives in /jb, not among the system's applications that @apps is made from)
 # (popsicle, 11-23) libhakios-tweaks in every application, not only Settings: tweaks for apps (Enable Status Bar's offsets in
 # each app's own status bar), each still opened only where its Filter says, as on a jailbroken phone
+# (2026-12-17) ... and in the applications that are not the system's, whatever their names: the words that begin with "/"
+# are pieces of a path, for the kernel (kern.exec_inject, kernel/patches/0006): the App Store's and the IPAs' (their
+# containers) and the prefix's (/var/jb/Applications, found by the kernel as /private/preboot/jb-rw/procursus/...), their
+# extensions included. A word "!NAME" leaves that program out. An older kernel takes neither (no program has such a name).
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)

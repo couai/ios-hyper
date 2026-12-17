@@ -88,6 +88,11 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- **Tweaks in every application, the App Store's and the IPAs' too.** The tweak loader (`libhakios-tweaks`) went into the
+  system's applications and Sileo only, by their names. `kern.exec_inject` now also takes a piece of a path
+  (`/containers/Bundle/Application/`, `/var/jb/Applications/`) and `!NAME`, which leaves one program out, so every
+  installed application and its extensions get the loader, which opens a tweak only where its Filter says, as before.
+  Needs the new kernel: an older one takes the new words as names no program has. Not yet seen on a phone.
 - **Bluetooth for Darwin** (`bt=2`, defconfig `phone_bt`): after the controller has answered, the kernel makes what
   Darwin 27's bluetoothd opens -- the IORegistry service `bluetooth` with the loader's address, `/dev/btwake` and its
   fellows, a Skywalk channel and the kernel control `com.apple.uart.sk.bluetooth` -- and carries whole H4 packets

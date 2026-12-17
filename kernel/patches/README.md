@@ -65,7 +65,7 @@ a comment beside it in the code. This page is the map.
 ## 0006-bsd-process: exec, signing, and what newer Darwin asks of the kernel
 
 - Exec: arm64e binaries accepted on arm64 CPUs; libraries inserted into programs by name
-  (`kern.exec_inject`, 4096 bytes); boot-arg `exec_swap=NAME:PATH` runs another file in a program's place.
+  (`kern.exec_inject`, 16 KB), by a piece of their path (`/PART`) or with one left out (`!NAME`); boot-arg `exec_swap=NAME:PATH` runs another file in a program's place.
 - Privileges an entitlement would grant are answered by the AMFI stand-in.
 - Memory pressure thresholds counted from the memory there is, not from a window half taken by the RAM
   disk.

@@ -750,7 +750,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7036,167 @@ bad:
+@@ -6724,16 +7036,213 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -765,16 +765,43 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * etc/inject.conf) before it hands over to launchd. 4 KB, as init reads it: at 512 bytes a longer
 + * file was refused whole (EINVAL), no library went into any program, and without the backlight one
 + * SpringBoard died over and over.
++ *
++ * (2026-12-17, tweaks for every application) Two more kinds of word after the LIBRARY:
++ *   /PART   a piece of a path: every program whose path has PART in it, e.g. /containers/Bundle/Application/ for
++ *           the applications installed from the App Store or from an IPA, whatever their names. The path is
++ *           looked for both as the program was asked for (exec_save_path) and as the lookup found it, links
++ *           followed (/var/jb/Applications/... is /private/preboot/jb-rw/procursus/Applications/... there).
++ *   !NAME   never the program of that file name, even where a path word takes it (one application left out).
++ * An older kernel takes either as a name no program has: nothing is inserted where it is not understood.
 + */
 +static char exec_inject_conf[16384];   /* (12-08: 16 KB; init reads as much, all206's file was 4103 bytes) */
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
-+    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++    "LIBRARY NAME|/PATHPART|!NAME... [; LIBRARY ...]: programs started with the library inserted");
++
++/* Has the path (at most max bytes, or NULL) the piece part[0..partlen) in it? */
++static bool
++exec_inject_path_has(const char *path, size_t max, const char *part, size_t partlen)
++{
++	size_t len;
++
++	if (path == NULL || partlen == 0) {
++		return false;
++	}
++	len = strnlen(path, max);
++	for (size_t i = 0; i + partlen <= len; i++) {
++		if (path[i] == part[0] && strncmp(path + i, part, partlen) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
 +
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
 +{
 +	const char *name, *p = exec_inject_conf;
-+	size_t namelen, used;
++	const char *asked = NULL, *found;
++	size_t namelen, used, foundmax;
 +	bool any = false;
 +
 +	/*
@@ -786,11 +813,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
 +	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	/* (the two paths of a path word: as asked for, at the start of the strings, and as found by the lookup) */
++	if (imgp->ip_strings != NULL && strncmp(imgp->ip_strings, EXECUTABLE_KEY, strlen(EXECUTABLE_KEY)) == 0) {
++		asked = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	}
++	found = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++	foundmax = found != NULL ? (size_t)imgp->ip_ndp->ni_cnd.cn_pnlen : 0;
 +	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
 +	while (*p != 0) {
 +		const char *library;
 +		size_t liblen;
-+		bool matched = false;
++		bool matched = false, excluded = false;
 +
 +		while (*p == ' ' || *p == ';') {
 +			p++;
@@ -802,16 +835,29 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		liblen = (size_t)(p - library);
 +		while (*p == ' ') {
 +			const char *word = ++p;
++			size_t wordlen;
 +
 +			while (*p != 0 && *p != ' ' && *p != ';') {
 +				p++;
 +			}
-+			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
-+			    strncmp(word, name, namelen) == 0) {
++			wordlen = (size_t)(p - word);
++			if (wordlen == 0 || liblen == 0 || namelen == 0) {
++				continue;
++			}
++			if (word[0] == '!') {
++				if (wordlen - 1 == namelen && strncmp(word + 1, name, namelen) == 0) {
++					excluded = true;        /* this program never gets this group's library */
++				}
++			} else if (word[0] == '/') {
++				if (!matched && (exec_inject_path_has(asked, MAXPATHLEN, word, wordlen) ||
++				    exec_inject_path_has(found, foundmax, word, wordlen))) {
++					matched = true;         /* a program under that path */
++				}
++			} else if (!matched && wordlen == namelen && strncmp(word, name, namelen) == 0) {
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
 +		}
-+		if (matched && liblen != 0 && used + 1 + liblen < size) {
++		if (matched && !excluded && liblen != 0 && used + 1 + liblen < size) {
 +			if (any) {
 +				env[used++] = ':';      /* dyld takes several libraries separated by ":" */
 +			}
@@ -918,7 +964,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7360,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7406,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1033,7 +1079,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8360,33 @@ handle_mac_transition:
+@@ -7789,11 +8406,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1072,7 +1118,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9360,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9406,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
