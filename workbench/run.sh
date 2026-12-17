@@ -101,6 +101,8 @@ outdated darwin_tools_test || { python3 "$HERE/darwin_tools_test.py" 2>&1 | tail
 
 echo "== the packages put into the prefix of tweaks (components/tweaks/tools/jb-preinstall.py)"
 outdated jb_preinstall_test || { python3 "$HERE/jb_preinstall_test.py" 2>&1 | tail -3 || failed=1; }
+# the order the tweak loader opens tweaks in, against ElleKit's (components/tweaks/tweak_order.h)
+run tweak_order_test "$HERE/tweak_order_test.c"
 
 echo "== what the QEMU boot test judges with (workbench/tone_in_wav.py, workbench/screen_shows_draw.py)"
 outdated qemu_helpers_test || { python3 "$HERE/qemu_helpers_test.py" 2>&1 | tail -3 || failed=1; }

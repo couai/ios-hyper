@@ -29,6 +29,9 @@
  * CoreFoundation; one that says none of these (a misspelt key, a list where a string should be) in
  * none. A list with no Filter at all belongs in every program, as it does on a phone.
  *
+ * The tweaks are opened in ElleKit's order -- by file name, bytewise -- and a tweak manager's (IsTweakManager) just
+ * before the first other tweak that is opened, as ElleKit does (tweak_order.h).
+ *
  * Safe mode, for a tweak that makes SpringBoard crash as it starts, over and over: with the boot-arg
  * notweaks=1 no tweak is opened in any program. And SpringBoard leaves a mark (TWEAKS_STARTING) before
  * it opens its tweaks and takes it away once it has run for half a minute; a SpringBoard that finds
@@ -49,6 +52,8 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "tweak_order.h"
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -216,9 +221,9 @@ core_foundation_fits(CFTypeRef versions)
 	return kCFCoreFoundationVersionNumber >= bound[0] && (count == 1 || kCFCoreFoundationVersionNumber < bound[1]);
 }
 
-/* Whether the list at `path` names this program. */
+/* Whether the list at `path` names this program; *manager: whether it says IsTweakManager (ElleKit's key). */
 static bool
-wanted_here(const char *path, const char *name, const char *identifier)
+wanted_here(const char *path, const char *name, const char *identifier, bool *manager)
 {
 	CFDictionaryRef plist, filter;
 	CFArrayRef bundles, executables, classes;
@@ -230,6 +235,7 @@ wanted_here(const char *path, const char *name, const char *identifier)
 	uint8_t buffer[65536];
 	ssize_t n;
 
+	*manager = false;
 	fd = open(path, O_RDONLY);
 	n = fd >= 0 ? read(fd, buffer, sizeof(buffer)) : -1;
 	if (fd >= 0) {
@@ -250,6 +256,11 @@ wanted_here(const char *path, const char *name, const char *identifier)
 		}
 		say("hakios: tweaks: %s is not a property list\n", path);
 		return false;
+	}
+	{
+		CFTypeRef is_manager = CFDictionaryGetValue(plist, CFSTR("IsTweakManager"));
+
+		*manager = is_manager != NULL && CFGetTypeID(is_manager) == CFBooleanGetTypeID() && CFBooleanGetValue(is_manager);
 	}
 	filter_key = CFSTR("Filter");
 	filter = CFDictionaryGetValue(plist, filter_key);
@@ -348,13 +359,45 @@ springboard_may_open_tweaks(void)
 	return !earlier;
 }
 
+/* dlopen one tweak; true when it opened ("hakios: tweaks: PATH at 0xBASE", or why not) */
+static bool
+open_tweak(const char *dylib)
+{
+	if (dlopen(dylib, RTLD_NOW | RTLD_GLOBAL) != NULL) {
+		/*
+		 * (12-11: SpringBoard's respring in the app switcher = endless recursion at 0x1004d77e8 <-> 0x1004d7d08,
+		 * in an image the kernel does not name -- a tweak's) where it was loaded, to name a crash's frames:
+		 * "hakios: tweaks: PATH at 0xBASE"
+		 */
+		const char *base_name = strrchr(dylib, '/');
+		const struct mach_header *at = NULL;
+
+		base_name = base_name != NULL ? base_name + 1 : dylib;
+		for (uint32_t i = _dyld_image_count(); i > 0 && at == NULL; i--) {
+			const char *image = _dyld_get_image_name(i - 1);
+			const char *tail = image != NULL ? strrchr(image, '/') : NULL;
+
+			if (tail != NULL && strcmp(tail + 1, base_name) == 0) {
+				at = _dyld_get_image_header(i - 1);
+			}
+		}
+		say("hakios: tweaks: %s at %p\n", dylib, (const void *)at);
+		return true;
+	}
+	say("hakios: tweaks: %s: %s\n", dylib, dlerror());
+	return false;
+}
+
 static void
 load_the_tweaks(void)
 {
 	char identifier[256];
 	const char *name = executable_name();
 	const char *who = bundle_identifier(identifier, sizeof(identifier)) ? identifier : NULL;
-	int opened = 0, tried = 0;
+	int opened = 0, tried = 0, count = 0, steps;
+	struct tweak_candidate *list;
+	bool *wanted, *manager;
+	int *sequence;
 
 	if (tweaks_off()) {
 		say("hakios: tweaks: notweaks=1: none opened in %s\n", name != NULL ? name : "?");
@@ -363,73 +406,52 @@ load_the_tweaks(void)
 	if (name != NULL && strcmp(name, "SpringBoard") == 0 && !springboard_may_open_tweaks()) {
 		return;
 	}
-	for (unsigned d = 0; d < sizeof(tweak_dirs) / sizeof(tweak_dirs[0]); d++) {
-		const char *where = tweak_dirs[d];
-		struct dirent *entry;
-		struct stat st;
-		DIR *dir;
-
-		/* the second is usually a link to the first: then it is the same directory, done already */
-		if (d > 0 && lstat(where, &st) == 0 && S_ISLNK(st.st_mode)) {
-			continue;
-		}
-		dir = opendir(where);
-		if (dir == NULL) {
-			continue;                       /* no prefix, or no tweaks in it */
-		}
-		while ((entry = readdir(dir)) != NULL) {
-			char plist[1024], dylib[1024];
-			size_t length = strlen(entry->d_name);
-
-			if (length < 7 || strcmp(entry->d_name + length - 6, ".plist") != 0) {
-				continue;
-			}
-			snprintf(plist, sizeof(plist), "%s/%s", where, entry->d_name);
-			snprintf(dylib, sizeof(dylib), "%s/%.*s.dylib", where, (int)(length - 6), entry->d_name);
-			if (!wanted_here(plist, name, who)) {
-				continue;
-			}
-			/*
-			 * (12-11, owner) never opened, even when installed again: PanoramicView (+ its Keyboard part) made SpringBoard
-			 * recurse forever in the app switcher (the respring), Speedster made the Dynamic Island bounce at every lock
-			 * screen. tweaks-install.sh also purges their packages at boot (/hakios/share/tweaks/removed).
-			 */
-			static const char *const refused[] = { "Speedster.plist", "PanoramicView.plist", "PanoramicViewKeyboard.plist" };
-			bool no = false;
-			for (unsigned r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
-				no = no || strcmp(entry->d_name, refused[r]) == 0;
-			}
-			if (no) {
-				say("hakios: tweaks: %s: not opened (removed by the owner)\n", dylib);
-				continue;
-			}
-			tried++;
-			if (dlopen(dylib, RTLD_NOW | RTLD_GLOBAL) != NULL) {
-				/*
-				 * (12-11: SpringBoard's respring in the app switcher = endless recursion at 0x1004d77e8 <-> 0x1004d7d08,
-				 * in an image the kernel does not name -- a tweak's) where it was loaded, to name a crash's frames:
-				 * "hakios: tweaks: PATH at 0xBASE"
-				 */
-				const char *base_name = strrchr(dylib, '/');
-				const struct mach_header *at = NULL;
-
-				base_name = base_name != NULL ? base_name + 1 : dylib;
-				for (uint32_t i = _dyld_image_count(); i > 0 && at == NULL; i--) {
-					const char *image = _dyld_get_image_name(i - 1);
-					const char *tail = image != NULL ? strrchr(image, '/') : NULL;
-
-					if (tail != NULL && strcmp(tail + 1, base_name) == 0) {
-						at = _dyld_get_image_header(i - 1);
-					}
-				}
-				opened++;
-				say("hakios: tweaks: %s at %p\n", dylib, (const void *)at);
-			} else {
-				say("hakios: tweaks: %s: %s\n", dylib, dlerror());
-			}
-		}
-		closedir(dir);
+	/* ElleKit's order (tweak_order.h): every NAME.dylib of both directories, bytewise by file name */
+	list = tweak_candidates(tweak_dirs, sizeof(tweak_dirs) / sizeof(tweak_dirs[0]), &count);
+	if (count == 0) {
+		free(list);
+		return;
 	}
+	wanted = calloc((size_t)count, sizeof(bool));
+	manager = calloc((size_t)count, sizeof(bool));
+	sequence = calloc((size_t)count, sizeof(int));
+	if (wanted == NULL || manager == NULL || sequence == NULL) {
+		free(wanted), free(manager), free(sequence), free(list);
+		return;
+	}
+	for (int i = 0; i < count; i++) {
+		const char *where = tweak_dirs[list[i].dir];
+		size_t length = strlen(list[i].file);
+		char plist[1024];
+		bool no = false;
+
+		snprintf(plist, sizeof(plist), "%s/%.*s.plist", where, (int)(length - 6), list[i].file);
+		/* (no list beside it: no tweak, as for ElleKit) */
+		wanted[i] = access(plist, F_OK) == 0 && wanted_here(plist, name, who, &manager[i]);
+		/*
+		 * (12-11, owner) never opened, even when installed again: PanoramicView (+ its Keyboard part) made SpringBoard
+		 * recurse forever in the app switcher (the respring), Speedster made the Dynamic Island bounce at every lock
+		 * screen. tweaks-install.sh also purges their packages at boot (/hakios/share/tweaks/removed).
+		 */
+		static const char *const refused[] = { "Speedster.dylib", "PanoramicView.dylib", "PanoramicViewKeyboard.dylib" };
+		for (unsigned r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
+			no = no || strcmp(list[i].file, refused[r]) == 0;
+		}
+		if (wanted[i] && no) {
+			say("hakios: tweaks: %s/%s: not opened (removed by the owner)\n", where, list[i].file);
+			wanted[i] = false;
+		}
+	}
+	/* a tweak manager (IsTweakManager) waits for the first other tweak that is opened, as in ElleKit */
+	steps = tweak_open_sequence(wanted, manager, count, sequence);
+	for (int s = 0; s < steps; s++) {
+		char dylib[1024];
+
+		snprintf(dylib, sizeof(dylib), "%s/%s", tweak_dirs[list[sequence[s]].dir], list[sequence[s]].file);
+		tried++;
+		opened += open_tweak(dylib);
+	}
+	free(wanted), free(manager), free(sequence), free(list);
 	if (tried > 0) {
 		say("hakios: tweaks: %s (%s): %d of %d opened\n", name != NULL ? name : "?",
 		    who != NULL ? who : "no bundle", opened, tried);

@@ -88,6 +88,10 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- **Tweaks open in ElleKit's order.** The tweak loader opens the tweaks of both TweakInject directories together,
+  bytewise by file name (`   Choicy.dylib` first), as ElleKit's injector does, and a tweak manager's (`IsTweakManager`,
+  Choicy's) just before the first other tweak it opens, never on its own (`components/tweaks/tweak_order.h`,
+  `workbench/tweak_order_test.c`, which checks the order against ElleKit's own walk). Not yet seen on a phone.
 - **The launch daemons of Sileo's packages start.** launchd here takes its jobs from the system image only and bootstraps
   no plist from another place, so `jbsetup` submits each job of `/var/jb/Library/LaunchDaemons` to it whole (its Mach
   services, user, KeepAlive: what SMJobSubmit does) at boot and when a package adds one, and takes it out again when its
