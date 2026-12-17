@@ -66,8 +66,8 @@ pac_strip "$OBJ/record_test"
 # (popsicle) the Dynamic Island as on 16.5: subtype 2796 in MobileGestalt's cache (darwin/userland/mg_extra.c island-boot)
 $DYN -framework CoreFoundation -lMobileGestalt -o "$OBJ/mg_extra" "$RN/userland/mg_extra.c"
 pac_strip "$OBJ/mg_extra"
-# (2026-12-17) the programs the package manager's tweaks name, for init's tweak line (components/tweaks/jbsetup.c;
-# the job list's "jbsetup boot" below)
+# (2026-12-17) the package manager's prefix as a jailbreak keeps it: the programs its tweaks name, for init's tweak line, and
+# its packages' launch daemons (components/tweaks/jbsetup.c; the job list's "jbsetup boot" below)
 $DYN -framework CoreFoundation -o "$OBJ/jbsetup" "$RN/../components/tweaks/jbsetup.c"
 pac_strip "$OBJ/jbsetup"
 "$LDID" -S"$RN/../components/tweaks/jbsetup.entitlements" "$OBJ/jbsetup"
@@ -786,8 +786,9 @@ fi
 # keeps it without Shuffle (the owner's wish)
 mkdir -p "$T/share/tweaks-icon"
 cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
-# (2026-12-17) the package manager's prefix: the programs its tweaks name, listed for init's next boot, and again
-# whenever TweakInject changes (components/tweaks/jbsetup.c; nothing without a prefix or with notweaks=1)
+# (2026-12-17) the package manager's prefix: the programs its tweaks name listed for init's next boot, its packages' launch
+# daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
+# with notweaks=1)
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)

@@ -12,16 +12,27 @@
  *                      none of this: the loader's line names them by their place (the kernel's path words).
  *                      /var/jb/etc/ioshyper/no-tweaks (a program's file name a line, by hand) keeps the
  *                      loader out of those programs: "!NAME" in the list.
- *   jbsetup boot       that, then stays: every 20 s it looks whether TweakInject changed (a tweak installed or
- *                      removed by Sileo) and writes the list again, for the next boot.
+ *   jbsetup daemons    the launch daemons of the packages, /var/jb/Library/LaunchDaemons/*.plist: launchd here
+ *                      reads its jobs from the system image only, and bootstraps no plist from another place
+ *                      ("Path not allowed in target domain"), so each job is submitted to it as a whole
+ *                      (launch_msg SubmitJob, what SMJobSubmit does): its Mach services, user, KeepAlive and
+ *                      all. A job launchd refuses that needs no Mach service or socket is started once by
+ *                      this program instead. Never Apple's labels or ours, nor those of the list below or of
+ *                      /var/jb/etc/ioshyper/daemons.deny (a label a line).
+ *   jbsetup boot       both, then stays: every 20 s it looks whether TweakInject or LaunchDaemons changed
+ *                      (a package installed or removed by Sileo) and does again what changed -- the list for
+ *                      the next boot, and the daemons now (one whose plist went is removed from launchd).
  *
  * With the boot-arg notweaks=1 (safe mode) it does nothing at all, and init takes no list either.
  * Lines on the console: "jbsetup: ...".
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -30,15 +41,18 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define PREFIX          "/var/jb"
 #define LIST            PREFIX "/var/lib/ioshyper/tweak-programs"
 #define NO_TWEAKS       PREFIX "/etc/ioshyper/no-tweaks"
+#define DAEMONS_DENY    PREFIX "/etc/ioshyper/daemons.deny"
 #define DAEMONS_DIR     PREFIX "/Library/LaunchDaemons"
 #define SYSTEM_JOBS     "/System/Library/xpc/launchd.plist"
 #define MAX_NAMES       128             /* init takes 2048 bytes of them */
 #define MAX_NAME        63
+#define MAX_JOBS        64
 
 static const char *const tweak_dirs[] = {
 	PREFIX "/usr/lib/TweakInject",
@@ -51,6 +65,15 @@ static const char *const tweak_dirs[] = {
  */
 static const char *const never_programs[] = {
 	"launchd", "init", "stage0", "xpcproxy", "kernelmanagerd", "logd", "notifyd", "SpringBoard",
+};
+
+/*
+ * Package jobs never started: a jailbreak's SHSH saver (it has nothing to save here), and the SSH server of the
+ * bootstrap's openssh-server, which is preinstalled -- listening on the network with the bootstrap's default root
+ * password is not something to do unasked (rc.jobs.ssh has our own server, with keys).
+ */
+static const char *const never_labels[] = {
+	"us.diatr.shshd", "com.openssh.sshd",
 };
 
 static void
@@ -518,7 +541,397 @@ write_programs(void)
 	}
 }
 
-/* ---- boot: the list, then a look every 20 s ----------------------------------------------------------- */
+/* ---- the packages' launch daemons -------------------------------------------------------------------- */
+
+/* launchd's own message interface (liblaunch, in libxpc), looked up: no header for it in the iOS SDK */
+typedef struct _launch_data *launch_data_t;
+enum { LD_DICTIONARY = 1, LD_ARRAY, LD_FD, LD_INTEGER, LD_REAL, LD_BOOL, LD_STRING, LD_OPAQUE, LD_ERRNO };
+static struct {
+	launch_data_t (*alloc)(int type);
+	void (*free)(launch_data_t);
+	bool (*dict_insert)(launch_data_t dict, launch_data_t value, const char *key);
+	bool (*array_set)(launch_data_t array, launch_data_t value, size_t index);
+	launch_data_t (*new_string)(const char *);
+	launch_data_t (*new_integer)(long long);
+	launch_data_t (*new_real)(double);
+	launch_data_t (*new_bool)(bool);
+	launch_data_t (*new_opaque)(const void *, size_t);
+	int (*get_type)(launch_data_t);
+	int (*get_errno)(launch_data_t);
+	launch_data_t (*msg)(launch_data_t);
+} ld;
+
+static bool
+launch_api(void)
+{
+	static int known;
+
+	if (known == 0) {
+		void **slot = (void **)&ld;
+		static const char *const names[] = {
+			"launch_data_alloc", "launch_data_free", "launch_data_dict_insert", "launch_data_array_set_index",
+			"launch_data_new_string", "launch_data_new_integer", "launch_data_new_real", "launch_data_new_bool",
+			"launch_data_new_opaque", "launch_data_get_type", "launch_data_get_errno", "launch_msg",
+		};
+
+		known = 1;
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+			if ((slot[i] = dlsym(RTLD_DEFAULT, names[i])) == NULL) {
+				say("no %s in this system: the packages' launch daemons are not submitted to launchd", names[i]);
+				known = -1;
+				break;
+			}
+		}
+	}
+	return known == 1;
+}
+
+/* a property list value as launchd's data (NULL for what it has no form of: a date) */
+static launch_data_t to_launch(CFTypeRef value);
+
+static void
+insert_pair(const void *key, const void *value, void *context)
+{
+	char name[256];
+	launch_data_t item;
+
+	if (c_string(key, name, sizeof(name)) && (item = to_launch(value)) != NULL && !ld.dict_insert(context, item, name)) {
+		ld.free(item);
+	}
+}
+
+static launch_data_t
+to_launch(CFTypeRef value)
+{
+	launch_data_t out = NULL;
+	CFTypeID type = CFGetTypeID(value);
+
+	if (type == CFStringGetTypeID()) {
+		CFIndex size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(value), kCFStringEncodingUTF8) + 1;
+		char *text = malloc((size_t)size);
+
+		if (text != NULL && CFStringGetCString(value, text, size, kCFStringEncodingUTF8)) {
+			out = ld.new_string(text);
+		}
+		free(text);
+	} else if (type == CFBooleanGetTypeID()) {
+		out = ld.new_bool(CFBooleanGetValue(value));
+	} else if (type == CFNumberGetTypeID()) {
+		if (CFNumberIsFloatType(value)) {
+			double d = 0;
+
+			CFNumberGetValue(value, kCFNumberDoubleType, &d);
+			out = ld.new_real(d);
+		} else {
+			long long n = 0;
+
+			CFNumberGetValue(value, kCFNumberLongLongType, &n);
+			out = ld.new_integer(n);
+		}
+	} else if (type == CFDataGetTypeID()) {
+		out = ld.new_opaque(CFDataGetBytePtr(value), (size_t)CFDataGetLength(value));
+	} else if (type == CFArrayGetTypeID()) {
+		out = ld.alloc(LD_ARRAY);
+		for (CFIndex i = 0, n = CFArrayGetCount(value), at = 0; out != NULL && i < n; i++) {
+			launch_data_t item = to_launch(CFArrayGetValueAtIndex(value, i));
+
+			if (item != NULL && ld.array_set(out, item, (size_t)at)) {
+				at++;
+			} else if (item != NULL) {
+				ld.free(item);
+			}
+		}
+	} else if (type == CFDictionaryGetTypeID()) {
+		out = ld.alloc(LD_DICTIONARY);
+		if (out != NULL) {
+			CFDictionaryApplyFunction(value, insert_pair, out);
+		}
+	}
+	return out;
+}
+
+/* launch_msg({key: value}): the answer's errno (0: done), or for GetJob 0 when launchd has the job */
+static int
+ask_launchd(const char *key, launch_data_t value)
+{
+	launch_data_t request = ld.alloc(LD_DICTIONARY), answer;
+	int error;
+
+	if (request == NULL || !ld.dict_insert(request, value, key)) {
+		if (request != NULL) {
+			ld.free(request);
+		}
+		ld.free(value);
+		return ENOMEM;
+	}
+	answer = ld.msg(request);
+	ld.free(request);
+	if (answer == NULL) {
+		return errno != 0 ? errno : EIO;
+	}
+	switch (ld.get_type(answer)) {
+	case LD_ERRNO:
+		error = ld.get_errno(answer);
+		break;
+	case LD_DICTIONARY:
+		error = 0;              /* (GetJob: the job) */
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+	ld.free(answer);
+	return error;
+}
+
+static bool
+launchd_has(const char *label)
+{
+	return ask_launchd("GetJob", ld.new_string(label)) == 0;
+}
+
+/* the jobs this program submitted (or started itself: pid) in this boot, by label, with the plist each came from */
+static struct {
+	char label[256];
+	char path[1024];
+	pid_t pid;
+} submitted[MAX_JOBS];
+static int submitted_count;
+
+static int
+submitted_index(const char *label)
+{
+	for (int i = 0; i < submitted_count; i++) {
+		if (strcmp(submitted[i].label, label) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void
+note_submitted(const char *label, const char *path, pid_t pid)
+{
+	if (submitted_count < MAX_JOBS) {
+		snprintf(submitted[submitted_count].label, sizeof(submitted[0].label), "%s", label);
+		snprintf(submitted[submitted_count].path, sizeof(submitted[0].path), "%s", path);
+		submitted[submitted_count].pid = pid;
+		submitted_count++;
+	}
+}
+
+struct deny {
+	char label[32][256];
+	int count;
+};
+
+static void
+take_deny(const char *line, void *context)
+{
+	struct deny *deny = context;
+
+	if (deny->count < 32) {
+		snprintf(deny->label[deny->count++], sizeof(deny->label[0]), "%s", line);
+	}
+}
+
+static bool
+denied(const struct deny *deny, const char *label)
+{
+	if (strncmp(label, "com.apple.", 10) == 0 || strncmp(label, "com.ioshyper.", 13) == 0 ||
+	    strncmp(label, "com.hakios.", 11) == 0 || in_list(never_labels, sizeof(never_labels) / sizeof(never_labels[0]), label)) {
+		return true;
+	}
+	for (int i = 0; i < deny->count; i++) {
+		if (strcmp(deny->label[i], label) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* launchd refused it: a job with no Mach service and no socket is started once, directly (not kept alive); its pid, or 0 */
+static pid_t
+start_directly(CFDictionaryRef job, const char *label, const char *program)
+{
+	CFTypeRef arguments = lookup(job, "ProgramArguments");
+	char *argv[32], user[256], out_path[1024], err_path[1024], dir[1024];
+	char *envp[] = { "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin", NULL };
+	uid_t uid = 0;
+	gid_t gid = 0;
+	int argc = 0;
+	pid_t pid;
+
+	CFTypeRef at_load = lookup(job, "RunAtLoad"), keep = lookup(job, "KeepAlive");
+
+	if (lookup(job, "MachServices") != NULL || lookup(job, "Sockets") != NULL) {
+		say("%s: not started (it has Mach services or sockets, which only launchd can give it)", label);
+		return 0;
+	}
+	if (!(is(at_load, CFBooleanGetTypeID()) && CFBooleanGetValue(at_load)) && !is(keep, CFDictionaryGetTypeID()) &&
+	    !(is(keep, CFBooleanGetTypeID()) && CFBooleanGetValue(keep))) {
+		say("%s: not started (neither RunAtLoad nor KeepAlive: it runs when launchd is asked to)", label);
+		return 0;
+	}
+	if (is(arguments, CFArrayGetTypeID())) {
+		for (CFIndex i = 0, n = CFArrayGetCount(arguments); i < n && argc < 31; i++) {
+			char text[1024];
+
+			if (c_string(CFArrayGetValueAtIndex(arguments, i), text, sizeof(text))) {
+				argv[argc++] = strdup(text);
+			}
+		}
+	}
+	if (argc == 0) {
+		argv[argc++] = strdup(program);
+	}
+	argv[argc] = NULL;
+	if (c_string(lookup(job, "UserName"), user, sizeof(user))) {
+		struct passwd *pw = getpwnam(user);
+
+		if (pw == NULL) {
+			say("%s: not started: no user %s", label, user);
+			for (int i = 0; i < argc; i++) {
+				free(argv[i]);
+			}
+			return 0;
+		}
+		uid = pw->pw_uid;
+		gid = pw->pw_gid;
+	}
+	if (!c_string(lookup(job, "StandardOutPath"), out_path, sizeof(out_path))) {
+		strcpy(out_path, "/dev/null");
+	}
+	if (!c_string(lookup(job, "StandardErrorPath"), err_path, sizeof(err_path))) {
+		strcpy(err_path, "/dev/null");
+	}
+	if (!c_string(lookup(job, "WorkingDirectory"), dir, sizeof(dir))) {
+		strcpy(dir, "/");
+	}
+	signal(SIGCHLD, SIG_IGN);       /* (no zombie when it ends: nobody here waits for it) */
+	pid = fork();
+	if (pid == 0) {
+		/* (only system calls from here: the child of a process that may have threads) */
+		int in = open("/dev/null", O_RDONLY), out = open(out_path, O_WRONLY | O_CREAT | O_APPEND, 0644),
+		    err = open(err_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+		setsid();
+		signal(SIGCHLD, SIG_DFL);       /* (an ignored signal stays ignored across exec) */
+		if (in >= 0) {
+			dup2(in, 0);
+		}
+		if (out >= 0) {
+			dup2(out, 1);
+		}
+		if (err >= 0) {
+			dup2(err, 2);
+		}
+		if (chdir(dir) != 0) {
+			(void)chdir("/");
+		}
+		if (gid != 0 && (setgroups(1, &gid) != 0 || setgid(gid) != 0)) {
+			_exit(126);
+		}
+		if (uid != 0 && setuid(uid) != 0) {
+			_exit(126);
+		}
+		execve(program, argv, envp);
+		_exit(127);
+	}
+	for (int i = 0; i < argc; i++) {
+		free(argv[i]);
+	}
+	if (pid > 0) {
+		say("%s: launchd refused it; started directly as process %d (once, not kept alive)", label, pid);
+		return pid;
+	}
+	say("%s: fork: %s", label, strerror(errno));
+	return 0;
+}
+
+static void
+start_daemons(void)
+{
+	struct deny deny;
+	struct dirent *entry;
+	DIR *dir;
+
+	if (!launch_api()) {
+		return;
+	}
+	memset(&deny, 0, sizeof(deny));
+	each_line(DAEMONS_DENY, take_deny, &deny);
+	/* the jobs submitted earlier whose plist has gone (the package was removed): out of launchd again */
+	for (int i = 0; i < submitted_count; i++) {
+		struct stat st;
+
+		if (stat(submitted[i].path, &st) == 0) {
+			continue;
+		}
+		if (submitted[i].pid > 0) {
+			say("%s: its plist is gone: process %d ended (%s)", submitted[i].label, submitted[i].pid,
+			    kill(submitted[i].pid, SIGTERM) == 0 ? "SIGTERM" : strerror(errno));
+		} else if (launchd_has(submitted[i].label)) {
+			int error = ask_launchd("RemoveJob", ld.new_string(submitted[i].label));
+
+			say("%s: its plist is gone: %s", submitted[i].label, error == 0 ? "removed from launchd" : strerror(error));
+		}
+		submitted[i--] = submitted[--submitted_count];
+	}
+	if ((dir = opendir(DAEMONS_DIR)) == NULL) {
+		return;
+	}
+	while ((entry = readdir(dir)) != NULL) {
+		char path[1024], label[256], program[1024];
+		CFPropertyListRef job;
+		CFTypeRef disabled;
+		struct stat st;
+		launch_data_t data;
+		size_t n = strlen(entry->d_name);
+		int error;
+
+		if (n < 7 || strcmp(entry->d_name + n - 6, ".plist") != 0) {
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/%s", DAEMONS_DIR, entry->d_name);
+		job = read_plist(path, 1u << 20);
+		if (!is(job, CFDictionaryGetTypeID())) {
+			say("%s: not a job's property list", path);
+			if (job != NULL) {
+				CFRelease(job);
+			}
+			continue;
+		}
+		disabled = lookup(job, "Disabled");
+		if (!c_string(lookup(job, "Label"), label, sizeof(label)) || !job_program(job, program, sizeof(program))) {
+			say("%s: no Label or no program: left out", path);
+		} else if (denied(&deny, label)) {
+			/* (Apple's, ours, or refused above: said only for the ones a person listed) */
+		} else if (is(disabled, CFBooleanGetTypeID()) && CFBooleanGetValue(disabled)) {
+			say("%s: Disabled in its plist", label);
+		} else if (stat(program, &st) != 0) {
+			say("%s: its program %s is not there", label, program);
+		} else if (submitted_index(label) >= 0 || launchd_has(label)) {
+			/* (running already: from an earlier look in this boot, or launchd knows the label from elsewhere) */
+		} else if ((data = to_launch(job)) == NULL) {
+			say("%s: could not be put in launchd's form", label);
+		} else if ((error = ask_launchd("SubmitJob", data)) == 0) {
+			say("%s: submitted to launchd (%s)", label, program);
+			note_submitted(label, path, 0);
+		} else {
+			pid_t pid;
+
+			say("%s: launchd refused it: %s", label, strerror(error));
+			if ((pid = start_directly(job, label, program)) > 0) {
+				note_submitted(label, path, pid);
+			}
+		}
+		CFRelease(job);
+	}
+	closedir(dir);
+}
+
+/* ---- boot: both, then a look every 20 s ----------------------------------------------------------- */
 
 /* the modification times of a list of directories, summed with their identities: changes when any changes */
 static long long
@@ -542,18 +955,19 @@ int
 main(int argc, char **argv)
 {
 	const char *what = argc > 1 ? argv[1] : "";
+	static const char *const daemon_dirs[] = { DAEMONS_DIR };
 
-	if (strcmp(what, "programs") != 0 && strcmp(what, "boot") != 0) {
-		fprintf(stderr, "usage: jbsetup programs|boot\n");
+	if (strcmp(what, "programs") != 0 && strcmp(what, "daemons") != 0 && strcmp(what, "boot") != 0) {
+		fprintf(stderr, "usage: jbsetup programs|daemons|boot\n");
 		return 2;
 	}
 	if (safe_mode()) {
-		say("notweaks=1: the tweaks' programs are left alone");
+		say("notweaks=1: the tweaks' programs and the packages' daemons are left alone");
 		return 0;
 	}
 	if (strcmp(what, "boot") == 0) {
 		struct stat st;
-		long long tweaks;
+		long long tweaks, daemons;
 
 		/* the prefix is put in place by init before the job list; wait a little in case (30 s at most) */
 		for (int i = 0; i < 30 && stat(PREFIX "/usr", &st) != 0; i++) {
@@ -563,7 +977,9 @@ main(int argc, char **argv)
 			return 0;               /* (an image without the package manager) */
 		}
 		tweaks = stamp(tweak_dirs, sizeof(tweak_dirs) / sizeof(tweak_dirs[0]));
+		daemons = stamp(daemon_dirs, 1);
 		write_programs();
+		start_daemons();
 		for (;;) {
 			long long now;
 
@@ -573,8 +989,17 @@ main(int argc, char **argv)
 				tweaks = stamp(tweak_dirs, sizeof(tweak_dirs) / sizeof(tweak_dirs[0]));
 				write_programs();
 			}
+			if ((now = stamp(daemon_dirs, 1)) != daemons) {
+				sleep(2);
+				daemons = stamp(daemon_dirs, 1);
+				start_daemons();
+			}
 		}
 	}
-	write_programs();
+	if (strcmp(what, "programs") == 0) {
+		write_programs();
+	} else {
+		start_daemons();
+	}
 	return 0;
 }

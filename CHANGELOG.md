@@ -88,6 +88,12 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- **The launch daemons of Sileo's packages start.** launchd here takes its jobs from the system image only and bootstraps
+  no plist from another place, so `jbsetup` submits each job of `/var/jb/Library/LaunchDaemons` to it whole (its Mach
+  services, user, KeepAlive: what SMJobSubmit does) at boot and when a package adds one, and takes it out again when its
+  plist goes. A job launchd refuses that needs no Mach service or socket is started once directly. Never Apple's labels
+  or ours, nor the bootstrap's `com.openssh.sshd` (it would listen with the default password) or `us.diatr.shshd`, nor
+  the labels of `/var/jb/etc/ioshyper/daemons.deny`; nothing with `notweaks=1`. Not yet seen on a phone.
 - **Tweaks in the daemons their Filter names.** `/hakios/bin/jbsetup` (`components/tweaks/jbsetup.c`) lists the programs
   the tweaks in `/var/jb/usr/lib/TweakInject` name under `Executables` -- and a daemon named under `Bundles` by its
   job's label or its program's name -- at every boot and whenever a package changes them; init adds them to the tweak
