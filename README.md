@@ -20,6 +20,8 @@ files you have: Apple's iOS download (IPSW) and your own phone's firmware, which
 > (Settings > About phone) and where it stops: an error from a script (its text), no boot menu, the menu but iOS never
 > starts, or straight back to HyperOS.
 
+> **WeChat:** a user has experienced an account ban after using WeChat on this port. Use WeChat at your own risk.
+
 ## Start here
 
 **[The step-by-step guide](Documentation/ios-hyper-guide.md)**: what you need, how to build, how to install, how to undo.
