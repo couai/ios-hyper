@@ -66,6 +66,11 @@ pac_strip "$OBJ/record_test"
 # (popsicle) the Dynamic Island as on 16.5: subtype 2796 in MobileGestalt's cache (darwin/userland/mg_extra.c island-boot)
 $DYN -framework CoreFoundation -lMobileGestalt -o "$OBJ/mg_extra" "$RN/userland/mg_extra.c"
 pac_strip "$OBJ/mg_extra"
+# (2026-12-17) the programs the package manager's tweaks name, for init's tweak line (components/tweaks/jbsetup.c;
+# the job list's "jbsetup boot" below)
+$DYN -framework CoreFoundation -o "$OBJ/jbsetup" "$RN/../components/tweaks/jbsetup.c"
+pac_strip "$OBJ/jbsetup"
+"$LDID" -S"$RN/../components/tweaks/jbsetup.entitlements" "$OBJ/jbsetup"
 # the IPA installer's root daemon (components/installer/installerd.m, built in 11-24 -- was Enable Installer's helper on
 # 16.5): job com.ioshyper.installerd below; the Home Screen's "+" asks it through its socket (libhakios-installer)
 $DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
@@ -118,6 +123,7 @@ cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 cp "$OBJ/mg_extra" "$T/bin/mg_extra"
+cp "$OBJ/jbsetup" "$T/bin/jbsetup"
 cp "$OBJ/installerd" "$T/bin/installerd"
 cp "$OBJ/reard" "$T/bin/reard"
 cp "$OBJ/locsim" "$T/bin/locsim"
@@ -227,6 +233,7 @@ CONF
 # are pieces of a path, for the kernel (kern.exec_inject, kernel/patches/0006): the App Store's and the IPAs' (their
 # containers) and the prefix's (/var/jb/Applications, found by the kernel as /private/preboot/jb-rw/procursus/...), their
 # extensions included. A word "!NAME" leaves that program out. An older kernel takes neither (no program has such a name).
+# The daemons a tweak names are added at boot by init (init/init.c add_tweak_programs, from components/tweaks/jbsetup.c).
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
@@ -779,6 +786,9 @@ fi
 # keeps it without Shuffle (the owner's wish)
 mkdir -p "$T/share/tweaks-icon"
 cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
+# (2026-12-17) the package manager's prefix: the programs its tweaks name, listed for init's next boot, and again
+# whenever TweakInject changes (components/tweaks/jbsetup.c; nothing without a prefix or with notweaks=1)
+{ echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)
 TWEAKS27=${TWEAKS27:-}

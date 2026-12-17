@@ -88,6 +88,13 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- **Tweaks in the daemons their Filter names.** `/hakios/bin/jbsetup` (`components/tweaks/jbsetup.c`) lists the programs
+  the tweaks in `/var/jb/usr/lib/TweakInject` name under `Executables` -- and a daemon named under `Bundles` by its
+  job's label or its program's name -- at every boot and whenever a package changes them; init adds them to the tweak
+  loader's line at the next boot, so a daemon tweak works from the boot after it is installed. Never launchd, init,
+  xpcproxy, kernelmanagerd, logd, notifyd or SpringBoard (its own library opens the loader); nothing with `notweaks=1`.
+  `/var/jb/etc/ioshyper/no-tweaks` (a program name a line) keeps the loader out of those programs (new kernel). Not
+  yet seen on a phone.
 - **Tweaks in every application, the App Store's and the IPAs' too.** The tweak loader (`libhakios-tweaks`) went into the
   system's applications and Sileo only, by their names. `kern.exec_inject` now also takes a piece of a path
   (`/containers/Bundle/Application/`, `/var/jb/Applications/`) and `!NAME`, which leaves one program out, so every

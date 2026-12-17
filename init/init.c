@@ -2268,6 +2268,123 @@ inject_head(const char *s)
 	return head;
 }
 
+/*
+ * (2026-12-17) The programs the package manager's tweaks name, beside the ones etc/inject.conf gives the tweak
+ * loader: /hakios/bin/jbsetup (components/tweaks/jbsetup.c) lists, in the prefix, every program a tweak's
+ * Filter names by Executables (and the daemons its Bundles name), one a line, "!NAME" for an application
+ * the owner keeps tweaks out of; it does so at every boot and whenever TweakInject changes. Those words go at
+ * the end of the loader's own line, so a daemon a tweak installed today is started with the loader from the
+ * next boot on. Nothing of it with the boot-arg notweaks=1 (safe mode), and never into the programs below:
+ * a tweak that breaks one of them breaks every boot.
+ */
+#define TWEAK_LOADER            "/hakios/lib/libhakios-tweaks.dylib"
+#define TWEAK_PROGRAMS          "/private/var/jb/var/lib/ioshyper/tweak-programs"
+#define TWEAK_PROGRAMS_MAX      2048
+
+static const char *const tweak_never[] = {
+	"launchd", "init", "stage0", "xpcproxy", "kernelmanagerd", "logd", "notifyd", "SpringBoard",
+};
+
+/* A word of the list (n bytes, a leading "!" allowed): a plain file name that may be given the loader? */
+static int
+tweak_program_ok(const char *w, size_t n)
+{
+	size_t i = w[0] == '!' ? 1 : 0;
+
+	if (n <= i || n - i > 63) {
+		return 0;
+	}
+	for (size_t k = i; k < n; k++) {
+		char c = w[k];
+
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		    c == '-' || c == '+')) {
+			return 0;
+		}
+	}
+	if (i == 0) {
+		for (unsigned k = 0; k < sizeof(tweak_never) / sizeof(tweak_never[0]); k++) {
+			if (strlen(tweak_never[k]) == n && strncmp(tweak_never[k], w, n) == 0) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+/* conf (n bytes, lines) with the listed programs added to the loader's line; the new length */
+static long
+add_tweak_programs(char *conf, long n, size_t size)
+{
+	static char list[TWEAK_PROGRAMS_MAX + 1], words[TWEAK_PROGRAMS_MAX + 1];
+	const char *off = boot_arg("notweaks");
+	size_t wn = 0, head = strlen(TWEAK_LOADER);
+	long at = -1, end;
+	int count = 0;
+
+	if (off != NULL && strcmp(off, "1") == 0) {
+		return n;
+	}
+	if (read_whole(TWEAK_PROGRAMS, list, sizeof(list)) <= 0) {
+		return n;
+	}
+	for (char *line = list; *line != 0;) {
+		char *eol = strchr(line, '\n');
+		size_t len = eol != NULL ? (size_t)(eol - line) : strlen(line);
+
+		while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\r' || line[len - 1] == '\t')) {
+			len--;
+		}
+		if (len > 0 && line[0] != '#') {
+			if (tweak_program_ok(line, len) && wn + 1 + len < sizeof(words)) {
+				words[wn++] = ' ';
+				memcpy(words + wn, line, len);
+				wn += len;
+				count++;
+			} else {
+				char shown[65];         /* (libmini's printf has no precision) */
+				size_t k = len < 64 ? len : 64;
+
+				memcpy(shown, line, k);
+				shown[k] = 0;
+				printf("init: %s: \"%s\" left out\n", TWEAK_PROGRAMS, shown);
+			}
+		}
+		line = eol != NULL ? eol + 1 : line + strlen(line);
+	}
+	words[wn] = 0;
+	if (wn == 0) {
+		return n;
+	}
+	if ((size_t)n + wn + 2 + head >= size) {
+		printf("init: no room in kern.exec_inject for the %d program(s) tweaks name\n", count);
+		return n;
+	}
+	/* the loader's line: its words go at its end; without one, a line of its own at the end */
+	for (long i = 0; i < n; i = end + 1) {
+		for (end = i; end < n && conf[end] != '\n'; end++) {
+		}
+		if (end - i >= (long)head && strncmp(conf + i, TWEAK_LOADER, head) == 0 && (end - i == (long)head || conf[i + head] == ' ')) {
+			at = end;
+			break;
+		}
+	}
+	if (at < 0) {
+		conf[n++] = '\n';
+		memcpy(conf + n, TWEAK_LOADER, head);
+		n += (long)head;
+		at = n;
+	}
+	for (long i = n - 1; i >= at; i--) {
+		conf[i + (long)wn] = conf[i];
+	}
+	memcpy(conf + at, words, wn);
+	n += (long)wn;
+	conf[n] = 0;
+	printf("init: the tweak loader also in %d program(s) tweaks name:%s\n", count, words);
+	return n;
+}
+
 static void
 configure_inject(void)
 {
@@ -2293,6 +2410,7 @@ configure_inject(void)
 		return;
 	}
 	conf[n] = 0;
+	n = add_tweak_programs(conf, n, sizeof(conf));
 	/* one "LIBRARY NAME..." per line in the file; the kernel wants them separated by ";" */
 	for (long i = 0; i < n; i++) {
 		if (conf[i] == '\n') {
