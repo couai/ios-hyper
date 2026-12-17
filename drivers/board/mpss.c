@@ -7112,6 +7112,15 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		tell("mpss: wds: the client %s to mux %u of the embedded port (result %u, error %u); the session waits for registration%s\n",
 		    wds_bound ? "is bound" : "IS NOT BOUND", DATA_MUX, result, error, wds_bound ? "" : " (started all the same)");
 		{
+			/* as HyperOS (Android) sends before Set IP Family: WDS 0xaf (Bind Subscription) { TLV 0x01 = u32 1,
+			 * the primary subscription }.
+			 * Missing this message, the modem answers every Start Network Interface with
+			 * QMI error 14 CALL_FAILED, call end reason 3 GENERIC_NO_SERVICE, CM 1042. */
+			static const uint8_t af[14] = { 0, 0x41, 0, 0xaf, 0, 7, 0, 0x01, 4, 0, 1, 0, 0, 0 };
+
+			qrtr_send(wds_port, wds_node, wds_port_number, af, sizeof(af));
+		}
+		{
 			/* the client's IP family: IPv4 (WDS Set IP Family 0x4d), as MM does before starting */
 			uint8_t family[11] = { 0, 0x46, 0, WDS_SET_IP_FAMILY & 0xff, WDS_SET_IP_FAMILY >> 8, 4, 0, 0x01, 1, 0, 4 };
 
@@ -7281,6 +7290,22 @@ wds_advance(void)
 	}
 }
 
+/*
+ * With an APN given by name, as HyperOS's (Android's) Start Network has it (from a diag capture): authentication none,
+ * call type embedded, and the newer TLVs 0x39 and 0x3c = 1. Without them the modem refused the session with CALL_FAILED /
+ * GENERIC_NO_SERVICE (QMI error 14, CM 1042) on China Unicom; with them it comes up at once. Only with a named APN: with
+ * the default profile the modem refuses these with MISSING_ARGUMENT (QMI error 17; measured on a Swiss SIM).
+ */
+static unsigned
+wds_put_named_apn_tlvs(uint8_t *request, unsigned at)
+{
+	request[at++] = 0x16; request[at++] = 1; request[at++] = 0; request[at++] = 0;      /* authentication: none */
+	request[at++] = 0x35; request[at++] = 1; request[at++] = 0; request[at++] = 1;      /* call type: embedded */
+	request[at++] = 0x39; request[at++] = 1; request[at++] = 0; request[at++] = 1;
+	request[at++] = 0x3c; request[at++] = 1; request[at++] = 0; request[at++] = 1;
+	return at;
+}
+
 static void
 wds_send_start(void)
 {
@@ -7301,6 +7326,7 @@ wds_send_start(void)
 		request[at++] = 0x14; request[at++] = (uint8_t)n; request[at++] = 0;
 		memcpy(request + at, apn, n);
 		at += n;
+		at = wds_put_named_apn_tlvs(request, at);
 	} else if (apn_turn != 0) {
 		if (!apn_choose(&apn_list, cellular_iccid, cellular_mcc, cellular_mnc, apn_turn - 1, &choice)) {
 			apn_turn = 0;           /* all refused: from the default profile again */
@@ -7312,6 +7338,7 @@ wds_send_start(void)
 			request[at++] = 0x14; request[at++] = (uint8_t)n; request[at++] = 0;
 			memcpy(request + at, choice.apn, n);
 			at += n;
+			at = wds_put_named_apn_tlvs(request, at);
 		}
 	}
 	request[5] = (uint8_t)(at - 7); request[6] = (uint8_t)((at - 7) >> 8);
