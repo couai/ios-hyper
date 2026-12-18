@@ -466,7 +466,12 @@ int peach_rx_poll(PeachRx *r, PeachReceive receive, void *ctx)
         if (err) return r->error = err;
         memcpy(r->last_descriptor, d, sizeof(d));
         if (!(d[0] | (d[1] & 255)) && (d[5] & (1u << 27))) continue;
+        /* what AirDrop's monitor hears says nothing about the station: counted as dropped, hundreds a second, it made the
+         * block-ack watch (pk.c wifi_ba_check) take block-ack back for the rest of the boot, and Wi-Fi crawled */
+        uint64_t dropped = r->discarded;
         RTRY(r, reap_link(r, d[0], d[1]));
+        r->second_heard += r->discarded - dropped;
+        r->discarded = dropped;
     }
     return replenish(r);
 }

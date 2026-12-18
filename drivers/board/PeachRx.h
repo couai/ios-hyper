@@ -34,6 +34,7 @@ typedef struct {
     PeachMhiDma extra;
     unsigned active;
     uint64_t received, discarded, released;
+    uint64_t second_heard;               /* (HakiOS) frames of the second MAC: not the station's, so never in discarded */
     uint32_t last_register, last_value, last_descriptor[8];
     int error;
     /* (HakiOS 2026-12-06) why packets are dropped: per rule (see reap_reo), by REO error code (REO destination

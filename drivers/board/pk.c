@@ -734,8 +734,8 @@ wifi_block_ack(void)
 
 /*
  * (AirDrop, boot-arg awdl=1) the radio of awdl0 (drivers/board/awdl0.c). When wifip2pd turns AWDL on: a silent access
- * point (vdev 1, type 1) with awdl0's address on 5220 MHz, a monitor vdev (2) on the same second MAC with its receive path, then the access point up in AWDL's BSS and its address in the radio's filter (so that it
- * acknowledges). From then on every beat: what the monitor heard goes to awdl0's engine, and what the engine sends goes out
+ * point (vdev 1, type 1) with awdl0's address on 5220 MHz, a monitor vdev (2) on the same second MAC with its receive path,
+ * then the access point up in AWDL's BSS and its address in the radio's filter (so that it acknowledges). From then on every beat: what the monitor heard goes to awdl0's engine, and what the engine sends goes out
  * as WMI management TX on vdev 1, several at a time, data at the rate that gets through (awdl_send.h), and nothing the
  * neighbour could not hear any more. Turned off, the vdevs stay (making them again
  * is what could assert the firmware); turned on again, they are used again. Needs the station online.
@@ -764,6 +764,7 @@ static struct awdl_rate pk_awdl_rate;
 static unsigned pk_awdl_depth = 8;      /* frames with the firmware at once; 1 after it restarted under AWDL (the plain way) */
 static unsigned pk_awdl_again, pk_awdl_late, pk_awdl_lost, pk_awdl_silent, pk_awdl_most;
 static unsigned pk_awdl_bytes;          /* data acknowledged since the last speed line */
+static unsigned pk_awdl_busy;           /* us with frames at the firmware since then: the rest, there was nothing to send */
 _Static_assert(sizeof(((struct pk_awdl_frame *)0)->bytes) <= PEACH_WMI_MGMT_TX_BYTES, "every AWDL frame fits a management TX");
 
 int
@@ -975,7 +976,7 @@ wifi_awdl(void)
 {
 	static const uint8_t mon_mac[6] = { 0x02, 0x10, 0x5e, 0x17, 0x17, 0x04 };
 	static uint32_t last_stamp;
-	static uint64_t high, said_at, speed_at;
+	static uint64_t high, said_at, speed_at, beat_at;
 	uint64_t t = wifi_now(NULL);
 	uint8_t asked[6];
 	int want, err;
@@ -1112,6 +1113,13 @@ wifi_awdl(void)
 		board_awdl_rx(d, awdl_air_length(d, wifi_rx.awdl_raw[k].bytes), high + stamp, stamp != 0, 0, 0);
 	}
 	/* what the engine sends: the answers first, they make room in the engine and here */
+	for (unsigned i = 0; i < PEACH_WMI_EXTRA_TX; i++) {
+		if (pk_awdl_air[i].state == 1 && !pk_awdl_air[i].given_up) {
+			pk_awdl_busy += (unsigned)(t - beat_at);
+			break;
+		}
+	}
+	beat_at = t;
 	wifi_awdl_answers(t);
 	board_awdl_tx_flush();
 	if ((err = wifi_awdl_send(t)) != 0) {
@@ -1121,10 +1129,11 @@ wifi_awdl(void)
 		unsigned rate = awdl_rate_mbps[pk_awdl_rate.now];
 
 		if (pk_awdl_bytes >= 40000 && speed_at != 0) {
-			pk_note("awdl: sending %llu KB/s (%u Mb/s, %u at once; since the start: again %u, next window %u, lost %u)",
-			    pk_awdl_bytes * 1000ull / (t - speed_at), rate ? rate : 6, pk_awdl_most, pk_awdl_again, pk_awdl_late, pk_awdl_lost);
+			pk_note("awdl: sending %llu KB/s (busy %u of %llu ms, %u Mb/s, %u at once; since the start: again %u, next window %u, lost %u)",
+			    pk_awdl_bytes * 1000ull / (t - speed_at), pk_awdl_busy / 1000, (t - speed_at) / 1000, rate ? rate : 6, pk_awdl_most,
+			    pk_awdl_again, pk_awdl_late, pk_awdl_lost);
 		}
-		pk_awdl_bytes = 0;
+		pk_awdl_bytes = pk_awdl_busy = 0;
 		speed_at = t;
 	}
 	if (t - said_at >= 30000000ull) {
