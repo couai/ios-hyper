@@ -49,6 +49,7 @@ Each item has been checked on the developer's phone.
 | Boot | A boot menu on the phone's startup: HyperOS, iOS, Restart, Shut Down; Volume up/down keys move, Power confirms your selection. No computer needed: iOS starts and runs unplugged. HyperOS is left as it is |
 | Install | iOS's system on the phone's own storage as an Android DSU image (64, 128 or 256 GB, from HyperOS's free space): installed from HyperOS (`gsi_tool`, root), no repartitioning, removed again with `gsi_tool wipe`. iOS's data (apps, photos, settings) is kept between restarts |
 | Display | 120 Hz; the display engine reads iOS's frames directly, with no copy by the processor; rotation. The phone presents itself as an iPhone 18 Pro Max (iPhone19,3): Dynamic Island, the screen's corners, the status bar's layout |
+| Low Power Mode | iOS's switch (Settings > Battery) holds the processor and the GPU back and rests the two fastest cores |
 | Brightness | The brightness slider in Control Center and Settings sets the panel's real brightness |
 | Light Sensor | Auto-Brightness from the phone's ambient light sensor |
 | Touchscreen | Multitouch |

@@ -694,8 +694,8 @@ said_every_tenth_look(void)
 	phone(900);
 	boot_args = "thermal=1 th_period_ms=100";
 	hakios_thermal_init();
-	WAIT_FOR(logged("thermal: hottest sensor 90.0 C (thermal=1: looking only)"), 1000);
-	CHECK(logged("thermal: hottest sensor 90.0 C (thermal=1: looking only)"), "the first look said: %s", log_text);
+	WAIT_FOR(logged("thermal: hottest sensor 90.0 C"), 1000);
+	CHECK(logged("thermal: hottest sensor 90.0 C"), "the first look said: %s", log_text);
 	temperature(0, 3, 910);
 	usleep(450000);                         /* four or five looks more: none of them the tenth */
 	CHECK(!logged("hottest sensor 91.0 C"), "not every look is said: %s", log_text);
@@ -712,7 +712,7 @@ below_freezing_said(void)
 	hakios_thermal_init();
 	WAIT_FOR(logged("thermal: hottest sensor"), 1000);
 	CHECK((int32_t)get("hottest") == -5, "%d", (int32_t)get("hottest"));
-	CHECK(logged("thermal: hottest sensor -0.5 C (thermal=1: looking only)"), "said: %s", log_text);
+	CHECK(logged("thermal: hottest sensor -0.5 C"), "said: %s", log_text);
 	CHECK(!logged("hottest sensor 0.5 C"), "not as above freezing: %s", log_text);
 }
 
@@ -758,6 +758,31 @@ quiesce_when_cool(void)
 	CHECK(writes == 0 && !logged("at the run's end"), "%u writes: %s", writes, log_text);
 }
 
+/* iOS's Low Power Mode: the governors told to hold back 5 at least, whoever says so, and not once it is off */
+static void
+low_power_mode(void)
+{
+	phone(500);
+	boot_args = "thermal=1 th_period_ms=100";
+	hakios_thermal_init();
+	CHECK(hakios_thermal_guard() == 0, "cool and off: %u", hakios_thermal_guard());
+	CHECK(try_as_root("low_power", 2) == EINVAL && try_as_root("low_power", -1) == EINVAL, "only 0 and 1");
+	set_as_root("low_power", 1);
+	CHECK(hakios_thermal_guard() == 5, "on: %u", hakios_thermal_guard());
+	WAIT_FOR(logged("Low Power Mode on"), 1000);
+	CHECK(logged("Low Power Mode on"), "said: %s", log_text);
+	phone(1010);                            /* critical: the heat's own 9 is more */
+	WAIT_FOR(hakios_thermal_guard() == 9, 2000);
+	CHECK(hakios_thermal_guard() == 9, "hot as well: %u", hakios_thermal_guard());
+	phone(500);
+	WAIT_FOR(guard == 0, 4000);
+	CHECK(hakios_thermal_guard() == 5, "cool again, still on: %u", hakios_thermal_guard());
+	set_as_root("low_power", 0);
+	CHECK(hakios_thermal_guard() == 0, "off: %u", hakios_thermal_guard());
+	WAIT_FOR(logged("Low Power Mode off"), 1000);
+	CHECK(logged("Low Power Mode off") && writes == 0, "said, no clock written: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -770,7 +795,7 @@ main(int argc, char **argv)
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
-		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
+		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool }, { "low_power_mode", low_power_mode },
 	};
 
 	if (argc < 2) {

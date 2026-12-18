@@ -163,6 +163,9 @@ struct sysctl_req {
 	void *oldptr;
 	size_t oldlen, oldidx;
 };
+/* a boot-arg read before main() in the kernel: here its default, set by a test that wants another */
+#define TUNABLE(type, var, name, value) type var = value
+
 #define SYSCTL_HANDLER_ARGS     (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 typedef int (*sysctl_handler_t) SYSCTL_HANDLER_ARGS;
 struct sysctl_oid {
@@ -325,6 +328,7 @@ int SecureDTGetProperty(const DTEntry entry, const char *name, void const **valu
 #define MAX_CPUS                8
 typedef struct {
 	uint32_t phys_id;
+	uint32_t cpu_id;
 	uint32_t l2_access_penalty;     /* 0 on the big cores, as the kernel's own tables say of them */
 } ml_topology_cpu_t;
 typedef struct {

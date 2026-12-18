@@ -16,6 +16,12 @@ tags yet, so the current work is one section.
   log over USB. `c8=16` keeps the log in the boot menu's partition instead. Every mode before it can be run by itself:
   `c8=2` reads natively and checks the loader's writes, `c8=4` writes natively, `c8=12` takes the storage for the run with
   the loader still watching. Run on one phone, a few minutes a mode, no error in any. ([boot-args.md](Documentation/boot-args.md))
+- **The storage sleeps, the interface goes first, and Low Power Mode does something.** With the storage the kernel's own
+  (`CORES=8`), its link sleeps after 5 ms without a request, as in HyperOS (`ufs_ah8=US`). Three of UniXNU's kernel
+  patches keep backboardd's and SpringBoard's threads at the top of the scheduler and spare cache and unmapping work. iOS's
+  Low Power Mode holds the processors and the GPU back `low_power_steps` steps (5) and parks the prime cores (sysctl
+  `kern.hakios.low_power`, told by SpringBoard: `components/power/sb_lowpower.c`). And an app that copies an empty part of the
+  shared region (Douyin) no longer stops the kernel.
 - **The way from nothing to a package, walked with a made-up phone, and what it tripped on put right.** One page has
   the whole layout of a phone's repository: every file and directory, who writes it and whether it is committed
   ([porting.md](Documentation/porting.md), "Or keep it in a repository of your own"). Bringing a package in from the
