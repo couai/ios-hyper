@@ -66,6 +66,8 @@ a comment beside it in the code. This page is the map.
 - The shared region is 7 GiB: Darwin 27's dyld cache with its maximum slide does not fit in 6.
 - The dyld pager and shared-region slide apply arm64e fixups without signing: on a CPU without PAC an
   authenticated pointer stays a plain one.
+- An app may copy or share a part of the shared region that has no memory yet (`vm_map.c`): Apple's release kernels do
+  it, a development kernel's assertion stopped the phone (Douyin).
 - A cryptex image mounted as its own volume inside Preboot counts as part of it.
 
 ## 0006-bsd-process: exec, signing, and what newer Darwin asks of the kernel
