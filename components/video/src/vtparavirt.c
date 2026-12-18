@@ -22,6 +22,8 @@
  *   Demt   ours: the frame, decoded into that pixel buffer (,inf bit 1 = dropped)
  * Decoding runs on a thread of each session's: the guest holds its lock across a send, and a Dbuf must be answered
  * through another send, so nothing the guest must answer is waited for on its own thread.
+ * The wire format and message set follow UniXNU's QcomIris/kernel/VtWire.h and VtHost.cpp (SPDX-License-Identifier:
+ * BSD-2-Clause-Patent; github.com/UniXNU/UniXNU).
  * Off with /private/var/tmp/vtpv-off (VideoToolbox then keeps its own decoders and ours registered by videodec.c).
  * Log: "hakios: video: paravirtual ..." on /dev/console.
  */
