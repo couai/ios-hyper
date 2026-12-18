@@ -32,14 +32,16 @@ void board_awdl_set_infra(uint16_t freq_mhz);           /* en0's access point's 
 /* ---- awdl0.c -> the radio (pk.c). Called with awdl0's lock held: they only queue, never wait ---- */
 #define BOARD_AWDL_FREQ 5220u                           /* channel 44: the one channel the radio is on */
 int pk_awdl_enable(int on, const uint8_t mac[6]);       /* 0: asked (the outcome comes as board_awdl_state) */
-/* one 802.11 frame (no FCS); token: the data frame's sequence number for board_awdl_tx_done, or -1. 0 or EAGAIN (full) */
-int pk_awdl_tx(const uint8_t *frame, size_t length, int no_ack, int token);
+/* one 802.11 frame (no FCS); token: a data frame's sequence number for board_awdl_tx_done, and it is sent only within FOR_US (then
+ * its neighbour leaves the channel); -1: no word about it, and no end. 0 or EAGAIN (full) */
+int pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us);
 
 /* ---- the radio (pk.c, on the Wi-Fi thread, holding none of its locks) -> awdl0.c ---- */
 enum { BOARD_AWDL_TX_ACKED, BOARD_AWDL_TX_UNACKED, BOARD_AWDL_TX_EXPIRED, BOARD_AWDL_TX_CANCELLED, BOARD_AWDL_TX_FAILED };
 void board_awdl_state(int running, int error, const uint8_t mac[6], uint64_t tsf_us);
 void board_awdl_rx(const uint8_t *frame, size_t length, uint64_t tsf_us, int has_tsf, int8_t rssi, int has_rssi);
 void board_awdl_tx_done(uint16_t token, unsigned outcome);
+void board_awdl_tx_flush(void);                         /* after those of a beat: the engine may send more */
 
 /* ---- awdl0.c -> the registry (BoardAWDL.cpp) ---- */
 void *BoardAWDLPublish(const char *name, unsigned unit, const uint8_t mac[6]);  /* the service, or NULL */

@@ -403,6 +403,16 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     b->ie_bytes = b->ies_truncated ? sizeof(b->ies) : bytes - 36;
     memcpy(b->ies, frame + 36, b->ie_bytes);
 }
+/* (HakiOS) the firmware's word on a frame of AirDrop's vdev: its ids have bit 15 and nothing above it, the station's count from 1 */
+static int extra_answer(PeachWmi *w, unsigned id, unsigned status)
+{
+    if ((id & ~0x7fffu) != 0x8000) return 0;
+    unsigned k = id & 31;
+    if (k < PEACH_WMI_EXTRA_TX && w->extra_tx[k].state == 1 && w->extra_tx[k].id == id) {
+        w->extra_tx[k].status = status; w->extra_tx[k].state = 2;
+    }
+    return 1;
+}
 void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
 {
     const unsigned char *p = packet;
@@ -500,11 +510,25 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         }
         w->vdev_stopped = 1; w->vdev_started = 0;
         break;
+    case 0x7007: { /* (HakiOS) WMI_MGMT_TX_BUNDLE_COMPLETION_EVENTID: ids, then their status */
+        size_t ids = len + 4;
+        if (n - ids < 4 || u32(p + ids) >> 16 != TAG_U32) break;
+        unsigned count = (u32(p + ids) & 0xffff) / 4;
+        size_t states = ids + 4 + count * 4u;
+        if (states > n || n - states < 4 || u32(p + states) >> 16 != TAG_U32 || (u32(p + states) & 0xffff) < count * 4u ||
+            n - states - 4 < count * 4u) break;
+        for (unsigned i = 0; i < count; i++) {
+            unsigned one = u32(p + ids + 4 + i * 4), status = u32(p + states + 4 + i * 4);
+            if (!extra_answer(w, one, status) && w->mgmt_in_flight && one == w->mgmt_id && status <= 3) {
+                w->mgmt_status = status; w->mgmt_done = 1; w->mgmt_in_flight = 0;
+            }
+        }
+        break;
+    }
     case 0x7006: /* WMI_MGMT_TX_COMPLETION_EVENTID */
+        if (tag == TAG_MGMT_DONE && len >= 12 && extra_answer(w, u32(p + 4), u32(p + 8))) break;     /* (HakiOS) */
         if (tag != TAG_MGMT_DONE || len < 12 || !w->mgmt_in_flight || w->mgmt_done ||
-            u32(p + 4) != w->mgmt_id || u32(p + 8) > 3 ||
-            /* (HakiOS) a frame through AirDrop's vdev is answered for the second MAC */
-            (u32(p + 12) != w->radio.pdev && (!w->dual_pdev || u32(p + 12) != w->dual_pdev))) {
+            u32(p + 4) != w->mgmt_id || u32(p + 12) != w->radio.pdev || u32(p + 8) > 3) {
             bad(w); return;
         }
         w->mgmt_status = u32(p + 8); w->mgmt_done = 1; w->mgmt_in_flight = 0;
@@ -1203,12 +1227,12 @@ int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
         if (w->channels[i].frequency == b->frequency) { c = &w->channels[i]; break; }
     if (!c) return PeachMhiInvalid;
     if (!w->mgmt_dma.bytes) {
-        WTRY(w, w->ops.allocate(w->ops.context, PEACH_WMI_MGMT_TX_BYTES, &w->mgmt_dma));
+        WTRY(w, w->ops.allocate(w->ops.context, PEACH_WMI_MGMT_BYTES, &w->mgmt_dma));
         PeachMhiDma d = w->mgmt_dma;
-        if (!d.bytes || d.capacity < PEACH_WMI_MGMT_TX_BYTES || !d.iova || (d.iova & 3) ||
+        if (!d.bytes || d.capacity < PEACH_WMI_MGMT_BYTES || !d.iova || (d.iova & 3) ||
             ((uintptr_t)d.bytes & 3) || d.iova < w->ops.iova_base ||
             d.iova - w->ops.iova_base > w->ops.iova_bytes ||
-            PEACH_WMI_MGMT_TX_BYTES > w->ops.iova_bytes - (d.iova - w->ops.iova_base)) return bad(w);
+            PEACH_WMI_MGMT_BYTES > w->ops.iova_bytes - (d.iova - w->ops.iova_base)) return bad(w);
     }
     /* Native 35-word fixed struct, channel, NOA/MLO/partner arrays.
      * No HT/VHT/HE/EHT or MLO capability is advertised by this start. */
@@ -1284,37 +1308,47 @@ int peach_wmi_wmm(PeachWmi *w, const unsigned char *ies, size_t bytes)
     report(w, "WMI EDCA queues/AP parameters submitted", 4, !!params);
     return 0;
 }
-static int mgmt_tx_on(PeachWmi *w, const void *packet, size_t bytes, unsigned any, unsigned vdev, unsigned frequency);
+/* (HakiOS) WMI_MGMT_TX_SEND of BYTES at IOVA. RATE in Mb/s (one of OFDM's, with it the frame is said to be data), 0: the firmware's */
+static size_t mgmt_command(PeachWmi *w, const unsigned char *frame, size_t bytes, uint64_t iova, unsigned id, unsigned vdev,
+                           unsigned frequency, unsigned rate)
+{
+    static const unsigned char ofdm[8] = {6, 9, 12, 18, 24, 36, 48, 54};
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    size_t prefix = bytes < 64 ? bytes : 64, padded = (prefix + 3) & ~(size_t)3;
+    unsigned mask = 0;
+    for (unsigned i = 0; i < 8; i++) if (rate && ofdm[i] == rate) mask = 1u << (i + 4);     /* (bits 0-3: CCK) */
+    tlv(p, TAG_MGMT_TX, 40); p32(p + 4, vdev); p32(p + 8, id);
+    p32(p + 12, frequency); p32(p + 16, (uint32_t)iova); p32(p + 20, (uint32_t)(iova >> 32));
+    p32(p + 24, (uint32_t)bytes); p32(p + 28, (uint32_t)prefix);
+    if (mask) p32(p + 32, 1);   /* tx_params_valid */
+    p += 44; tlv(p, 17, (unsigned)padded); p += 4;
+    memcpy(p, frame, prefix); p += padded;
+    /* tx_params_valid=0 still requires this fixed TLV. */
+    tlv(p, TAG_TX_PARAMS, 8);
+    if (mask) {
+        p32(p + 4, mask << 8 | 1u << 20 | 4u << 28);            /* the rate, one stream, 4 attempts */
+        p32(p + 8, 1u << 2 << 8 | 1u << 15 | 1u << 20);         /* 20 MHz, OFDM, data */
+    }
+    p += 12;
+    /* Native non-MLO management TX ends at tx_send_params. */
+    return (size_t)(p - w->command);
+}
 int peach_wmi_mgmt_tx(PeachWmi *w, const void *packet, size_t bytes)
-{ return mgmt_tx_on(w, packet, bytes, 0, 0, 0); }
-int peach_wmi_extra_tx(PeachWmi *w, const void *packet, size_t bytes, unsigned vdev, unsigned frequency)
-{ return mgmt_tx_on(w, packet, bytes, 1, vdev, frequency); }
-static int mgmt_tx_on(PeachWmi *w, const void *packet, size_t bytes, unsigned any, unsigned vdev, unsigned frequency)
 {
     const unsigned char *frame = packet;
     if (!w || !frame || !w->vdev_started || w->vdev_stop_sent || w->mgmt_in_flight ||
-        !w->mgmt_dma.bytes || bytes < 24 || bytes > PEACH_WMI_MGMT_TX_BYTES ||
-        w->mgmt_id == 0xffffffffu || (u16(frame) & (any ? 0x4300 : 0x430f)) ||
-        (!any && (memcmp(frame + 4, w->vdev_bssid, 6) || memcmp(frame + 10, w->mac, 6) ||
-        memcmp(frame + 16, w->vdev_bssid, 6)))) return PeachMhiInvalid;
+        !w->mgmt_dma.bytes || bytes < 24 || bytes > PEACH_WMI_MGMT_BYTES ||
+        w->mgmt_id == 0xffffffffu || (u16(frame) & 0x430f) ||
+        memcmp(frame + 4, w->vdev_bssid, 6) || memcmp(frame + 10, w->mac, 6) ||
+        memcmp(frame + 16, w->vdev_bssid, 6)) return PeachMhiInvalid;
     if (w->error) return w->error;
     const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
     if (!r->valid || r->generation != w->vdev_reg_generation) return bad(w);
     memcpy(w->mgmt_dma.bytes, frame, bytes); w->ops.barrier(w->ops.context);
-    memset(w->command, 0, sizeof(w->command));
-    unsigned char *p = w->command + 4;
-    size_t prefix = bytes < 64 ? bytes : 64, padded = (prefix + 3) & ~(size_t)3;
-    tlv(p, TAG_MGMT_TX, 40); p32(p + 4, vdev); p32(p + 8, ++w->mgmt_id);
-    p32(p + 12, frequency ? frequency : w->vdev_frequency); p32(p + 16, (uint32_t)w->mgmt_dma.iova);
-    p32(p + 20, (uint32_t)(w->mgmt_dma.iova >> 32));
-    p32(p + 24, (uint32_t)bytes); p32(p + 28, (uint32_t)prefix);
-    p += 44; tlv(p, 17, (unsigned)padded); p += 4;
-    memcpy(p, frame, prefix); p += padded;
-    /* tx_params_valid=0 still requires this fixed TLV. */
-    tlv(p, TAG_TX_PARAMS, 8); p += 12;
-    /* Native non-MLO management TX ends at tx_send_params. */
+    size_t size = mgmt_command(w, frame, bytes, w->mgmt_dma.iova, ++w->mgmt_id, 0, w->vdev_frequency, 0);
     w->mgmt_done = 0; w->mgmt_status = 0xffffffffu;
-    WTRY(w, send_command(w, 0x7008, (size_t)(p - w->command))); w->mgmt_in_flight = 1;
+    WTRY(w, send_command(w, 0x7008, size)); w->mgmt_in_flight = 1;
     WTRY(w, wait_flag(w, &w->mgmt_done));
     return w->mgmt_status ? PeachMhiDeviceError : 0;
 }
@@ -1553,6 +1587,44 @@ int peach_wmi_extra_ack(PeachWmi *w, unsigned vdev, const unsigned char mac[6], 
     WTRY(w, send_command(w, 0x501b, 28));
     ETRY(extra_wait(w, 500000, &w->pt_filter, 0xffffffffu));
     return w->pt_filter == 1 ? 0 : PeachMhiDeviceError;
+}
+int peach_wmi_extra_queue(PeachWmi *w, const void *packet, size_t bytes, unsigned vdev, unsigned frequency, unsigned rate,
+                          unsigned *slot)
+{
+    const unsigned char *frame = packet;
+    const size_t all = PEACH_WMI_EXTRA_TX * PEACH_WMI_MGMT_TX_BYTES;
+    if (!w || !frame || !slot || vdev < 1 || vdev > 31 || !(w->pt_created & (1u << vdev)) || !w->vdev_started ||
+        w->vdev_stop_sent || bytes < 24 || bytes > PEACH_WMI_MGMT_TX_BYTES || (u16(frame) & 0x4300)) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
+    if (!r->valid || r->generation != w->vdev_reg_generation) return bad(w);
+    if (!w->extra_dma.bytes) {
+        WTRY(w, w->ops.allocate(w->ops.context, all, &w->extra_dma));
+        PeachMhiDma d = w->extra_dma;
+        if (!d.bytes || d.capacity < all || !d.iova || (d.iova & 3) || ((uintptr_t)d.bytes & 3) || d.iova < w->ops.iova_base ||
+            d.iova - w->ops.iova_base > w->ops.iova_bytes || all > w->ops.iova_bytes - (d.iova - w->ops.iova_base)) return bad(w);
+    }
+    unsigned k = 0;
+    while (k < PEACH_WMI_EXTRA_TX && w->extra_tx[k].state) k++;
+    if (k == PEACH_WMI_EXTRA_TX) return PeachCeFull;
+    size_t at = k * (size_t)PEACH_WMI_MGMT_TX_BYTES;
+    memcpy((unsigned char *)w->extra_dma.bytes + at, frame, bytes); w->ops.barrier(w->ops.context);
+    unsigned id = 0x8000u | (w->extra_serial & 0x3ff) << 5 | k;
+    size_t size = mgmt_command(w, frame, bytes, w->extra_dma.iova + at, id, vdev, frequency, rate);
+    p32(w->command, 0x7008);
+    int err = peach_htc_send(w->htc, 0x100, w->command, size);
+    if (err == PeachCeFull) return err;
+    if (err) return w->error = err;
+    w->extra_serial++;
+    w->extra_tx[k].id = id; w->extra_tx[k].status = 0xffffffffu; w->extra_tx[k].state = 1;
+    *slot = k;
+    return 0;
+}
+int peach_wmi_extra_done(PeachWmi *w, unsigned slot)
+{
+    if (!w || slot >= PEACH_WMI_EXTRA_TX || w->extra_tx[slot].state != 2) return -1;
+    w->extra_tx[slot].state = 0;
+    return (int)w->extra_tx[slot].status;
 }
 int peach_wmi_install_ccmp(PeachWmi *w, const PeachHtt *h, unsigned group, unsigned index,
                            const unsigned char key[16], uint64_t rsc)

@@ -11,6 +11,7 @@
 #define PEACH_WMI_MGMT_BYTES 1024u
 /* (HakiOS) what one management TX carries: AWDL's data frames go that way too, a full one is 1540 bytes */
 #define PEACH_WMI_MGMT_TX_BYTES 2048u
+#define PEACH_WMI_EXTRA_TX 16u          /* (HakiOS) frames of AirDrop's vdev the firmware may hold at once */
 #define PEACH_WMI_MGMT_FRAMES 4u
 enum { PeachWmiNoFrame = 1, PeachWmiScanFailed = -22 };
 typedef struct {
@@ -117,6 +118,10 @@ typedef struct {
     unsigned dual_valid, dual_mode, dual_type, dual_pdev, bands;
     struct { unsigned mode, pdev, low, high; } band[8];
     unsigned echo_sent, echo_seen;       /* WMI_ECHO: the last value asked and answered */
+    /* the frames queued on AirDrop's vdev: state 0 free, 1 with the firmware, 2 answered (status) */
+    PeachMhiDma extra_dma;
+    struct { unsigned id, state, status; } extra_tx[PEACH_WMI_EXTRA_TX];
+    unsigned extra_serial;
     unsigned char scan_target_ssid[32], scan_target_bssid[6];
     unsigned vdev_ht; /* (HakiOS) set by the station before vdev start: the channel in HT20 mode */
     unsigned vdev_streams; /* (HakiOS 2026-12-06) set by the station before vdev start: 1 or 2 */
@@ -194,9 +199,11 @@ enum { PeachWmiAccessPoint = 1, PeachWmiMonitor = 4 };
 int peach_wmi_extra_start(PeachWmi *, const unsigned char mac[6], unsigned frequency, unsigned type, unsigned vdev);
 int peach_wmi_extra_up(PeachWmi *, unsigned vdev, const unsigned char bssid[6]);
 int peach_wmi_extra_ack(PeachWmi *, unsigned vdev, const unsigned char mac[6], unsigned frequency);
-/* a frame through such a vdev: any addresses, management or data (no DS bits, not protected). The firmware's word is left in
- * mgmt_status: 0 acknowledged, 1 discarded, 2 inspect, 3 no ACK */
-int peach_wmi_extra_tx(PeachWmi *, const void *, size_t, unsigned vdev, unsigned frequency);
+/* a frame queued on such a vdev: any addresses, management or data (no DS bits, not protected), RATE in Mb/s (OFDM, 20 MHz) or
+ * 0 for the firmware's own. 0 and its SLOT; PeachCeFull: no slot or no room for a command now, again later. */
+int peach_wmi_extra_queue(PeachWmi *, const void *, size_t, unsigned vdev, unsigned frequency, unsigned rate, unsigned *slot);
+/* the firmware's word on SLOT: -1 not yet; else the slot is free again: 0 acknowledged, 1 discarded, 2 inspect, 3 no ACK */
+int peach_wmi_extra_done(PeachWmi *, unsigned slot);
 int peach_wmi_mgmt_rx(PeachWmi *, PeachWmiMgmt *);
 /* Caller has already validated the AP's successful on-air association
  * response. WMI ASSOC_CONF only acknowledges the firmware configuration.

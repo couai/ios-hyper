@@ -86,6 +86,7 @@ static uint16_t g_infra;
 
 /* the radio (pk.c) */
 static bool g_radio_running, g_start_pending;
+static bool g_tx_done;          /* the radio said something about a data frame: board_awdl_tx_flush (the Wi-Fi thread) */
 static int g_radio_error;
 
 static struct awdl_core *g_core;
@@ -358,6 +359,43 @@ stats_maybe_locked(void)
 	}
 }
 
+/* the channels each neighbour listens on, when they change (64 ms a slot): only its 44s are ours, they are what speed there can be */
+static void
+channels_maybe_locked(void)
+{
+	static struct { uint8_t address[6], channels[AWDL_SEQ_SLOTS]; } said[AWDL_MAX_PEERS];
+	static uint64_t at;
+	static unsigned lines;
+
+	if (g_core == NULL || !g_radio_running || lines >= 60 || host_ns() - at < 500000000ULL) {
+		return;
+	}
+	at = host_ns();
+	for (unsigned i = 0; i < AWDL_MAX_PEERS && lines < 60; i++) {
+		const struct awdl_peer *peer = awdl_core_peer(g_core, i);
+		uint8_t channels[AWDL_SEQ_SLOTS];
+		char text[AWDL_SEQ_SLOTS * 4 + 1];
+		size_t used = 0;
+		unsigned ours = 0;
+
+		if (peer == NULL || !peer->used || !peer->reachable || !peer->has_seq || peer->seq.count == 0) {
+			continue;
+		}
+		for (unsigned s = 0; s < AWDL_SEQ_SLOTS; s++) {
+			channels[s] = awdl_chan_primary(peer->seq.chan[s % peer->seq.count]);
+			ours += channels[s] == 44;
+			used += (size_t)scnprintf(text + used, sizeof(text) - used, "%s%u", s ? " " : "", channels[s]);
+		}
+		if (memcmp(said[i].address, peer->addr, 6) == 0 && memcmp(said[i].channels, channels, sizeof(channels)) == 0) {
+			continue;
+		}
+		memcpy(said[i].address, peer->addr, 6);
+		memcpy(said[i].channels, channels, sizeof(channels));
+		lines++;
+		SAY("peer ..:%02x:%02x listens on %s (%u of 16 ours)\n", peer->addr[4], peer->addr[5], text, ours);
+	}
+}
+
 static void
 arm_timer(uint64_t tsf)
 {
@@ -417,16 +455,21 @@ static int
 host_tx(void *ctx, const uint8_t *frame, size_t length, uint16_t freq, uint64_t stay_until, int no_ack)
 {
 	uint16_t token;
-	int r;
+	uint64_t now = now_tsf();
+	int r, number;
 
-	(void)ctx; (void)freq; (void)stay_until;
+	(void)ctx; (void)freq; (void)no_ack;
 	if (!g_radio_running || g_radio_error) {
 		return AWDL_TX_BUSY;
 	}
 	if (length == 0 || length > AWDL_MAX_FRAME) {
 		return -1;
 	}
-	r = pk_awdl_tx(frame, length, no_ack, switch_awdl_data_token(frame, length, &token) ? (int)token : -1);
+	number = switch_awdl_data_token(frame, length, &token) ? (int)token : -1;
+	if (number >= 0 && stay_until <= now) {
+		return AWDL_TX_LATE;
+	}
+	r = pk_awdl_tx(frame, length, number, number >= 0 ? stay_until - now : 0);
 	return r == 0 ? 0 : AWDL_TX_BUSY;
 }
 
@@ -728,6 +771,7 @@ timer_fired(thread_call_param_t p0, thread_call_param_t p1)
 	lck_mtx_lock(&g_lock);
 	rearm();
 	stats_maybe_locked();
+	channels_maybe_locked();
 	retry_presence();
 	lck_mtx_unlock(&g_lock);
 	drain();
@@ -1328,7 +1372,21 @@ board_awdl_tx_done(uint16_t token, unsigned outcome)
 		switch_awdl_core_tx_done(g_core, token, outcome == BOARD_AWDL_TX_ACKED ? SWITCH_AWDL_TX_ACKED :
 		    outcome == BOARD_AWDL_TX_UNACKED ? SWITCH_AWDL_TX_UNACKED : outcome == BOARD_AWDL_TX_EXPIRED ? SWITCH_AWDL_TX_EXPIRED :
 		    outcome == BOARD_AWDL_TX_CANCELLED ? SWITCH_AWDL_TX_CANCELLED : SWITCH_AWDL_TX_FAILED, now, now);
-		switch_awdl_core_tx_ready(g_core, now);
+		g_tx_done = true;
+	}
+	lck_mtx_unlock(&g_lock);
+}
+
+void
+board_awdl_tx_flush(void)
+{
+	if (!g_core_ready || !g_tx_done) {
+		return;
+	}
+	lck_mtx_lock(&g_lock);
+	g_tx_done = false;
+	if (g_radio_running && awdl_core_running(g_core)) {
+		switch_awdl_core_tx_ready(g_core, now_tsf());
 		rearm();
 	}
 	lck_mtx_unlock(&g_lock);
