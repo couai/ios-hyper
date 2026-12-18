@@ -175,6 +175,7 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/wifi.c`, `board/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
 | `bsd/dev/board/lx.c`, `board/qmi.c`, `board/sta.c` | The kernel's side of the Linux Wi-Fi driver's object; QMI; the station boundary. | — | any |
 | `bsd/dev/board/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel. | — | any |
+| `bsd/dev/board/awdl0.c`, `awdl_*.c`, `iokit/Kernel/BoardAWDL.cpp` | AirDrop's interface `awdl0` for iOS 27's wifip2pd, and the AWDL engine (election, timing, peers, frames), after OneiOS. The radio is asked for through `board/awdl_link.h`; `board/pk.c` answers with the WCN7880's second MAC: a silent access point that sends and a monitor that hears, on channel 44 only. | `awdl=1` | the engine: any; the radio: `board/pk.c` |
 | `bsd/dev/board/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |
 | `bsd/dev/board/mpss.c`, `board/ipa.c`, `board/nas.c`, `board/cell.c` | The modem: started through TrustZone, its file systems served from the flash, the SIM and the network's registration, the IPA's data path. | `modem-sm7325` / `modem=1` | part |
 | `bsd/dev/board/virtio_net.c` | QEMU's network device behind `en0`. | `virtio` / `virtio_net=1` | any (QEMU) |

@@ -19,6 +19,10 @@
  *                      all. A job launchd refuses that needs no Mach service or socket is started once by
  *                      this program instead. Never Apple's labels or ours, nor those of the list below or of
  *                      /var/jb/etc/ioshyper/daemons.deny (a label a line).
+ *   jbsetup job PLIST  (AirDrop) one job of the boot image's own, /hakios/LaunchDaemons/NAME.plist, submitted whatever
+ *                      its label, and only with the boot-arg awdl=1: iOS's wifip2pd (com.apple.wifip2pd), which the
+ *                      system image's jobs leave out (userland/userland/mkjobs.py: its DENY word "wifi"), so that
+ *                      nothing could ever start it and AirDrop never asked for its interface.
  *   jbsetup boot       both, then stays: every 20 s it looks whether TweakInject or LaunchDaemons changed
  *                      (a package installed or removed by Sileo) and does again what changed -- the list for
  *                      the next boot, and the daemons now (one whose plist went is removed from launchd).
@@ -104,23 +108,29 @@ say(const char *format, ...)
 	}
 }
 
-/* notweaks=1 among the boot-args, as a word of its own */
+/* the boot-arg WORD ("name=value") is on the command line, as a whole word */
 static bool
-safe_mode(void)
+boot_arg(const char *word)
 {
 	char args[1024];
-	size_t size = sizeof(args) - 1;
+	size_t size = sizeof(args) - 1, n = strlen(word);
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		return false;
 	}
 	args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
-	for (const char *at = strstr(args, "notweaks=1"); at != NULL; at = strstr(at + 1, "notweaks=1")) {
-		if ((at == args || at[-1] == ' ') && (at[10] == 0 || at[10] == ' ')) {
+	for (const char *at = strstr(args, word); at != NULL; at = strstr(at + 1, word)) {
+		if ((at == args || at[-1] == ' ') && (at[n] == 0 || at[n] == ' ')) {
 			return true;
 		}
 	}
 	return false;
+}
+
+static bool
+safe_mode(void)
+{
+	return boot_arg("notweaks=1");
 }
 
 /* A property list file (any of its three forms), or NULL. At most `max` bytes. */
@@ -931,6 +941,57 @@ start_daemons(void)
 	closedir(dir);
 }
 
+/* jbsetup job PLIST: see the top. 0 when launchd has the job afterwards */
+static int
+submit_one(const char *path)
+{
+	CFPropertyListRef job;
+	char label[256], program[1024];
+	launch_data_t data;
+	int error, result = 1;
+
+	if (strncmp(path, "/hakios/LaunchDaemons/", 22) != 0 || strstr(path, "..") != NULL) {
+		say("%s: only a job of /hakios/LaunchDaemons is taken", path);
+		return 2;
+	}
+	if (!boot_arg("awdl=1")) {
+		return 0;               /* (not this boot: said nothing) */
+	}
+	if (!launch_api()) {
+		return 1;
+	}
+	job = read_plist(path, 1u << 20);
+	if (!is(job, CFDictionaryGetTypeID())) {
+		say("%s: not a job's property list", path);
+	} else if (!c_string(lookup(job, "Label"), label, sizeof(label)) || !job_program(job, program, sizeof(program))) {
+		say("%s: no Label or no program", path);
+	} else if (launchd_has(label)) {
+		say("%s: launchd has it already", label);
+		result = 0;
+	} else {
+		/* (launchd may not be taking jobs yet this early in the boot: again every 2 s, a minute at most) */
+		for (int tries = 0; tries < 30; tries++) {
+			if ((data = to_launch(job)) == NULL) {
+				say("%s: could not be put in launchd's form", label);
+				break;
+			}
+			if ((error = ask_launchd("SubmitJob", data)) == 0 || error == EEXIST) {
+				say("%s: submitted to launchd (%s)%s, after %d s", label, program, error ? ": it had it" : "", tries * 2);
+				result = 0;
+				break;
+			}
+			if (tries == 0 || tries == 29) {
+				say("%s: launchd refused it: %s%s", label, strerror(error), tries ? " (given up)" : " (again every 2 s)");
+			}
+			sleep(2);
+		}
+	}
+	if (job != NULL) {
+		CFRelease(job);
+	}
+	return result;
+}
+
 /* ---- boot: both, then a look every 20 s ----------------------------------------------------------- */
 
 /* the modification times of a list of directories, summed with their identities: changes when any changes */
@@ -957,8 +1018,11 @@ main(int argc, char **argv)
 	const char *what = argc > 1 ? argv[1] : "";
 	static const char *const daemon_dirs[] = { DAEMONS_DIR };
 
+	if (strcmp(what, "job") == 0 && argc == 3) {
+		return submit_one(argv[2]);
+	}
 	if (strcmp(what, "programs") != 0 && strcmp(what, "daemons") != 0 && strcmp(what, "boot") != 0) {
-		fprintf(stderr, "usage: jbsetup programs|daemons|boot\n");
+		fprintf(stderr, "usage: jbsetup programs|daemons|boot|job PLIST\n");
 		return 2;
 	}
 	if (safe_mode()) {

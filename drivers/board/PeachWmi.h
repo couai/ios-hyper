@@ -9,6 +9,8 @@
 #define PEACH_WMI_BSS_ENTRIES 32u
 #define PEACH_WMI_PEERS 8u
 #define PEACH_WMI_MGMT_BYTES 1024u
+/* (HakiOS) what one management TX carries: AWDL's data frames go that way too, a full one is 1540 bytes */
+#define PEACH_WMI_MGMT_TX_BYTES 2048u
 #define PEACH_WMI_MGMT_FRAMES 4u
 enum { PeachWmiNoFrame = 1, PeachWmiScanFailed = -22 };
 typedef struct {
@@ -107,6 +109,14 @@ typedef struct {
     PeachWmiMemory memory[PEACH_WMI_MEMORY_REQUESTS];
     unsigned char command[2048];
     unsigned scan_target_bytes, scan_target_bssid_valid;
+    /* (HakiOS) AirDrop's vdevs, 1 and up: made, the firmware's answers (start status 0 = accepted, filter 1 = taken), the step
+     * reached (1 create, 2 parameters, 3 peer, 4 start, 5 done), and what it gave them */
+    unsigned pt_created, pt_peer, pt_answered, pt_status, pt_filter, pt_step, pt_pdev, pt_chains, pt_tx_streams;
+    /* the dual-MAC hardware mode the firmware offers (type: 1 DBS, 3 SBS, 4 DBS_SBS, 5 DBS_OR_SBS), the pdev of its other MAC,
+     * and each mode's MACs with their MHz */
+    unsigned dual_valid, dual_mode, dual_type, dual_pdev, bands;
+    struct { unsigned mode, pdev, low, high; } band[8];
+    unsigned echo_sent, echo_seen;       /* WMI_ECHO: the last value asked and answered */
     unsigned char scan_target_ssid[32], scan_target_bssid[6];
     unsigned vdev_ht; /* (HakiOS) set by the station before vdev start: the channel in HT20 mode */
     unsigned vdev_streams; /* (HakiOS 2026-12-06) set by the station before vdev start: 1 or 2 */
@@ -172,6 +182,21 @@ int peach_wmi_wmm(PeachWmi *, const unsigned char *ies, size_t bytes);
  * MGMT_TX_COMPLETION. RX frames are copied out of CE before callback return.
  * These primitives do not manufacture auth/association responses. */
 int peach_wmi_mgmt_tx(PeachWmi *, const void *, size_t);
+/* (HakiOS) AirDrop. The vdevs INIT asks for (1: the station alone), and whether it asks for the dual-MAC mode if one is offered */
+extern unsigned peach_wmi_vdevs, peach_wmi_init_dual;
+/* handles events for up to US microseconds */
+int peach_wmi_pump(PeachWmi *, uint64_t us);
+/* is the firmware still answering? WMI_ECHO, up to 3 s; PeachMhiTimeout is returned, not kept as the station's error */
+int peach_wmi_echo(PeachWmi *);
+/* a vdev of its own beside the station's, started on FREQUENCY: a silent access point (hidden, no beacon template) or a monitor.
+ * The access point is up only with peach_wmi_extra_up; peach_wmi_extra_ack has the radio acknowledge frames to MAC. */
+enum { PeachWmiAccessPoint = 1, PeachWmiMonitor = 4 };
+int peach_wmi_extra_start(PeachWmi *, const unsigned char mac[6], unsigned frequency, unsigned type, unsigned vdev);
+int peach_wmi_extra_up(PeachWmi *, unsigned vdev, const unsigned char bssid[6]);
+int peach_wmi_extra_ack(PeachWmi *, unsigned vdev, const unsigned char mac[6], unsigned frequency);
+/* a frame through such a vdev: any addresses, management or data (no DS bits, not protected). The firmware's word is left in
+ * mgmt_status: 0 acknowledged, 1 discarded, 2 inspect, 3 no ACK */
+int peach_wmi_extra_tx(PeachWmi *, const void *, size_t, unsigned vdev, unsigned frequency);
 int peach_wmi_mgmt_rx(PeachWmi *, PeachWmiMgmt *);
 /* Caller has already validated the AP's successful on-air association
  * response. WMI ASSOC_CONF only acknowledges the firmware configuration.

@@ -52,4 +52,19 @@ sandbox_blastdoor_sandboxed(const struct sandbox_check_args *args, const char *n
 	       sandbox_blastdoor_named(name);
 }
 
+/*
+ * (AirDrop) wifip2pd, the daemon of AirDrop's Wi-Fi link, asks the same of itself at its start --
+ * sandbox_check(getpid(), NULL, SANDBOX_CHECK_NO_REPORT) -- and stops there when the answer is no ("[init] Sandbox check
+ * failed"; launchd then starts it again every 10 s). So it is answered yes as well: by its exact name, only when ENABLED
+ * (the boot-arg awdl=1, which turns AirDrop's radio on), and under the same conditions as above.
+ */
+#define SANDBOX_WIFIP2PD_NAME   "wifip2pd"
+
+static inline int
+sandbox_wifip2pd_sandboxed(const struct sandbox_check_args *args, const char *name, uint32_t enabled)
+{
+	return enabled && args->operation == 0 && args->result != 0 && args->pid != 0 && args->pid <= 0x7fffffffULL &&
+	       name != NULL && strcmp(name, SANDBOX_WIFIP2PD_NAME) == 0;
+}
+
 #endif /* SANDBOX_BLASTDOOR_H */

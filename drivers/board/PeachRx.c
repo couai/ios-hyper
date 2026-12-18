@@ -63,6 +63,7 @@ PeachMhiDma peach_rx_queue(const PeachRx *r, unsigned tid)
         r->queues.iova + tid * 512u, tid == 16 ? 128 : 512};
 }
 unsigned peach_rx_accept_aggregated = 1;
+unsigned peach_rx_awdl;         /* (HakiOS) AirDrop: AWDL's frames kept from the dropped buffers (keep_awdl) */
 void peach_rx_queue_descriptor(void *bytes, unsigned tid, unsigned window, int ssn)
 {
     /* rx_reo_queue/ext are 128B each, aligned to 128B. The QoS queues
@@ -136,19 +137,27 @@ int peach_rx_prepare(PeachRx *r, PeachSrng rings[PeachSrngKinds], PeachMhiDma me
     RTRY(r, update(r, REO_BASE + 0xba0, 0x1e0000 | 0x1e00000, 5u << 17));
     return 0;
 }
+/* (HakiOS) buffer i: the first PEACH_RX_BUFFERS in the boot region, the others in the one added later */
+static unsigned char *buffer_at(const PeachRx *r, unsigned i)
+{ return i < PEACH_RX_BUFFERS ? (unsigned char *)r->buffers.bytes + i * PEACH_RX_BUFFER_BYTES :
+    (unsigned char *)r->extra.bytes + (i - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES; }
+static uint64_t buffer_iova(const PeachRx *r, unsigned i)
+{ return i < PEACH_RX_BUFFERS ? r->buffers.iova + i * PEACH_RX_BUFFER_BYTES :
+    r->extra.iova + (i - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES; }
 static int replenish(PeachRx *r)
 {
     if (!r->repost) return 0;
-    for (unsigned i = 0; i < PEACH_RX_BUFFERS; i++) {
+    for (unsigned i = 0; i < r->active; i++) {
         if (r->owned[i]) continue;
         RTRY(r, health(r));
-        unsigned char *p = (unsigned char *)r->buffers.bytes + i * PEACH_RX_BUFFER_BYTES;
+        unsigned char *p = buffer_at(r, i);
         /* Clear old tags/MSDU_DONE before firmware can take this buffer. */
         memset(p, 0, PEACH_HTT_RX_PACKET_OFFSET);
-        unsigned previous = r->cookies[i], generation = (previous >> 8) + 1;
-        if (generation > 4095) generation = 1;
-        r->cookies[i] = generation << 8 | i;
-        uint32_t entry[2] = {(uint32_t)(r->buffers.iova + i * PEACH_RX_BUFFER_BYTES),
+        /* (HakiOS) 20 bits: 14 of index, 6 of generation */
+        unsigned previous = r->cookies[i], generation = (previous >> 14) + 1;
+        if (generation > 63) generation = 1;
+        r->cookies[i] = generation << 14 | i;
+        uint32_t entry[2] = {(uint32_t)buffer_iova(r, i),
             RX_RBM << 8 | r->cookies[i] << 12};
         /* Mark ownership before publishing, including ambiguous failure. */
         r->owned[i] = 1; r->in_flight++;
@@ -157,7 +166,7 @@ static int replenish(PeachRx *r)
             r->owned[i] = 0; r->in_flight--; r->cookies[i] = previous; return 0;
         }
         if (err) return r->error = err;
-        r->repost--;
+        if (!--r->repost) break;
     }
     return 0;
 }
@@ -189,16 +198,16 @@ int peach_rx_start(PeachRx *r, PeachHtt *h, unsigned pdev, unsigned peer_metadat
      * TCL/WBM rings; firmware initialization may already reference it. */
     if (r->rings[PeachSrngIdleLink].wp != PEACH_RX_LINKS) return PeachMhiInvalid;
     RTRY(r, peach_htt_config_rx(h, pdev, PEACH_RX_BUFFER_BYTES));
-    r->repost = PEACH_RX_BUFFERS;
+    r->repost = r->active = PEACH_RX_BUFFERS;
     RTRY(r, replenish(r));
     r->peer_metadata_version = peer_metadata_version; r->started = 1;
     return 0;
 }
 static int buffer_index(PeachRx *r, uint32_t low, unsigned high, unsigned cookie, unsigned *index)
 {
-    unsigned i = cookie & 255;
+    unsigned i = cookie & 16383;
     uint64_t address = low | (uint64_t)high << 32;
-    if (!cookie || address != r->buffers.iova + i * PEACH_RX_BUFFER_BYTES)
+    if (!cookie || i >= r->active || address != buffer_iova(r, i))
         return invalid(r);
     /* (HakiOS 2026-12-06 pk22) right slot and address, but not ours right now (released, or reposted with a new
      * cookie): the hardware handed back a buffer a second time. Its memory is not touched; the entry is skipped. */
@@ -213,6 +222,25 @@ static void release(PeachRx *r, unsigned i)
 { r->owned[i] = 0; r->in_flight--; r->repost++; }
 static int tag_valid(uint32_t word, unsigned tag, unsigned bytes)
 { return ((word >> 1) & 511) == tag && ((word >> 10) & 4095) == bytes; }
+/* (HakiOS) a buffer about to be dropped, looked at as a raw 802.11 frame: kept whole if AWDL's, by its BSSID in address 3 or its
+ * LLC/SNAP header near the start (decapsulated). Read only; the station never takes such a frame. */
+static void keep_awdl(PeachRx *r, unsigned i)
+{
+    const unsigned char *p = buffer_at(r, i), *f = p + PEACH_HTT_RX_PACKET_OFFSET;
+    unsigned length = u32(p + 4 + 0x48) & 0x3fff;
+    if (length < 24 || length > PEACH_RX_BUFFER_BYTES - PEACH_HTT_RX_PACKET_OFFSET) return;
+    static const unsigned char bss[6] = {0, 0x25, 0, 0xff, 0x94, 0x73}, llc[8] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0};
+    unsigned ours = !memcmp(f + 16, bss, 6);
+    for (unsigned at = 12; !ours && at <= 48 && at + 8 <= length; at += 2) ours = !memcmp(f + at, llc, 8);
+    if (!ours) return;
+    if (length > r->awdl_raw_longest) r->awdl_raw_longest = length;
+    if (length > sizeof(r->awdl_raw[0].data)) { r->awdl_raw_long++; r->awdl_raw_lost++; return; }
+    if (r->awdl_raw_put - r->awdl_raw_get >= PEACH_RX_AWDL_FRAMES) { r->awdl_raw_lost++; return; }
+    unsigned k = r->awdl_raw_put++ % PEACH_RX_AWDL_FRAMES;
+    r->awdl_raw[k].stamp = u32(p + 4 + 0x5c);   /* msdu_end: ppdu_start_timestamp_31_0 */
+    r->awdl_raw[k].bytes = length;
+    memcpy(r->awdl_raw[k].data, f, length);
+}
 static int reap_link(PeachRx *r, uint32_t low, uint32_t info)
 {
     unsigned char visited[(PEACH_RX_LINKS + 7) / 8] = {0};
@@ -244,14 +272,14 @@ static int reap_link(PeachRx *r, uint32_t low, uint32_t info)
                 if (indices[k] == indices[j]) return invalid(r);
             count++;
         }
-        if (!count || total + count > PEACH_RX_BUFFERS) return invalid(r);
+        if (!count || total + count > PEACH_RX_BUFFERS_MAX) return invalid(r);
         uint32_t entry[8] = {low, info, 4u | 1u << 6}; /* SW/MSDU link, idle-list action 0 */
         /* Clear stale next/packet pointers while SW owns the descriptor.
          * WBM only returns this link to its idle list; it does not release
          * packet children again. We retain their memory and repost later. */
         memset(p, 0, sizeof(link)); barrier(r);
         RTRY(r, peach_srng_push(&r->rings[PeachSrngWbmRelease], entry, sizeof(entry)));
-        for (unsigned j = 0; j < count; j++) release(r, indices[j]);
+        for (unsigned j = 0; j < count; j++) { if (peach_rx_awdl) keep_awdl(r, indices[j]); release(r, indices[j]); }
         r->discarded += count; total += count;
         low = link[1]; info = link[2];
         if (!low && !(info & 255)) return 0;
@@ -269,7 +297,7 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
         if (e) return r->error = e;
     }
     RTRY(r, health(r)); barrier(r);
-    unsigned char *p = (unsigned char *)r->buffers.bytes + i * PEACH_RX_BUFFER_BYTES;
+    unsigned char *p = buffer_at(r, i);
     /* (HakiOS 2026-12-08) REO's first/last MSDU bits (d[4] bit 0 first, bit 1 last; 3 = the MPDU is one MSDU) */
     unsigned fl = d[4] & 3, later = 0;
     const unsigned char *mpdu = p + PEACH_HTT_RX_MPDU_OFFSET;
@@ -364,6 +392,7 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
         r->drop_last_flags = flags; r->drop_last_end = u32(p + 4 + 0x78);
     }
     int err = 0;
+    if (drop && peach_rx_awdl) keep_awdl(r, i);
     if (drop || !receive) r->discarded++;
     else { r->received++; err = receive(ctx, p + offset, length, &info); }
     if (fl & 2) r->amsdu_open = 0;
@@ -386,8 +415,20 @@ static int reap_wbm(PeachRx *r, const uint32_t d[8])
         if (e == PEACH_RX_STRAY) { r->stray_line = __LINE__; memcpy(r->stray_last, d, sizeof(r->stray_last)); return 0; }
         if (e) return r->error = e;
     }
+    if (peach_rx_awdl) keep_awdl(r, i);
     r->released++; release(r, i);
     return 0;
+}
+int peach_rx_second(PeachRx *r, PeachMhiDma extra)
+{
+    size_t bytes = (size_t)(PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES;
+    if (!r || !r->started || r->extra.bytes ||
+        !extra.bytes || !extra.iova || (extra.iova & 127) || extra.capacity < bytes ||
+        extra.iova >= 0x100000000ull || bytes > 0x100000000ull - extra.iova) return PeachMhiInvalid;
+    if (r->error) return r->error;
+    r->extra = extra;
+    r->active = PEACH_RX_BUFFERS_MAX; r->repost += PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS;
+    return replenish(r);
 }
 int peach_rx_poll(PeachRx *r, PeachReceive receive, void *ctx)
 {
@@ -417,6 +458,15 @@ int peach_rx_poll(PeachRx *r, PeachReceive receive, void *ctx)
             } else RTRY(r, kinds[ring] == PeachSrngWbmCompletion ? reap_wbm(r, d) :
                             reap_reo(r, d, receive, ctx));
         }
+    }
+    for (unsigned budget = 0; r->second && budget < 256; budget++) {   /* (HakiOS) the second MAC's */
+        uint32_t d[8];
+        int err = peach_srng_pop(r->second, d, sizeof(d));
+        if (err == PeachSrngEmpty) break;
+        if (err) return r->error = err;
+        memcpy(r->last_descriptor, d, sizeof(d));
+        if (!(d[0] | (d[1] & 255)) && (d[5] & (1u << 27))) continue;
+        RTRY(r, reap_link(r, d[0], d[1]));
     }
     return replenish(r);
 }

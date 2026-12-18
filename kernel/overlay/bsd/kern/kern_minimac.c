@@ -391,6 +391,7 @@ minisandbox_extension_consume(user_addr_t arg)
  */
 #define SANDBOX_SYSCALL_CHECK                   2
 static TUNABLE(uint32_t, minisandbox_blastdoor, "sandbox_blastdoor", 1);
+static TUNABLE(uint32_t, minisandbox_awdl, "awdl", 0);         /* awdl=1: wifip2pd is told it is sandboxed (AirDrop: sandbox_blastdoor.h) */
 
 static int
 minisandbox_check(user_addr_t arg)
@@ -401,7 +402,7 @@ minisandbox_check(user_addr_t arg)
 	static uint32_t said;
 	int error;
 
-	if (!minisandbox_blastdoor || copyin(arg, &args, sizeof(args)) != 0 || args.operation != 0) {
+	if ((!minisandbox_blastdoor && !minisandbox_awdl) || copyin(arg, &args, sizeof(args)) != 0 || args.operation != 0) {
 		return 0;
 	}
 	name[0] = '\0';
@@ -409,7 +410,8 @@ minisandbox_check(user_addr_t arg)
 		/* the long name: in the short one ThumbnailsBlastDoorService is "ThumbnailsBlastD" */
 		proc_best_name_for_pid((int)args.pid, name, sizeof(name));
 	}
-	if (!sandbox_blastdoor_sandboxed(&args, name, minisandbox_blastdoor)) {
+	if (!sandbox_blastdoor_sandboxed(&args, name, minisandbox_blastdoor) &&
+	    !sandbox_wifip2pd_sandboxed(&args, name, minisandbox_awdl)) {
 		return 0;
 	}
 	error = copyout(&sandboxed, (user_addr_t)args.result, sizeof(sandboxed));

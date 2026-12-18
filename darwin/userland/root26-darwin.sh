@@ -790,6 +790,11 @@ cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
 # daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
 # with notweaks=1)
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
+# the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
+# launchd only with the boot-arg awdl=1
+cp "$S/rootfs/System/Library/LaunchDaemons/com.apple.wifip2pd.plist" "$T/LaunchDaemons/"
+{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.wifip2pd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)
 TWEAKS27=${TWEAKS27:-}

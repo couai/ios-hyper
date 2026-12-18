@@ -4,8 +4,12 @@
 #include "PeachSrng.h"
 
 #define PEACH_RX_BUFFERS 256u
+#define PEACH_RX_BUFFERS_MAX 16384u /* (HakiOS) with AirDrop's second MAC: the vendor driver's refill ring */
 #define PEACH_RX_BUFFER_BYTES 4096u
 #define PEACH_RX_LINKS 1023u
+/* (HakiOS) the AWDL frames kept for pk.c: a whole buffer each (Apple aggregates MSDUs), and a burst of them; a power of two */
+#define PEACH_RX_AWDL_BYTES 3840u
+#define PEACH_RX_AWDL_FRAMES 128u
 #define PEACH_RX_QUEUE_BYTES (16u * 512u + 128u)
 #define PEACH_RX_DMA_BYTES (PEACH_RX_LINKS * 128u + PEACH_RX_QUEUE_BYTES + \
                             PEACH_RX_BUFFERS * PEACH_RX_BUFFER_BYTES)
@@ -23,8 +27,12 @@ typedef struct {
     PeachSrng *rings;
     PeachMhiDma memory, links, queues, buffers;
     unsigned prepared, started, repost, in_flight, peer_metadata_version;
-    unsigned char owned[PEACH_RX_BUFFERS];
-    uint32_t cookies[PEACH_RX_BUFFERS];
+    unsigned char owned[PEACH_RX_BUFFERS_MAX];
+    uint32_t cookies[PEACH_RX_BUFFERS_MAX];
+    /* (HakiOS) the second MAC: its RXDMA2SW ring (set by pk.c once it runs) and the buffers added for it */
+    PeachSrng *second;
+    PeachMhiDma extra;
+    unsigned active;
     uint64_t received, discarded, released;
     uint32_t last_register, last_value, last_descriptor[8];
     int error;
@@ -42,6 +50,9 @@ typedef struct {
     /* (pk23) packets dropped for an unexpected TLV layout: count, by reason bits (1 done, 2 msdu_end tag, 4 mpdu_start
      * tag), by REO first/last bits (d[4] & 3), the last descriptor and its three TLV words */
     unsigned format_drops, format_why[8], format_first_last[4];
+    /* (HakiOS) whole AWDL frames, action and data, for pk.c (it alone reads them, on the same thread) */
+    struct { unsigned stamp, bytes; unsigned char data[PEACH_RX_AWDL_BYTES]; } awdl_raw[PEACH_RX_AWDL_FRAMES];
+    unsigned awdl_raw_put, awdl_raw_get, awdl_raw_lost, awdl_raw_long, awdl_raw_longest;  /* long: of the lost, too long */
     uint32_t format_last[8], format_tlv[3];
     /* (HakiOS 2026-12-08) the mpdu_start TLV (header + 120 bytes) of the A-MSDU being received, kept from its first
      * MSDU (Peach writes none for the later ones); later = later MSDUs taken with it */
@@ -49,6 +60,7 @@ typedef struct {
     unsigned amsdu_open, amsdu_later;
 } PeachRx;
 extern unsigned peach_rx_accept_aggregated;
+extern unsigned peach_rx_awdl;
 
 /* One worker; no transient allocation. Queue descriptors are unbound until
  * peer setup. Initial non-BA queues have PN disabled: protected peers need
@@ -70,4 +82,7 @@ int peach_rx_new_queues(PeachRx *, PeachMhiDma);
  * exceptions are dropped/reclaimed through SW2WBM. Unknown ownership stops
  * the DP with all DMA retained. */
 int peach_rx_poll(PeachRx *, PeachReceive, void *);
+/* (HakiOS) buffers for a second MAC posted besides the first one's: PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS more, in EXTRA
+ * (that many * PEACH_RX_BUFFER_BYTES). */
+int peach_rx_second(PeachRx *, PeachMhiDma extra);
 #endif

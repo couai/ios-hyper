@@ -25,7 +25,12 @@ enum { TAG_U32 = 16, TAG_ARRAY = 18, TAG_SERVICE = 32, TAG_MEMORY = 34,
        TAG_ASSOC = 101, TAG_ASSOC_CONF = 434, TAG_VHT_RATES = 102, TAG_UP = 92,
        TAG_KEY = 96, TAG_KEY_DONE = 42,
        TAG_FW_READY = 1321, TAG_MODE = 1322, TAG_MODE_RESPONSE = 1323,
-       RESOURCE_WORDS = 88, VDEVS = 1, PEERS = 8 };
+       RESOURCE_WORDS = 88, PEERS = 8 };
+/* (HakiOS) the vdevs asked of the firmware at INIT: 1, the station, or more with AirDrop's */
+#define TAG_RX_FILTER 0x269            /* wmi_vdev_add_mac_addr_to_rx_filter_cmd_fixed_param, and its status event */
+#define TAG_RX_FILTER_STATUS 0x26a
+unsigned peach_wmi_vdevs = 1;
+#define VDEVS (peach_wmi_vdevs)
 enum { MGMT_RX_ENTRIES = 128, MGMT_RX_BYTES = 3520, MGMT_RX_BUFFERS = 1152,
        MGMT_RX_STORAGE = MGMT_RX_BUFFERS + MGMT_RX_ENTRIES * MGMT_RX_BYTES };
 static const uint32_t host_abi[6] = {0x01000000, 1822, 0x5f414351, 0x4c4d, 0, 0};
@@ -156,6 +161,21 @@ static int radio_capabilities(PeachWmi *w, const unsigned char *p, size_t n)
                 if (i == used || phy >= 32 || !(modes[i].phys & (1u << phy)) ||
                     (modes[i].seen & (1u << phy))) return bad(w);
                 modes[i].seen |= 1u << phy;
+                {   /* (HakiOS) the best dual-MAC mode kept, with its MAC that is not pdev 1 */
+                    static const unsigned char rank[16] = { 0, 2, 0, 3, 4, 5 };
+                    unsigned type = modes[i].type & 0x7ffffffu, pdev = u32(v + 8) & 0xffff;
+                    if (w->bands < 8) {     /* as the vendor driver: both bands = from the lowest 2.4 to the highest 5/6 GHz */
+                        unsigned b = u32(v + 20);
+                        w->band[w->bands].mode = id; w->band[w->bands].pdev = pdev;
+                        w->band[w->bands].low = b & 1 ? u32(v + 220) : u32(v + 228);
+                        w->band[w->bands].high = b & 2 ? u32(v + 232) : u32(v + 224);
+                        w->bands++;
+                    }
+                    if (type < 16 && rank[type] && (modes[i].phys & (modes[i].phys - 1)) && pdev > 1 && pdev < 4 &&
+                        (!w->dual_valid || rank[type] > rank[w->dual_type])) {
+                        w->dual_valid = 1; w->dual_mode = id; w->dual_type = type; w->dual_pdev = pdev;
+                    }
+                }
                 /* Explicit single-PHY mode, advertised by this firmware.
                  * Ignore multi-radio/MLO modes rather than guessing mapping. */
                 if ((modes[i].type & 0x7ffffffu) == 0 &&
@@ -449,6 +469,12 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         break;
     }
     case 0x5001: /* WMI_VDEV_START_RESP_EVENTID */
+        if (tag == TAG_STARTED && len >= 36 && u32(p + 4) >= 1) {
+            /* (HakiOS) one of AirDrop's: its answer kept, never an error of the station's */
+            w->pt_status = u32(p + 16); w->pt_pdev = u32(p + 28); w->pt_answered = 1;
+            w->pt_chains = u32(p + 20); w->pt_tx_streams = u32(p + 32);
+            break;
+        }
         if (tag == TAG_STARTED && len >= 36) {
             report(w, "WMI vdev start status/pdev", u32(p + 16), u32(p + 28));
             report(w, "WMI vdev start vdev/requestor", u32(p + 4), u32(p + 8));
@@ -465,6 +491,9 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         }
         w->vdev_started = 1;
         break;
+    case 0x5008: /* WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_STATUS_EVENTID */
+        if (tag == TAG_RX_FILTER_STATUS && len >= 8) w->pt_filter = u32(p + 8);
+        break;
     case 0x5002: /* WMI_VDEV_STOPPED_EVENTID */
         if (tag != TAG_STOPPED || len < 4 || u32(p + 4) || !w->vdev_stop_sent || w->vdev_stopped) {
             bad(w); return;
@@ -473,12 +502,18 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         break;
     case 0x7006: /* WMI_MGMT_TX_COMPLETION_EVENTID */
         if (tag != TAG_MGMT_DONE || len < 12 || !w->mgmt_in_flight || w->mgmt_done ||
-            u32(p + 4) != w->mgmt_id || u32(p + 12) != w->radio.pdev || u32(p + 8) > 3) {
+            u32(p + 4) != w->mgmt_id || u32(p + 8) > 3 ||
+            /* (HakiOS) a frame through AirDrop's vdev is answered for the second MAC */
+            (u32(p + 12) != w->radio.pdev && (!w->dual_pdev || u32(p + 12) != w->dual_pdev))) {
             bad(w); return;
         }
         w->mgmt_status = u32(p + 8); w->mgmt_done = 1; w->mgmt_in_flight = 0;
         break;
     case 0x601a: /* WMI_PEER_CREATE_CONF_EVENTID */
+        if (tag == TAG_PEER_CONFIRM && len >= 16 && u32(p + 4) >= 1 && u32(p + 4) < VDEVS) {    /* (HakiOS) AirDrop's */
+            w->pt_peer = 1; break;
+        }
+        /* fall through */
     case 0x6007: { /* WMI_PEER_DELETE_RESP_EVENTID */
         if (tag != (id == 0x601a ? TAG_PEER_CONFIRM : TAG_PEER_DELETED) ||
             len < 16 || u32(p + 4)) { bad(w); return; }
@@ -546,6 +581,14 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
     case 6:
         if (tag != TAG_MODE_RESPONSE || len < 4 || !w->mode_sent || u32(p + 4)) { bad(w); return; }
         w->mode_accepted = 1;
+        break;
+    case 0x4010: /* (HakiOS) WMI_PDEV_SET_HW_MODE_RESP_EVENTID: pdev, status, configured index, entries */
+    case 0x4011: /* WMI_PDEV_HW_MODE_TRANSITION_EVENTID: pdev, old index, new index, entries */
+        report(w, id == 0x4010 ? "WMI hw mode answer status/index" : "WMI hw mode transition old/new",
+            len >= 12 ? u32(p + 8) : ~0u, len >= 12 ? u32(p + 12) : ~0u);
+        break;
+    case 0x1d001: /* (HakiOS) WMI_ECHO_EVENTID */
+        if (len >= 4) w->echo_seen = u32(p + 4);
         break;
     case 0x4009:
         if (tag != TAG_EXT || w->ext_ready) { bad(w); return; }
@@ -633,6 +676,7 @@ static int allocate_memory(PeachWmi *w)
     w->ops.barrier(w->ops.context);
     return 0;
 }
+unsigned peach_wmi_init_dual;
 static size_t build_init(PeachWmi *w)
 {
     memset(w->command, 0, sizeof(w->command));
@@ -653,6 +697,11 @@ static size_t build_init(PeachWmi *w)
     R(29, 256); R(30, w->max_fragments > 10 ? 10 : w->max_fragments);
     R(44, 1u << 30 | 1u << 10); /* IPA disabled; native 20-bit TX MSDU IDs */
     R(54, 1); R(63, 1); R(81, 1); /* pdev IDs, single STA/active vdev */
+    if (peach_wmi_init_dual) {
+        /* (HakiOS) num_max_sta_vdevs, max_ndp_sessions, max_ndi_interfaces, num_max_active_vdevs; and word 33,
+         * beacon_tx_offload_max_vdev: with 0 there an access point's VDEV_CREATE makes the firmware assert */
+        R(63, 2); R(73, 2); R(74, 1); R(81, 4); R(33, 3);
+    }
     /* Native EAPOL uses TCL TX_NOTIFY=3. Its firmware path must first be
      * enabled by NOTIFY_FRAME_CONFIG_ENABLE (flags2 bit14), as in the
      * captured native INIT (0x013040e0) and wmi_copy_resource_config.
@@ -673,6 +722,17 @@ static size_t build_init(PeachWmi *w)
         PeachWmiMemory *m = &w->memory[i];
         tlv(p, TAG_CHUNK, 16); p32(p + 4, m->id); p32(p + 8, (uint32_t)m->dma.iova);
         p32(p + 12, (uint32_t)m->dma.capacity); p32(p + 16, 0);
+    }
+    if (peach_wmi_init_dual && w->dual_valid) {  /* (HakiOS) wmi_pdev_set_hw_mode + wmi_pdev_band_to_mac[] */
+        unsigned n = 0;
+        for (unsigned i = 0; i < w->bands; i++) n += w->band[i].mode == w->dual_mode;
+        tlv(p, 515, 12); p32(p + 4, 0); p32(p + 8, w->dual_mode); p32(p + 12, n); p += 16;
+        tlv(p, TAG_ARRAY, n * 16); p += 4;
+        for (unsigned i = 0; i < w->bands; i++) {
+            if (w->band[i].mode != w->dual_mode) continue;
+            tlv(p, 587, 12); p32(p + 4, w->band[i].pdev); p32(p + 8, w->band[i].low); p32(p + 12, w->band[i].high); p += 16;
+        }
+        return (size_t)(p - w->command);
     }
     /* The selected mode is SINGLE. Vendor init_deinit_send_init_cmd
      * deliberately omits the optional HW_MODE/band-to-MAC TLVs for SINGLE
@@ -1143,12 +1203,12 @@ int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
         if (w->channels[i].frequency == b->frequency) { c = &w->channels[i]; break; }
     if (!c) return PeachMhiInvalid;
     if (!w->mgmt_dma.bytes) {
-        WTRY(w, w->ops.allocate(w->ops.context, PEACH_WMI_MGMT_BYTES, &w->mgmt_dma));
+        WTRY(w, w->ops.allocate(w->ops.context, PEACH_WMI_MGMT_TX_BYTES, &w->mgmt_dma));
         PeachMhiDma d = w->mgmt_dma;
-        if (!d.bytes || d.capacity < PEACH_WMI_MGMT_BYTES || !d.iova || (d.iova & 3) ||
+        if (!d.bytes || d.capacity < PEACH_WMI_MGMT_TX_BYTES || !d.iova || (d.iova & 3) ||
             ((uintptr_t)d.bytes & 3) || d.iova < w->ops.iova_base ||
             d.iova - w->ops.iova_base > w->ops.iova_bytes ||
-            PEACH_WMI_MGMT_BYTES > w->ops.iova_bytes - (d.iova - w->ops.iova_base)) return bad(w);
+            PEACH_WMI_MGMT_TX_BYTES > w->ops.iova_bytes - (d.iova - w->ops.iova_base)) return bad(w);
     }
     /* Native 35-word fixed struct, channel, NOA/MLO/partner arrays.
      * No HT/VHT/HE/EHT or MLO capability is advertised by this start. */
@@ -1224,14 +1284,19 @@ int peach_wmi_wmm(PeachWmi *w, const unsigned char *ies, size_t bytes)
     report(w, "WMI EDCA queues/AP parameters submitted", 4, !!params);
     return 0;
 }
+static int mgmt_tx_on(PeachWmi *w, const void *packet, size_t bytes, unsigned any, unsigned vdev, unsigned frequency);
 int peach_wmi_mgmt_tx(PeachWmi *w, const void *packet, size_t bytes)
+{ return mgmt_tx_on(w, packet, bytes, 0, 0, 0); }
+int peach_wmi_extra_tx(PeachWmi *w, const void *packet, size_t bytes, unsigned vdev, unsigned frequency)
+{ return mgmt_tx_on(w, packet, bytes, 1, vdev, frequency); }
+static int mgmt_tx_on(PeachWmi *w, const void *packet, size_t bytes, unsigned any, unsigned vdev, unsigned frequency)
 {
     const unsigned char *frame = packet;
     if (!w || !frame || !w->vdev_started || w->vdev_stop_sent || w->mgmt_in_flight ||
-        !w->mgmt_dma.bytes || bytes < 24 || bytes > PEACH_WMI_MGMT_BYTES ||
-        w->mgmt_id == 0xffffffffu || (u16(frame) & 0x430f) ||
-        memcmp(frame + 4, w->vdev_bssid, 6) || memcmp(frame + 10, w->mac, 6) ||
-        memcmp(frame + 16, w->vdev_bssid, 6)) return PeachMhiInvalid;
+        !w->mgmt_dma.bytes || bytes < 24 || bytes > PEACH_WMI_MGMT_TX_BYTES ||
+        w->mgmt_id == 0xffffffffu || (u16(frame) & (any ? 0x4300 : 0x430f)) ||
+        (!any && (memcmp(frame + 4, w->vdev_bssid, 6) || memcmp(frame + 10, w->mac, 6) ||
+        memcmp(frame + 16, w->vdev_bssid, 6)))) return PeachMhiInvalid;
     if (w->error) return w->error;
     const PeachWmiRegDomain *r = &w->regulatory[w->radio.phy];
     if (!r->valid || r->generation != w->vdev_reg_generation) return bad(w);
@@ -1239,8 +1304,8 @@ int peach_wmi_mgmt_tx(PeachWmi *w, const void *packet, size_t bytes)
     memset(w->command, 0, sizeof(w->command));
     unsigned char *p = w->command + 4;
     size_t prefix = bytes < 64 ? bytes : 64, padded = (prefix + 3) & ~(size_t)3;
-    tlv(p, TAG_MGMT_TX, 40); p32(p + 8, ++w->mgmt_id);
-    p32(p + 12, w->vdev_frequency); p32(p + 16, (uint32_t)w->mgmt_dma.iova);
+    tlv(p, TAG_MGMT_TX, 40); p32(p + 4, vdev); p32(p + 8, ++w->mgmt_id);
+    p32(p + 12, frequency ? frequency : w->vdev_frequency); p32(p + 16, (uint32_t)w->mgmt_dma.iova);
     p32(p + 20, (uint32_t)(w->mgmt_dma.iova >> 32));
     p32(p + 24, (uint32_t)bytes); p32(p + 28, (uint32_t)prefix);
     p += 44; tlv(p, 17, (unsigned)padded); p += 4;
@@ -1371,6 +1436,124 @@ int peach_wmi_vdev_up(PeachWmi *w)
     WTRY(w, send_command(w, 0x5005, 44)); w->vdev_up_sent = 1;
     return 0;
 }
+/*
+ * (HakiOS) AirDrop's vdevs, beside the station's: what AWDL needs is a vdev that sends on channel 44 and one that hears all of it.
+ * The first is an access point nobody sees -- hidden SSID, a beacon interval of 1000, DTIM 1, no beacon template -- on a VHT
+ * 20 MHz channel; the start never puts it in AWDL's BSS, peach_wmi_extra_up does. A timeout here is returned, not made the
+ * station's error.
+ */
+#define ETRY(call) do { int e_ = (call); if (e_) return e_; } while (0)
+static int extra_wait(PeachWmi *w, uint64_t us, const unsigned *flag, unsigned before)
+{
+    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + us;
+    while (!flag || *flag == before) {
+        WTRY(w, progress(w));
+        if (w->htc->ops.now_us(w->htc->ops.context) >= end) return flag ? PeachMhiTimeout : 0;
+        w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    }
+    return 0;
+}
+static int extra_go(PeachWmi *w, unsigned vdev, const PeachWmiScanChannel *c, unsigned silent)
+{
+    /* the station's start layout */
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    tlv(p, TAG_START, 136); p32(p + 4, vdev);
+    p32(p + 12, silent ? 1000 : 100); p32(p + 16, 1); p32(p + 76, silent ? 2 : 1); p32(p + 80, silent ? 2 : 1);
+    if (silent) p32(p + 20, 1);                 /* WMI_VDEV_START_HIDDEN_SSID */
+    p32(p + 132, 1); p32(p + 136, 1);
+    p += 140; tlv(p, TAG_CHANNEL, 24); p32(p + 4, c->frequency); p32(p + 8, c->frequency);
+    unsigned mode = c->frequency < 2500 ? ((c->flags & 4) ? 2 : 1) : 0;
+    if (silent && c->frequency > 5000) mode = 8 | 1u << 11 | 1u << 12;  /* MODE_11AC_VHT20, HT and VHT allowed */
+    p32(p + 16, mode | ((c->flags & 2) ? 1u << 10 : 0));
+    p32(p + 20, c->power << 8 | c->power << 16);
+    p32(p + 24, c->antenna | c->power << 8); p += 28;
+    for (unsigned i = 0; i < 3; i++, p += 4) tlv(p, TAG_ARRAY, 0);
+    w->pt_answered = 0; w->pt_status = 0xffffffffu;
+    WTRY(w, send_command(w, 0x5003, (size_t)(p - w->command)));
+    w->pt_step = 4;
+    return extra_wait(w, 3000000, &w->pt_answered, 0);
+}
+static int extra_vdev_up(PeachWmi *w, unsigned vdev, const unsigned char bssid[6])
+{
+    memset(w->command, 0, 44); tlv(w->command + 4, TAG_UP, 36);
+    p32(w->command + 8, vdev); peer_mac(w->command + 16, bssid);
+    WTRY(w, send_command(w, 0x5005, 44));
+    return 0;
+}
+int peach_wmi_extra_start(PeachWmi *w, const unsigned char mac[6], unsigned frequency, unsigned type, unsigned vdev)
+{
+    if (!w || !mac || vdev < 1 || vdev >= peach_wmi_vdevs || (w->pt_created & (1u << vdev)) || !w->vdev_up_sent ||
+        (type != PeachWmiAccessPoint && type != PeachWmiMonitor)) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    const PeachWmiScanChannel *c = NULL;
+    for (unsigned i = 0; i < w->channel_count; i++)
+        if (w->channels[i].frequency == frequency) { c = &w->channels[i]; break; }
+    if (!c) return PeachMhiInvalid;
+    /* create: the station's layout (create_scan_vdev) */
+    memset(w->command, 0, sizeof(w->command));
+    unsigned char *p = w->command + 4;
+    tlv(p, TAG_VDEV, 48); p32(p + 4, vdev); p32(p + 8, type);
+    uint32_t lo = 0, hi = 0;
+    for (unsigned i = 0; i < 4; i++) lo |= (uint32_t)mac[i] << (i * 8);
+    hi = mac[4] | (uint32_t)mac[5] << 8;
+    p32(p + 16, lo); p32(p + 20, hi); p32(p + 24, 2);
+    p += 52; tlv(p, TAG_ARRAY, 32); p += 4;
+    for (unsigned band = 1; band <= 2; band++, p += 16) {
+        unsigned streams = !!(w->radio.bands & band);
+        tlv(p, TAG_STREAMS, 12); p32(p + 4, band - 1); p32(p + 8, streams); p32(p + 12, streams);
+    }
+    tlv(p, TAG_ARRAY, 0); p += 4;
+    WTRY(w, send_command(w, 0x5001, (size_t)(p - w->command)));
+    w->pt_created |= 1u << vdev; w->pt_step = 1;
+    /* half a second for the firmware to say anything about it (an assert shows as a transport error here) */
+    ETRY(extra_wait(w, 500000, NULL, 0));
+    w->pt_step = 2;
+    if (type == PeachWmiMonitor) {
+        /* raw both ways: TX_ENCAP_TYPE / RX_DECAP_TYPE = 0 */
+        const unsigned params[] = {0x30, 0x5b};
+        for (unsigned i = 0; i < 2; i++) {
+            memset(w->command, 0, 20); tlv(w->command + 4, 95, 12);
+            p32(w->command + 8, vdev); p32(w->command + 12, params[i]);
+            WTRY(w, send_command(w, 0x5008, 20));
+        }
+    }
+    w->pt_step = 3;
+    if (type == PeachWmiAccessPoint) {
+        /* the peer of its own address, as every driver makes it before the start; some firmwares never confirm it */
+        memset(w->command, 0, 40); tlv(w->command + 4, TAG_PEER_CREATE, 28);
+        p32(w->command + 8, vdev); peer_mac(w->command + 12, mac); tlv(w->command + 36, TAG_ARRAY, 0);
+        w->pt_peer = 0;
+        WTRY(w, send_command(w, 0x6001, 40));
+        int said = extra_wait(w, 500000, &w->pt_peer, 0);
+        if (said && said != PeachMhiTimeout) return said;
+    }
+    ETRY(extra_go(w, vdev, c, type == PeachWmiAccessPoint));
+    w->pt_step = 5;
+    if (w->pt_status) return PeachMhiDeviceError;
+    /* a monitor is up in its own address's BSS, as ath12k_mac_monitor_vdev_start */
+    if (type == PeachWmiMonitor) ETRY(extra_vdev_up(w, vdev, mac));
+    report(w, "WMI extra vdev started vdev/MHz", vdev, frequency);
+    return 0;
+}
+int peach_wmi_extra_up(PeachWmi *w, unsigned vdev, const unsigned char bssid[6])
+{
+    if (!w || !bssid || vdev < 1 || vdev > 31 || !(w->pt_created & (1u << vdev))) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    return extra_vdev_up(w, vdev, bssid);
+}
+int peach_wmi_extra_ack(PeachWmi *w, unsigned vdev, const unsigned char mac[6], unsigned frequency)
+{
+    if (!w || !mac || vdev < 1 || vdev > 31 || !(w->pt_created & (1u << vdev))) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    /* WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER */
+    memset(w->command, 0, 28); tlv(w->command + 4, TAG_RX_FILTER, 20);
+    p32(w->command + 8, vdev); p32(w->command + 12, 1); peer_mac(w->command + 16, mac); p32(w->command + 24, frequency);
+    w->pt_filter = 0xffffffffu;
+    WTRY(w, send_command(w, 0x501b, 28));
+    ETRY(extra_wait(w, 500000, &w->pt_filter, 0xffffffffu));
+    return w->pt_filter == 1 ? 0 : PeachMhiDeviceError;
+}
 int peach_wmi_install_ccmp(PeachWmi *w, const PeachHtt *h, unsigned group, unsigned index,
                            const unsigned char key[16], uint64_t rsc)
 {
@@ -1460,4 +1643,18 @@ int peach_wmi_retire_unkeyed(PeachWmi *w, PeachHtt *h, uint32_t generation)
     w->mgmt_head = w->mgmt_count = w->mgmt_done = 0;
     memset(w->vdev_bssid, 0, sizeof(w->vdev_bssid));
     return 0;
+}
+int peach_wmi_pump(PeachWmi *w, uint64_t us)
+{ return !w || !w->htc ? PeachMhiInvalid : extra_wait(w, us, NULL, 0); }
+/* (HakiOS) wmi_echo_cmd_fixed_param (tag 149): one word, sent back in wmi_echo_event (tag 54) */
+int peach_wmi_echo(PeachWmi *w)
+{
+    if (!w || w->phase != 2 || !w->ready) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    unsigned before = w->echo_seen;
+    memset(w->command, 0, 12);
+    tlv(w->command + 4, 149, 4);
+    p32(w->command + 8, 0x494f0000u + (++w->echo_sent & 0xffff));
+    int err = send_command(w, 0x1d001, 12);
+    return err ? err : extra_wait(w, 3000000, &w->echo_seen, before);
 }

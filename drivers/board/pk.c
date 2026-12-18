@@ -401,7 +401,24 @@ static PeachHtt wifi_htt;
 static PeachWmi wifi_wmi;
 static PeachSrng wifi_srng[PeachSrngKinds];
 static PeachHttRing wifi_rxmac[2];
+/*
+ * (AirDrop, boot-arg awdl=1) the chip's second MAC. The firmware is asked for its dual-MAC mode in INIT, the second MAC gets a
+ * buffer ring, the monitor's rings and buffers of its own, and AWDL's two vdevs live on it; the station stays on the first.
+ */
+static int wifi_second_alive(const char *after);
+static int wifi_second_dst(void);
+static int wifi_second_all(void);
+static int wifi_second_listen(unsigned pdev, unsigned step);
+static void wifi_mon_feed(void);
+static unsigned wifi_second_boot;       /* wanted at this bring-up */
+static unsigned wifi_second_mode;       /* the firmware runs the dual-MAC mode */
+static unsigned wifi_second_up;         /* its rings and buffers are there */
+static PeachSrng wifi_srng_second;      /* its RXDMA2SW ring */
 static unsigned wifi_rxmac_count;
+#define WIFI_MON_BUFFERS 512u
+static PeachHttRing wifi_mon_ring;      /* the second MAC's monitor status ring and its buffers */
+static PeachMhiDma wifi_mon_memory;
+static unsigned wifi_mon_put, wifi_mon_last, wifi_mon_taken;
 static PeachRx wifi_rx;
 static PeachTx wifi_tx;
 static PeachStation wifi_station;
@@ -713,6 +730,277 @@ wifi_block_ack(void)
 	return err;
 }
 
+#include "awdl_air.h"
+
+/*
+ * (AirDrop, boot-arg awdl=1) the radio of awdl0 (drivers/board/awdl0.c). When wifip2pd turns AWDL on: a silent access
+ * point (vdev 1, type 1) with awdl0's address on 5220 MHz, a monitor vdev (2) on the same second MAC with its receive path, then the access point up in AWDL's BSS and its address in the radio's filter (so that it
+ * acknowledges). From then on every beat: what the monitor heard goes to awdl0's engine, and what the engine sends goes out
+ * as WMI management TX on vdev 1 (each waits for the firmware's word, ~2.3 ms). Turned off, the vdevs stay (making them again
+ * is what could assert the firmware); turned on again, they are used again. Needs the station online.
+ */
+#include "awdl_link.h"
+
+#define PK_AWDL_Q 48
+static LCK_GRP_DECLARE(pk_awdl_grp, "hakios_pk_awdl");
+static LCK_MTX_DECLARE(pk_awdl_lock, &pk_awdl_grp);
+static struct pk_awdl_frame { uint16_t length; int16_t token; uint8_t bytes[1600]; } *pk_awdl_q;
+static unsigned pk_awdl_head, pk_awdl_count, pk_awdl_refused;
+static int pk_awdl_want;                /* awdl0 asks: 1 on, 0 off (pk_awdl_lock) */
+static uint8_t pk_awdl_asked_mac[6];    /* (pk_awdl_lock) */
+static unsigned pk_awdl_wanted;         /* boot-arg awdl */
+static unsigned pk_awdl_stage;          /* 0 nothing made, 1 access point made, 2 monitor made, 8 made and idle, 9 running, 99 failed */
+static unsigned pk_awdl_epoch;          /* firmware bring-ups since boot (wifi_restart_mission counts them) */
+static unsigned pk_awdl_pass;           /* pk_awdl_epoch the vdevs were made in */
+static uint64_t pk_awdl_at;
+static uint8_t pk_awdl_mac[6];          /* the access point's address, on the air */
+static unsigned pk_awdl_sent[5], pk_awdl_heard, pk_awdl_ours;
+static unsigned pk_awdl_unsent, pk_awdl_big, pk_awdl_big_ok;    /* never given to the firmware; over 1024 bytes, and sent */
+_Static_assert(sizeof(((struct pk_awdl_frame *)0)->bytes) <= PEACH_WMI_MGMT_TX_BYTES, "every AWDL frame fits a management TX");
+
+int
+pk_awdl_enable(int on, const uint8_t mac[6])
+{
+	if (pk_awdl_q == NULL) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&pk_awdl_lock);
+	pk_awdl_want = on;
+	if (on && mac != NULL) {
+		memcpy(pk_awdl_asked_mac, mac, 6);
+	}
+	if (!on) {
+		pk_awdl_count = 0;
+	}
+	lck_mtx_unlock(&pk_awdl_lock);
+	return 0;
+}
+
+int
+pk_awdl_tx(const uint8_t *frame, size_t length, int no_ack, int token)
+{
+	int r = EAGAIN;
+
+	(void)no_ack;
+	if (pk_awdl_q == NULL || length > sizeof(pk_awdl_q[0].bytes)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&pk_awdl_lock);
+	if (pk_awdl_count < PK_AWDL_Q) {
+		struct pk_awdl_frame *q = &pk_awdl_q[(pk_awdl_head + pk_awdl_count) % PK_AWDL_Q];
+
+		memcpy(q->bytes, frame, length);
+		q->length = (uint16_t)length;
+		q->token = (int16_t)token;
+		pk_awdl_count++;
+		r = 0;
+	} else {
+		pk_awdl_refused++;
+	}
+	lck_mtx_unlock(&pk_awdl_lock);
+	return r;
+}
+
+static void
+pk_awdl_fail(int error, const char *why)
+{
+	pk_note("awdl: %s: error %d (step %u, status %#x, pdev %u): AirDrop's radio is off until the next boot", why, error,
+	    wifi_wmi.pt_step, wifi_wmi.pt_status, wifi_wmi.pt_pdev);
+	pk_awdl_stage = 99;
+	board_awdl_state(0, error ? error : EIO, NULL, 0);
+}
+
+static int
+wifi_awdl(void)
+{
+	static const uint8_t mon_mac[6] = { 0x02, 0x10, 0x5e, 0x17, 0x17, 0x04 };
+	static uint32_t last_stamp;
+	static uint64_t high, said_at;
+	static struct pk_awdl_frame f;
+	uint64_t t = wifi_now(NULL), until;
+	uint8_t asked[6];
+	int want, err;
+
+	if (pk_awdl_stage == 99) {
+		return 0;
+	}
+	lck_mtx_lock(&pk_awdl_lock);
+	want = pk_awdl_want;
+	memcpy(asked, pk_awdl_asked_mac, 6);
+	lck_mtx_unlock(&pk_awdl_lock);
+	/* the firmware was brought up again since the vdevs were made: they are gone */
+	if (pk_awdl_stage != 0 && pk_awdl_pass != pk_awdl_epoch) {
+		pk_note("awdl: the firmware restarted: the vdevs are made again when online");
+		if (pk_awdl_stage == 9) {
+			board_awdl_state(0, 0, NULL, 0);
+		}
+		pk_awdl_stage = 0;
+	}
+	if (!want) {
+		if (pk_awdl_stage == 9) {
+			pk_awdl_stage = 8;
+			pk_note("awdl: off (vdevs kept); sent %u (discarded %u, no ACK %u), heard %u", pk_awdl_sent[0], pk_awdl_sent[1],
+			    pk_awdl_sent[3], pk_awdl_heard);
+			board_awdl_state(0, 0, NULL, 0);
+		}
+		if (pk_awdl_stage >= 8) {
+			wifi_rx.awdl_raw_get = wifi_rx.awdl_raw_put;
+		}
+		return 0;
+	}
+	if (wifi_net_state != PeachNetOnline || !wifi_tx.authorized) {
+		return 0;                       /* (the station first) */
+	}
+	if (!wifi_second_mode) {
+		pk_awdl_fail(ENODEV, "no dual-MAC mode");
+		return 0;
+	}
+	switch (pk_awdl_stage) {
+	case 0:
+		memcpy(pk_awdl_mac, asked, 6);
+		pk_awdl_pass = pk_awdl_epoch;
+		err = peach_wmi_extra_start(&wifi_wmi, pk_awdl_mac, BOARD_AWDL_FREQ, PeachWmiAccessPoint, 1);
+		pk_note("awdl: silent access point, vdev 1 on %u MHz: error %d, TX streams %u, chains %#x", BOARD_AWDL_FREQ, err,
+		    wifi_wmi.pt_tx_streams, wifi_wmi.pt_chains);
+		if (err) {
+			pk_awdl_fail(err, "the access point");
+			return wifi_wmi.error;
+		}
+		pk_awdl_stage = 1;
+		pk_awdl_at = t;
+		return 0;
+	case 1:
+		if (t - pk_awdl_at < 1000000) {
+			return 0;
+		}
+		err = peach_wmi_extra_start(&wifi_wmi, mon_mac, BOARD_AWDL_FREQ, PeachWmiMonitor, 2);
+		if (!err && wifi_wmi.pt_pdev != wifi_wmi.dual_pdev) {
+			err = EXDEV;
+		}
+		if (!err && !wifi_second_up) {
+			err = wifi_second_all();
+		}
+		if (!err) {
+			err = wifi_second_dst();
+		}
+		if (!err) {
+			err = wifi_second_listen(wifi_wmi.dual_pdev, 1);
+		}
+		if (!err) {
+			err = wifi_second_alive("awdl: monitor, step 1");
+		}
+		if (!err) {
+			err = wifi_second_listen(wifi_wmi.dual_pdev, 2);
+		}
+		if (!err) {
+			err = wifi_second_alive("awdl: monitor, step 2");
+		}
+		pk_note("awdl: monitor vdev 2 and its receive path: %d", err);
+		if (err) {
+			pk_awdl_fail(err, "the monitor");
+			return wifi_wmi.error ? wifi_wmi.error : (err == EXDEV ? 0 : (wifi_wmi.error = PeachMhiTimeout));
+		}
+		pk_awdl_stage = 2;
+		pk_awdl_at = t;
+		return 0;
+	case 2:
+		if (t - pk_awdl_at < 1000000) {
+			return 0;
+		}
+		err = peach_wmi_extra_up(&wifi_wmi, 1, awdl_air_bssid);
+		if (!err && !wifi_wmi.error) {
+			err = peach_wmi_extra_ack(&wifi_wmi, 1, pk_awdl_mac, BOARD_AWDL_FREQ);
+		}
+		pk_note("awdl: up in AWDL's BSS, its address in the filter: %d (answer %#x)", err, wifi_wmi.pt_filter);
+		if (err || wifi_wmi.error) {
+			pk_awdl_fail(err ? err : EIO, "up");
+			return wifi_wmi.error;
+		}
+		/* FALLTHROUGH */
+	case 8:
+		pk_awdl_stage = 9;
+		wifi_rx.awdl_raw_get = wifi_rx.awdl_raw_put;
+		lck_mtx_lock(&pk_awdl_lock);
+		pk_awdl_count = 0;
+		lck_mtx_unlock(&pk_awdl_lock);
+		pk_note("awdl: RUNNING on %u MHz", BOARD_AWDL_FREQ);
+		board_awdl_state(1, 0, pk_awdl_mac, 0);
+		return 0;
+	default:
+		break;
+	}
+	/* running */
+	wifi_mon_feed();
+	while (wifi_rx.awdl_raw_get != wifi_rx.awdl_raw_put) {
+		unsigned k = wifi_rx.awdl_raw_get++ % PEACH_RX_AWDL_FRAMES;
+		const uint8_t *d = wifi_rx.awdl_raw[k].data;
+		uint32_t stamp = wifi_rx.awdl_raw[k].stamp;
+
+		if (memcmp(d + 10, pk_awdl_mac, 6) == 0 || memcmp(d + 10, mon_mac, 6) == 0) {
+			pk_awdl_ours++;
+			continue;
+		}
+		if (stamp != 0) {
+			if (last_stamp != 0 && stamp < last_stamp && last_stamp - stamp > 0x80000000u) {
+				high += 1ull << 32;
+			}
+			last_stamp = stamp;
+		}
+		pk_awdl_heard++;
+		board_awdl_rx(d, awdl_air_length(d, wifi_rx.awdl_raw[k].bytes), high + stamp, stamp != 0, 0, 0);
+	}
+	/* what the engine sends: for up to 6 ms a beat (the station's traffic goes on between) */
+	until = t + 6000;
+	while (wifi_now(NULL) < until) {
+		bool have = false;
+
+		lck_mtx_lock(&pk_awdl_lock);
+		if (pk_awdl_count != 0) {
+			struct pk_awdl_frame *q = &pk_awdl_q[pk_awdl_head];
+
+			f.length = q->length;
+			f.token = q->token;
+			memcpy(f.bytes, q->bytes, q->length);
+			pk_awdl_head = (pk_awdl_head + 1) % PK_AWDL_Q;
+			pk_awdl_count--;
+			have = true;
+		}
+		lck_mtx_unlock(&pk_awdl_lock);
+		if (!have) {
+			break;
+		}
+		wifi_wmi.mgmt_status = 0xffffffffu;     /* (a refusal before the firmware leaves it: not "sent") */
+		err = peach_wmi_extra_tx(&wifi_wmi, f.bytes, f.length, 1, BOARD_AWDL_FREQ);
+		if (err && wifi_wmi.mgmt_status == 0xffffffffu) {
+			if (pk_awdl_unsent++ < 4) {
+				pk_note("awdl: a frame of %u bytes NOT SENT: error %d", f.length, err);
+			}
+		} else {
+			pk_awdl_sent[wifi_wmi.mgmt_status < 4 ? wifi_wmi.mgmt_status : 4]++;
+		}
+		if (f.length > 1024) {
+			pk_awdl_big++;
+			pk_awdl_big_ok += !err;
+		}
+		if (f.token >= 0) {
+			board_awdl_tx_done((uint16_t)f.token, err ? BOARD_AWDL_TX_FAILED : wifi_wmi.mgmt_status == 0 ? BOARD_AWDL_TX_ACKED :
+			    wifi_wmi.mgmt_status == 3 ? BOARD_AWDL_TX_UNACKED : BOARD_AWDL_TX_FAILED);
+		}
+		if (wifi_wmi.error) {
+			return wifi_wmi.error;
+		}
+	}
+	if (t - said_at >= 30000000ull) {
+		said_at = t;
+		pk_note("awdl: sent %u (discarded %u, inspect %u, no ACK %u, other %u, not sent %u), refused %u; heard %u (ours %u)",
+		    pk_awdl_sent[0], pk_awdl_sent[1], pk_awdl_sent[2], pk_awdl_sent[3], pk_awdl_sent[4], pk_awdl_unsent, pk_awdl_refused,
+		    pk_awdl_heard, pk_awdl_ours);
+		pk_note("awdl: big frames (over 1024 bytes): %u, of them acknowledged %u; received: lost %u (too long %u), longest %u bytes",
+		    pk_awdl_big, pk_awdl_big_ok, wifi_rx.awdl_raw_lost, wifi_rx.awdl_raw_long, wifi_rx.awdl_raw_longest);
+	}
+	return 0;
+}
+
 static unsigned pk_polls, pk_poll_most, pk_tx_refused;
 static uint64_t pk_rx_us;
 
@@ -783,11 +1071,14 @@ static int
 wifi_prepare_srng(void)
 {
 	/* (12-08 txq2) TCL TX and its completions 128 -> 512: room for PEACH_TX_BUFFERS (256) in flight */
-	static const unsigned entries[PeachSrngKinds] = { 512, 128, 512, 512, 512, 128, 1024, 512, 512 };
+	unsigned entries[PeachSrngKinds] = { 512, 128, 512, 512, 512, 128, 1024, 512, 512 };
 	PeachMhiDma memory, rx_memory, tx_memory;
 	size_t total = 0, offset = 0;
 	int rx_err;
 
+	if (wifi_second_boot) {
+		entries[PeachSrngRxBuffer] = 16384;     /* both MACs' buffers; the vendor driver's size */
+	}
 	for (unsigned i = 0; i < PeachSrngKinds; i++) {
 		total += peach_srng_bytes(i, entries[i]);
 	}
@@ -842,6 +1133,211 @@ wifi_setup_rxmac(void)
 	return 0;
 }
 
+/* a ring the vendor driver also sets up, empty: only its set-up message matters here */
+static int
+wifi_native_ring(unsigned pdev, unsigned id, unsigned type, unsigned entries, unsigned dwords)
+{
+	const unsigned bytes = entries * dwords * 4;
+	PeachMhiDma memory;
+	PeachHttRing ring;
+	unsigned char *p;
+
+	WIFI_TRY(wifi_allocate_dma(NULL, bytes + 128, &memory));
+	p = memory.bytes;
+	memset(p, 0, bytes + 128);
+	ring = (PeachHttRing){
+		{ p, memory.iova, bytes }, { p + bytes, memory.iova + bytes, 4 }, { p + bytes + 64, memory.iova + bytes + 64, 4 },
+		pdev, id, type, entries, dwords
+	};
+	if (id == 1 && pdev == wifi_wmi.dual_pdev) {
+		wifi_mon_ring = ring;           /* filled when the monitor vdev is up */
+		wifi_mon_put = wifi_mon_last = wifi_mon_taken = 0;
+		wifi_mon_memory = (PeachMhiDma){0};     /* (a recovery starts with new memory) */
+	}
+	return peach_htt_setup_ring(&wifi_htt, &ring);
+}
+
+/* each MAC's monitor-status ring (1) and TX-monitor destination ring (10) */
+static int
+wifi_native_mac(unsigned pdev)
+{
+	int err = wifi_native_ring(pdev, 1, PeachHttSwToHw, 1024, 2);
+
+	return err ? err : wifi_native_ring(pdev, 10, PeachHttHwToSw, 2048, 4);
+}
+
+/* the second MAC's firmware-owned buffer ring */
+static int
+wifi_second_ring0(unsigned pdev)
+{
+	enum { entries = 4096, bytes = entries * 8 + 128 };     /* the vendor driver's size */
+	PeachMhiDma memory;
+	unsigned char *p;
+
+	WIFI_TRY(wifi_allocate_dma(NULL, bytes, &memory));
+	p = memory.bytes;
+	memset(p, 0, bytes);
+	wifi_rxmac[1] = (PeachHttRing){
+		{ p, memory.iova, entries * 8 }, { p + entries * 8, memory.iova + entries * 8, 4 },
+		{ p + entries * 8 + 64, memory.iova + entries * 8 + 64, 4 },
+		pdev, 0, PeachHttSwToHw, entries, 2
+	};
+	return peach_htt_setup_ring(&wifi_htt, &wifi_rxmac[1]);
+}
+
+static int
+wifi_second_buffers(void)
+{
+	static PeachMhiDma extra;       /* 63 MB, kept across recoveries: the radio was reset in between */
+
+	if (extra.bytes == NULL) {
+		WIFI_TRY(wifi_allocate_dma(NULL, (size_t)(PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES, &extra));
+	}
+	return peach_rx_second(&wifi_rx, extra);
+}
+
+/* the second MAC's monitor status ring kept full: its buffers are used again in the order they were taken */
+static void
+wifi_mon_feed(void)
+{
+	if (!wifi_mon_put || !wifi_mon_ring.head.bytes) {
+		return;
+	}
+	unsigned places = wifi_mon_ring.entries, tail = *(volatile uint32_t *)wifi_mon_ring.tail.bytes / 2 % places;
+	unsigned taken = (tail + places - wifi_mon_last) % places;
+
+	if (taken == 0 || taken > WIFI_MON_BUFFERS) {
+		return;
+	}
+	wifi_mon_last = tail;
+	wifi_mon_taken += taken;
+	for (unsigned k = 0; k < taken; k++, wifi_mon_put++) {
+		uint64_t at = wifi_mon_memory.iova + (wifi_mon_put % WIFI_MON_BUFFERS) * 2048ull;
+		uint32_t *entry = (uint32_t *)wifi_mon_ring.descriptors.bytes + wifi_mon_put % places * 2;
+
+		entry[0] = (uint32_t)at;
+		entry[1] = (uint32_t)(at >> 32) | 3u << 8 | (wifi_mon_put % WIFI_MON_BUFFERS) << 12;
+	}
+	wifi_barrier(NULL);
+	*(volatile uint32_t *)wifi_mon_ring.head.bytes = wifi_mon_put % places * 2;
+	wifi_barrier(NULL);
+}
+
+static int
+wifi_mon_fill(void)
+{
+	if (!wifi_mon_ring.head.bytes) {
+		return ENOENT;
+	}
+	if (!wifi_mon_memory.bytes) {
+		WIFI_TRY(wifi_allocate_dma(NULL, WIFI_MON_BUFFERS * 2048, &wifi_mon_memory));
+	}
+	for (wifi_mon_put = 0; wifi_mon_put < WIFI_MON_BUFFERS; wifi_mon_put++) {
+		uint64_t at = wifi_mon_memory.iova + wifi_mon_put * 2048ull;
+		uint32_t *entry = (uint32_t *)wifi_mon_ring.descriptors.bytes + wifi_mon_put * 2;
+
+		entry[0] = (uint32_t)at;
+		entry[1] = (uint32_t)(at >> 32) | 3u << 8 | wifi_mon_put << 12;
+	}
+	wifi_barrier(NULL);
+	*(volatile uint32_t *)wifi_mon_ring.head.bytes = wifi_mon_put * 2;
+	wifi_barrier(NULL);
+	return 0;
+}
+
+/* every frame of the second MAC's channel. Step 1: ring 0, the frames, in the station's layout; 2: the status ring too */
+static int
+wifi_second_listen(unsigned pdev, unsigned step)
+{
+	int err = step == 1 ? 0 : wifi_mon_fill();
+
+	return err ? err : peach_htt_config_rx_monitor(&wifi_htt, pdev, step - 1);
+}
+
+/* what was sent last is given 100 ms, then the firmware is asked for an echo: did it survive that step? */
+static int
+wifi_second_alive(const char *after)
+{
+	int err = peach_wmi_pump(&wifi_wmi, 100000);
+
+	if (!err) {
+		err = peach_wmi_echo(&wifi_wmi);
+		if (err) {
+			pk_note("second MAC: after %s: the firmware DOES NOT ANSWER (%d); buffers: %u in flight, queue put %u taken %u", after,
+			    err, wifi_rx.in_flight, wifi_srng[PeachSrngRxBuffer].wp,
+			    wifi_srng[PeachSrngRxBuffer].tail.bytes ? *(volatile uint32_t *)wifi_srng[PeachSrngRxBuffer].tail.bytes / 2 : 0);
+		}
+	}
+	return err;
+}
+
+/* INIT asked for the dual-MAC mode (peach_wmi_init_dual) if the firmware offers one: is it there? None offered: Wi-Fi with one MAC */
+static int
+wifi_second_switch(void)
+{
+	int err;
+
+	wifi_second_mode = 0;
+	if (!wifi_second_boot || !wifi_wmi.dual_valid) {
+		return 0;
+	}
+	err = peach_wmi_echo(&wifi_wmi);
+	wifi_second_mode = err == 0;
+	pk_note("second MAC: READY with the dual-MAC mode (pdev %u); echo %d", wifi_wmi.dual_pdev, err);
+	return wifi_wmi.error ? wifi_wmi.error : err;
+}
+
+/* an RXDMA2SW ring (id 7) of its own for the second MAC, once it runs */
+static int
+wifi_second_dst(void)
+{
+	PeachMhiDma ring;
+	int err;
+
+	WIFI_TRY(wifi_allocate_dma(NULL, peach_srng_bytes(PeachSrngRxException, 128), &ring));
+	err = peach_srng_prepare(&wifi_srng_second, PeachSrngRxException, 128, ring, &wifi_srng_ops);
+	if (!err) {
+		err = peach_srng_start_lmac(&wifi_srng_second, &wifi_htt, wifi_wmi.dual_pdev, 7, PeachHttHwToSw);
+	}
+	if (!err) {
+		wifi_rx.second = &wifi_srng_second;
+		err = wifi_second_alive("the second MAC's RXDMA2SW ring");
+	}
+	return err;
+}
+
+/* the second MAC: buffers for it first, then its rings, then its RX selection, in the vendor driver's order */
+static int
+wifi_second_all(void)
+{
+	int err = wifi_second_alive("the first MAC's setup");
+
+	if (!err) {
+		err = wifi_second_buffers();
+	}
+	if (!err) {
+		err = wifi_second_alive("all the buffers");
+	}
+	if (!err) {
+		err = wifi_second_ring0(wifi_wmi.dual_pdev);
+	}
+	if (!err) {
+		err = wifi_native_mac(wifi_wmi.dual_pdev);
+	}
+	if (!err) {
+		err = peach_htt_config_rx_station(&wifi_htt, wifi_wmi.dual_pdev);
+	}
+	if (!err) {
+		err = wifi_second_alive("the second MAC's RX selection");
+	}
+	wifi_second_up = !err;
+	pk_note("second MAC (pdev %u) set up: %d; ring words: first %u/%u, second %u/%u",
+	    wifi_wmi.dual_pdev, err, *(volatile uint32_t *)wifi_rxmac[0].head.bytes, *(volatile uint32_t *)wifi_rxmac[0].tail.bytes,
+	    wifi_rxmac[1].head.bytes ? *(volatile uint32_t *)wifi_rxmac[1].head.bytes : 0,
+	    wifi_rxmac[1].tail.bytes ? *(volatile uint32_t *)wifi_rxmac[1].tail.bytes : 0);
+	return err;
+}
+
 static int
 wifi_setup_srng(void)
 {
@@ -851,12 +1347,22 @@ wifi_setup_srng(void)
 		pk_note("TX prepare failed %d", err);
 		return EIO;
 	}
+	peach_htt_native_marks = wifi_second_mode;
 	err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxBuffer], &wifi_htt, 0, 5, PeachHttSwToSw);
+	if (!err && wifi_second_mode) {
+		err = wifi_native_ring(0, 6, PeachHttSwToSw, 16384, 2);
+		if (!err) {
+			err = wifi_native_ring(wifi_wmi.radio.pdev, 9, PeachHttSwToHw, 4096, 4);
+		}
+	}
 	if (!err) {
 		err = wifi_setup_rxmac();
 	}
 	if (!err) {
 		err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxException], &wifi_htt, wifi_wmi.radio.pdev, 7, PeachHttHwToSw);
+	}
+	if (!err && wifi_second_mode) {
+		err = wifi_native_mac(wifi_wmi.radio.pdev);
 	}
 	if (err) {
 		pk_note("HTT SRING_SETUP failed %d, pdev %u ring %u status %#x message %#x", err, wifi_htt.setup_pdev,
@@ -868,7 +1374,10 @@ wifi_setup_srng(void)
 		pk_note("RX start failed %d, in flight %u", err, wifi_rx.in_flight);
 		return EIO;
 	}
-	return 0;
+	if (wifi_second_mode) {
+		err = wifi_second_all();
+	}
+	return err ? EIO : 0;
 }
 
 static int
@@ -1116,6 +1625,8 @@ wifi_mission_start(PeachMhiDma calibration)
 	    wifi_wmi.mac[0], wifi_wmi.mac[1], wifi_wmi.mac[2], wifi_wmi.mac[3], wifi_wmi.mac[4], wifi_wmi.mac[5],
 	    wifi_wmi.radio.pdev, wifi_wmi.radio.lmac, wifi_wmi.radio.mode, wifi_wmi.peer_metadata_version);
 	wifi_phase = 13;
+	wifi_step = "dual-MAC hardware mode";
+	WIFI_TRY(wifi_second_switch());
 	wifi_step = "HTT version negotiation";
 	err = peach_htt_negotiate(&wifi_htt);
 	if (err) {
@@ -1392,6 +1903,7 @@ wifi_restart_mission(PeachMhiDma calibration)
 {
 	PeachMhiDma arena;
 
+	pk_awdl_epoch++;                        /* (AirDrop) awdl0's vdevs are gone with the firmware */
 	wifi_step = "firmware restart";
 	WIFI_TRY(wifi_reset_endpoint());
 	WIFI_TRY(wifi_allocate_dma(NULL, WIFI_DMA_BYTES, &arena));
@@ -1408,6 +1920,8 @@ wifi_restart_mission(PeachMhiDma calibration)
 	memset(&wifi_wmi, 0, sizeof(wifi_wmi));
 	memset(wifi_srng, 0, sizeof(wifi_srng));
 	memset(wifi_rxmac, 0, sizeof(wifi_rxmac));
+	memset(&wifi_srng_second, 0, sizeof(wifi_srng_second));
+	wifi_second_up = 0;
 	wifi_rxmac_count = 0;
 	memset(&wifi_rx, 0, sizeof(wifi_rx));
 	memset(&wifi_tx, 0, sizeof(wifi_tx));
@@ -1508,12 +2022,36 @@ hakios_pk_start(void)
 	peach_station_ba_max = pk_arg("nw_pk_ba_max", 64);
 	peach_station_ba_ssn = pk_arg("nw_pk_ba_ssn", 1) != 0;
 	peach_rx_accept_aggregated = pk_arg("nw_pk_rx_agg", 1) != 0;
+	/* (AirDrop) awdl=1: room for 4 vdevs, and the second MAC set up at bring-up */
+	pk_awdl_wanted = pk_arg("awdl", 0);
+	if (pk_awdl_wanted) {
+		peach_wmi_vdevs = 4;
+		peach_rx_awdl = 1;
+		peach_htt_extra_vdevs = 1;
+		wifi_second_boot = peach_wmi_init_dual = 1;
+		if (pk_awdl_q == NULL) {
+			pk_awdl_q = kalloc_data(sizeof(*pk_awdl_q) * PK_AWDL_Q, Z_WAITOK | Z_ZERO);
+		}
+		pk_note("awdl: AirDrop's radio wanted (%s)", pk_awdl_q != NULL ? "ready" : "NO MEMORY");
+	}
 	if (peach_station_ba_max < 2 || peach_station_ba_max > 256) {
 		peach_station_ba_max = 64;
 	}
 	pk_note("HT20 %s (nw_pk_ht), country %s (nw_pk_cc)", peach_station_ht_enable ? "offered" : "off",
 	    pk_arg("nw_pk_cc", 1) ? "CH" : "firmware default");
 	err = wifi_start();
+	if (err && wifi_second_boot && wifi_wlfw.calibration_done && wifi_wlfw.calibration.bytes) {
+		/* with the second MAC the bring-up failed: why, then once more without it, so that the phone has Wi-Fi (and no AirDrop) */
+		PeachMhiDma kept = wifi_wlfw.calibration;
+
+		if (!wifi_fault) {
+			pk_note("second MAC: bring-up with it FAILED %d: phase %u, %s; the reason:", err, wifi_phase, wifi_step);
+			wifi_mhi_failure();
+			wifi_second_boot = peach_wmi_init_dual = 0;
+			err = wifi_restart_mission(kept);
+			pk_note("second MAC: bring-up without it: %d", err);
+		}
+	}
 	pk_note("bring-up %s [%llu ms]: phase %u, %s, DMA %llu KiB", err ? "FAILED" : "done", (wifi_now(NULL) - began) / 1000,
 	    wifi_phase, wifi_step, pk_dma_total >> 10);
 	if (!err) {
@@ -1544,6 +2082,9 @@ hakios_pk_start(void)
 		}
 		if (!err && wifi_ba_watch) {
 			err = wifi_ba_check();
+		}
+		if (!err && pk_awdl_q != NULL) {
+			err = wifi_awdl();
 		}
 		if (!err) {
 			err = wifi_connection_request();

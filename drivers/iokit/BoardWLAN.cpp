@@ -39,8 +39,10 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
+#include <sys/proc.h>
 
 extern "C" void HakiosWLANStart(const char * interface, const uint8_t * address);
+extern "C" void loader_log_line(const char *line);     /* (osfmk/arm64/loader_return.c: the log seen while the phone runs) */
 
 class IONetworkController : public IOService
 {
@@ -87,8 +89,13 @@ HakiosWLAN::newUserClient(task_t owningTask, void * securityID, UInt32 type, OSD
 {
 	static unsigned said;
 
-	if (said++ < 8) {
-		IOLog("HakiosWLAN: a user client of type %u is asked for: there is none\n", (unsigned) type);
+	if (said++ < 16) {
+		char who[32] = "?", line[128];
+
+		proc_selfname(who, sizeof(who));
+		snprintf(line, sizeof(line), "HakiosWLAN: %s asks for a user client of type %u: there is none\n", who, (unsigned) type);
+		loader_log_line(line);
+		IOLog("%s", line);
 	}
 	return kIOReturnUnsupported;
 }
@@ -179,6 +186,7 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 	wlan->setProperty("IOBuiltin", true);
 	wlan->setProperty("IOPrimaryInterface", true);
 	wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+	wlan->setProperty("NativeSandboxGrantProcess", "wifid,wifip2pd");      /* (AirDrop) as IO80211Family's: OneiOS has it */
 	if (publish(wlan, controller, "HakiosWLAN") == NULL) {
 		IOLog("HakiosWLAN: the service did not start\n");
 	} else {

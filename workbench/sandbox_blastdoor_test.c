@@ -42,6 +42,29 @@ others_not(void)
 	CHECK(sandbox_blastdoor_sandboxed(&am_i, NULL, 1) == 0, "no name (the process is gone)");
 }
 
+/* (AirDrop) wifip2pd: sandboxed by its exact name with awdl=1 only; nothing else gets in by it */
+static void
+wifip2pd_only_with_awdl(void)
+{
+	static const char *const others[] = { "wifid", "wifip2p", "wifip2pdx", "xwifip2pd", "WIFIP2PD", "MessagesBlastDoorService", "" };
+	struct sandbox_check_args args = am_i;
+
+	CHECK(sandbox_wifip2pd_sandboxed(&am_i, "wifip2pd", 1) == 1, "wifip2pd with awdl=1");
+	CHECK(sandbox_wifip2pd_sandboxed(&am_i, "wifip2pd", 0) == 0, "wifip2pd without awdl=1");
+	for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+		CHECK(sandbox_wifip2pd_sandboxed(&am_i, others[i], 1) == 0, "\"%s\"", others[i]);
+	}
+	CHECK(sandbox_wifip2pd_sandboxed(&am_i, NULL, 1) == 0, "no name");
+	args.operation = 0x1c0004000ULL;
+	CHECK(sandbox_wifip2pd_sandboxed(&args, "wifip2pd", 1) == 0, "an operation named");
+	args = am_i;
+	args.result = 0;
+	CHECK(sandbox_wifip2pd_sandboxed(&args, "wifip2pd", 1) == 0, "no result");
+	args = am_i;
+	args.pid = 0;
+	CHECK(sandbox_wifip2pd_sandboxed(&args, "wifip2pd", 1) == 0, "pid 0");
+}
+
 /* a question that names an operation ("may it look up this service?") is another question: left as it was */
 static void
 operation_left(void)
@@ -81,7 +104,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "blastdoor_sandboxed", blastdoor_sandboxed }, { "others_not", others_not }, { "operation_left", operation_left },
-		{ "bad_arguments", bad_arguments }, { "turned_off", turned_off },
+		{ "bad_arguments", bad_arguments }, { "turned_off", turned_off }, { "wifip2pd_only_with_awdl", wifip2pd_only_with_awdl },
 	};
 
 	if (argc < 2) {

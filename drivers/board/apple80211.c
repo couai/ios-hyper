@@ -52,6 +52,7 @@ extern kern_return_t vm_shared_region_start_address(struct vm_shared_region *sha
 extern task_t current_task(void);
 
 #include "log.h"
+#include "awdl_link.h"              /* (AirDrop) awdl0, made on wifip2pd's request */
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
@@ -434,6 +435,9 @@ get(struct apple80211req *request)
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
+		if (board_awdl_capable()) {
+			bits[4] |= 1u;          /* (AirDrop) bit 32: AWDL, what wifip2pd makes awdl0 for (drivers/board/awdl0.c) */
+		}
 		return give(request, bits, sizeof(bits));
 	}
 	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
@@ -811,10 +815,40 @@ leave_who(const struct apple80211req *request)
 	}
 }
 
+/*
+ * (AirDrop) wifip2pd asks en0 for awdl0: VIRTUAL_IF_CREATE (94; 32 bytes: unit, address, role 6 = AWDL; the BSD name is
+ * written back), VIRTUAL_IF_DELETE (95; 20 bytes) and VIRTUAL_IF_STATE (503; 20 bytes). drivers/board/awdl0.c does them.
+ */
+static int
+set_vif(const struct apple80211req *request, char *said, size_t said_size)
+{
+	uint8_t payload[32] = { 0 };
+	size_t length = request->req_type == 94 ? 32 : 20;
+	int error;
+
+	if (request->req_data == USER_ADDR_NULL || request->req_len < length) {
+		return EINVAL;
+	}
+	if ((error = copyin(request->req_data, payload, length)) != 0) {
+		return error;
+	}
+	error = request->req_type == 94 ? board_awdl_vif_create(payload, length) : request->req_type == 95 ?
+	    board_awdl_vif_delete(payload, length) : board_awdl_vif_state(payload, length);
+	if (error == 0 && request->req_type == 94) {
+		error = copyout(payload, request->req_data, length);
+	}
+	snprintf(said, said_size, " (awdl0: %s)", request->req_type == 94 ? "make" : request->req_type == 95 ? "delete" : "state");
+	return error;
+}
+
 static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
 	switch (request->req_type) {
+	case 94:
+	case 95:
+	case 503:
+		return set_vif(request, said, said_size);
 	case 20:
 		return set_join(request, said, said_size);
 	case 22:                                /* leave the network */
@@ -1009,7 +1043,10 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	 * was given, which it replaces -- or a scan. Only wifid has that say, and it runs as root; what the radio is and
 	 * what it heard anybody may read.
 	 */
-	error = !is_set ? get(request) : suser(kauth_cred_get(), NULL) != 0 ? EPERM : set(request, what, sizeof(what));
+	/* ((AirDrop) wifip2pd, which asks for awdl0, may not be root: those three are its) */
+	error = !is_set ? get(request) : suser(kauth_cred_get(), NULL) != 0 && !((request->req_type == 94 || request->req_type == 95 ||
+	    request->req_type == 503) && (strcmp(who, "wifip2pd") == 0 || strcmp(who, "wifid") == 0)) ? EPERM :
+	    set(request, what, sizeof(what));
 	times = note(request, is_set, error);
 	/*
 	 * (12-08 wifi57, item #5: no auto-join) scans, their results and joins always to the loader's log, up to 300 lines: the

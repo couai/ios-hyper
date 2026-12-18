@@ -15,24 +15,32 @@ const PeachHttPeer *peach_htt_peer(const PeachHtt *h, unsigned vdev, const unsig
             return &h->peers[i];
     return NULL;
 }
+unsigned peach_htt_extra_vdevs;  /* (HakiOS) peer maps of vdevs 1-3 accepted (AirDrop's) */
 static int peer_message(PeachHtt *h, const unsigned char *p, size_t n)
 {
     unsigned type = p[0], map = type == 3 || type == 0x1e, v2 = type >= 0x1e;
     if (!h->confirmed || n != (map ? (v2 ? 32u : 12u) : (v2 ? 28u : 4u)))
         return h->error = PeachCeProtocol;
     unsigned id = u32(p) >> 16, vdev = p[1];
-    if (vdev || id == 65535) return h->error = PeachCeProtocol;
+    if ((vdev && !(vdev <= 3 && peach_htt_extra_vdevs)) || id == 65535) return h->error = PeachCeProtocol;
     PeachHttPeer *slot = NULL;
     for (unsigned i = 0; i < PEACH_HTT_PEERS; i++) {
         PeachHttPeer *s = &h->peers[i];
         if (s->mapped && s->peer == id) { slot = s; break; }
     }
     if (!map) {
+        if (!slot && vdev) return 0;     /* the one replaced below */
         if (!slot || slot->vdev != vdev || (v2 &&
             (memcmp(slot->mac, p + 4, 6) || (u32(p + 8) & (1u << 16)) ||
              (u32(p + 16) & 65535)))) return h->error = PeachCeProtocol;
         slot->mapped = 0;
         return 0;
+    }
+    if (vdev && !slot && !(p[4] & 1)) {
+        /* the firmware's own self peer of an extra vdev, and then the host's of the same address: the latest */
+        for (unsigned i = 0; i < PEACH_HTT_PEERS; i++)
+            if (h->peers[i].mapped && h->peers[i].vdev == vdev && !memcmp(h->peers[i].mac, p + 4, 6))
+                h->peers[i].mapped = 0;
     }
     if (slot || (p[4] & 1) || !memcmp(p + 4, "\0\0\0\0\0\0", 6) ||
         peach_htt_peer(h, vdev, p + 4) || (v2 && (u32(p + 12) & (1u << 16))))
@@ -222,6 +230,7 @@ static int dma_valid(const PeachHtt *h, PeachMhiDma d, size_t n, unsigned alignm
 }
 static int overlaps(PeachMhiDma a, size_t an, PeachMhiDma b, size_t bn)
 { return a.iova <= b.iova + bn - 1 && b.iova <= a.iova + an - 1; }
+unsigned peach_htt_native_marks;
 int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
 {
     if (!h || !h->confirmed || !r || h->setup_pending || r->pdev >= 4 || r->id >= 20 ||
@@ -255,6 +264,11 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
          * Captured 4096-entry ring: timer 0x40, low threshold 0x400. */
         command[11] = 0x40u << 16;
         command[12] = r->entries / 4;
+    }
+    if (no_reply && peach_htt_native_marks) {   /* words 11/12 of the vendor driver's own set-ups */
+        if (r->id == 5 || r->id == 6) { command[11] = 0x00400000; command[12] = 0x400; }
+        if (r->id == 1) { command[11] = 0x00400002; command[12] = 0x100; }
+        if (r->id == 9) { command[11] = 0x00010000; command[12] = 0x1000; }
     }
     h->setup_pending = 1; h->setup_sent = h->setup_done = 0;
     h->setup_pdev = r->pdev; h->setup_id = r->id; h->setup_status = 0xffffffffu;
@@ -296,6 +310,43 @@ int peach_htt_config_rx(PeachHtt *h, unsigned pdev, unsigned buffer_bytes)
     /* word11 bit23 is deliberately zero: full, not compacted, TLVs. */
     int err = send_message(h, command, sizeof(command));
     if (err) return err;
-    h->rx_config_sent = 1; h->rx_pdev = pdev;
+    h->rx_config_sent = 1; h->rx_pdev = pdev; h->rx_buffer_bytes = buffer_bytes;
     return 0;
+}
+/* (HakiOS) what a monitor asks of a MAC, as the vendor driver's messages have it: every management,
+ * control and data subtype, filter-pass and monitor-other; ring 1 = the PPDU status TLVs */
+int peach_htt_config_rx_monitor(PeachHtt *h, unsigned pdev, unsigned ring)
+{
+    if (!h || !h->confirmed || h->setup_pending || !h->rx_config_sent || !pdev || pdev >= 4 || ring > 1 ||
+        (pdev != h->rx_pdev && !(h->configured[pdev] & (1u << ring)))) return PeachMhiInvalid;
+    uint32_t command[33] = {0};
+    command[0] = 0xc | pdev << 8 | ring << 16;
+    command[3] = 0x0002db6d; command[4] = 0x2db6db6d; command[5] = 0x05b6db6d;
+    if (ring) {
+        command[0] |= 1u << 27;
+        command[1] = 0x580; command[2] = 0x2db6db6d; command[6] = 0x3f01; command[11] = 0x20;
+    } else {
+        command[1] = h->rx_buffer_bytes; command[2] = 0x2cb65b6d;
+        command[0] |= 1u << 26;
+        command[6] = 1u | 4u | 8u;
+        command[7] = PEACH_HTT_RX_PACKET_OFFSET;
+        command[8] = PEACH_HTT_RX_MPDU_OFFSET << 16;
+        command[9] = PEACH_HTT_RX_MSDU_OFFSET;
+    }
+    return send_message(h, command, sizeof(command));
+}
+/* (HakiOS) the station's selection (data, BlockAckReq), and the same layout, for the second MAC */
+int peach_htt_config_rx_station(PeachHtt *h, unsigned pdev)
+{
+    if (!h || !h->confirmed || h->setup_pending || !h->rx_config_sent || !pdev || pdev >= 4 || pdev == h->rx_pdev ||
+        !(h->configured[pdev] & 1u)) return PeachMhiInvalid;
+    uint32_t command[33] = {0};
+    command[0] = 0xc | pdev << 8 | 1u << 26;
+    command[1] = h->rx_buffer_bytes;
+    command[4] = 1u << 24; command[5] = 1u << 18 | 1u << 21;
+    command[6] = 1u | 4u | 8u; /* MPDU_START, PACKET, MSDU_END */
+    command[7] = PEACH_HTT_RX_PACKET_OFFSET;
+    command[8] = PEACH_HTT_RX_MPDU_OFFSET << 16;
+    command[9] = PEACH_HTT_RX_MSDU_OFFSET;
+    return send_message(h, command, sizeof(command));
 }

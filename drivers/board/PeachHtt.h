@@ -23,7 +23,7 @@ typedef struct {
     unsigned requested, confirmed, major, minor, address_bits, metadata_version;
     unsigned setup_pending, setup_sent, setup_done, setup_pdev, setup_id, setup_status;
     uint32_t configured[4];
-    unsigned rx_config_sent, rx_pdev, backpressure_reports;
+    unsigned rx_config_sent, rx_pdev, backpressure_reports, rx_buffer_bytes;
     uint32_t peer_generation;
     PeachHttPeer peers[PEACH_HTT_PEERS];
     uint32_t last_message;
@@ -45,6 +45,11 @@ int peach_htt_setup_ring(PeachHtt *, const PeachHttRing *);
  * TLV/word compaction. RXDMA ring 0 is distinct from host refill ring 5.
  * Firmware provides no ACK for this command; success means submitted. */
 int peach_htt_config_rx(PeachHtt *, unsigned pdev, unsigned buffer_bytes);
+/* (HakiOS) AirDrop's second MAC: everything on its channel (ring 0: the frames, 1: the status TLVs); the station's selection */
+int peach_htt_config_rx_monitor(PeachHtt *, unsigned pdev, unsigned ring);
+int peach_htt_config_rx_station(PeachHtt *, unsigned pdev);
+extern unsigned peach_htt_native_marks; /* the vendor driver's low-watermark words for rings 1, 5, 6, 9 */
+extern unsigned peach_htt_extra_vdevs;  /* peer maps of vdevs 1-3 accepted */
 #define PEACH_HTT_RX_MSDU_OFFSET 0u
 #define PEACH_HTT_RX_MPDU_OFFSET 140u
 #define PEACH_HTT_RX_PACKET_OFFSET 264u

@@ -35,6 +35,8 @@
 #include <sys/systm.h>
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
+#include "awdl_link.h"                  /* (AirDrop) awdl0 */
+#include "log.h"
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
 
@@ -226,7 +228,8 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "configd") != 0) {
 			net_ioctls_said++;
-			printf("net: en0 is asked %#lx by %s\n", command, who);
+			/* ((AirDrop) wifip2pd's and sharingd's to the live log) */
+			(strcmp(who, "wifip2pd") == 0 || strcmp(who, "sharingd") == 0 ? hakios_say : printf)("net: en0 is asked %#lx by %s\n", command, who);
 		}
 	}
 	switch (command) {
@@ -416,6 +419,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 		/* (a radio's address is the phone's own: not for the log; and Darwin's Wi-Fi side finds the interface by a service) */
 		printf("net: en%u attached on %s (a radio), link %s\n", unit, link->name, n->up ? "up" : "down");
 		HakiosWLANStart(uniqueid + 7, address);
+		board_awdl_init(address);       /* (AirDrop, boot-arg awdl=1) awdl0 can be asked for from now on */
 	} else {
 		printf("net: en%u attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", unit, link->name, address[0],
 		    address[1], address[2], address[3], address[4], address[5], n->up ? "up" : "down");
