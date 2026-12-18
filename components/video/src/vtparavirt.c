@@ -457,7 +457,15 @@ copy_into(IOSurfaceRef surface, const AVFrame *p, int depth)
 static void
 emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, const AVFrame *picture)
 {
-	if (now_ms() < s->dbuf_pause_until) {
+	/* only 4:2:0 planar pictures of the depth the session's surfaces were asked for (Dpba) */
+	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(picture->format);
+	int depth = desc != NULL ? desc->comp[0].depth : 0;
+	bool fits = desc != NULL && desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1 && desc->nb_components == 3 &&
+	    (desc->flags & AV_PIX_FMT_FLAG_PLANAR) && (depth > 8) == (s->depth > 8) && depth <= 10;
+	if (!fits || now_ms() < s->dbuf_pause_until) {
+		if (!fits && s->frames_dropped < 3) {
+			vtpv_say("paravirtual: picture format %s not for this session: dropped", desc != NULL ? desc->name : "?");
+		}
 		hand_over_dropped(s, frame, request, sync);
 		return;
 	}
@@ -490,7 +498,7 @@ emit_picture(struct session *s, int64_t frame, uint64_t request, bool sync, cons
 		hand_over_dropped(s, frame, request, sync);
 		return;
 	}
-	bool copied = copy_into(surface, picture, s->depth);
+	bool copied = copy_into(surface, picture, depth);
 	CFRelease(surface);
 
 	struct writer e = { 0 };
