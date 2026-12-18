@@ -11,7 +11,7 @@
  *   VTParavirtualizationGuestSupportRegisterGuestUUID(uuid) / DeregisterGuestUUID(uuid)
  *   VTParavirtualizationGuestSupportSendRawMessageToHost(segments, count, surfaces, surfaceCount)
  *       segments = { pointer, length } pairs making one message; surfaces = IOSurfaceRefs that go with it
- * Here those four are interposed, and the host is this library, in the same process: what UniXNU's QcomIris does in its
+ * Here those four are taken over (their first instructions patched), and the host is this library, in the same process: what UniXNU's QcomIris does in its
  * kernel (VtHost.cpp, BSD-2-Clause-Patent, for its iris VPU) -- the message set and its parameters are taken from there:
  *   decs   the decoder list (,dec a property list, ,ver 6)        +dec  an instance (,err ,ver ,hin)
  *   dset dmul  taken          dsup/dcop  UsingHardwareAcceleratedVideoDecoder, true
@@ -28,6 +28,10 @@
  * Log: "hakios: video: paravirtual ..." on /dev/console.
  */
 #include <Block.h>
+#include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <ptrauth.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
@@ -1105,16 +1109,10 @@ host_message(const uint8_t *m, uint32_t n, IOSurfaceRef surface)
 	pthread_mutex_unlock(&sessions_lock);
 }
 
-/* ---- the four functions of VideoToolboxParavirtualizationSupport, interposed */
+/* ---- the four functions of VideoToolboxParavirtualizationSupport, taken over */
 struct segment { const void *bytes; size_t length; };
 
-extern int VTParavirtualizationGuestSupportSetUpWithHandlers(alloc_block, deliver_block, release_block) __attribute__((weak_import));
-extern int VTParavirtualizationGuestSupportRegisterGuestUUID(const uint8_t *) __attribute__((weak_import));
-extern int VTParavirtualizationGuestSupportDeregisterGuestUUID(const uint8_t *) __attribute__((weak_import));
-extern int VTParavirtualizationGuestSupportSendRawMessageToHost(const struct segment *, size_t, IOSurfaceRef *, size_t)
-    __attribute__((weak_import));
-
-static bool vtpv_on;
+static bool vtpv_on, vtpv_asked;
 
 static int
 my_setup(alloc_block alloc, deliver_block deliver, release_block release)
@@ -1123,7 +1121,15 @@ my_setup(alloc_block alloc, deliver_block deliver, release_block release)
 	static int status = -19090;   /* kVTCouldNotFindVideoDecoderErr-like "no host": VideoToolbox keeps its own */
 
 	dispatch_once(&once, ^{
+		/*
+		 * (asked here, not from the constructor: VideoToolbox asks this the first time it lists its decoders, which our own
+		 * VTRegisterVideoDecoder calls in videodec.c's constructor can be -- menu98 12-18: answered "no host" before
+		 * vtpv_start ran, for good)
+		 */
+		vtpv_on = access("/private/var/tmp/vtpv-off", F_OK) != 0;
+		vtpv_asked = true;
 		if (!vtpv_on || alloc == NULL || deliver == NULL || release == NULL) {
+			vtpv_say("paravirtual decoders: asked, %s", vtpv_on ? "no handlers" : "off (/private/var/tmp/vtpv-off)");
 			return;
 		}
 		guest_alloc = Block_copy(alloc);
@@ -1186,20 +1192,89 @@ my_send(const struct segment *segments, size_t count, IOSurfaceRef *surfaces, si
 	return 0;
 }
 
-__attribute__((used)) static const struct { const void *replacement, *replacee; } vtpv_interposers[]
-    __attribute__((section("__DATA,__interpose"))) = {
-	{ (const void *)my_setup, (const void *)VTParavirtualizationGuestSupportSetUpWithHandlers },
-	{ (const void *)my_register, (const void *)VTParavirtualizationGuestSupportRegisterGuestUUID },
-	{ (const void *)my_deregister, (const void *)VTParavirtualizationGuestSupportDeregisterGuestUUID },
-	{ (const void *)my_send, (const void *)VTParavirtualizationGuestSupportSendRawMessageToHost },
-};
+/*
+ * The four functions taken over where they are: each one's first 16 bytes become "ldr x16, 8; br x16; .quad ours".
+ * (menu99 12-18: __DATA,__interpose did not reach VideoToolbox's calls, which go from the shared cache to the shared cache:
+ * "asked never".) As audio_plugin.c patches CoreAudio. VideoToolbox's call (braa through its GOT) lands at the function's
+ * start, the branch keeps its return address: ours returns to VideoToolbox.
+ */
+static bool
+patch_jump(void *target, const void *to)
+{
+	uintptr_t address = (uintptr_t)target, page = address & ~(uintptr_t)(vm_page_size - 1);
+	uint32_t code[4] = { 0x58000050, 0xd61f0200, (uint32_t)(uintptr_t)to, (uint32_t)((uintptr_t)to >> 32) };
 
+	if (((address + sizeof(code) - 1) & ~(uintptr_t)(vm_page_size - 1)) != page) {
+		return false;   /* (would cross a page: not here, the four start inside theirs) */
+	}
+	kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, false,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+	bool both = kr == KERN_SUCCESS;
+	if (!both) {
+		kr = vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	}
+	if (kr != KERN_SUCCESS) {
+		return false;
+	}
+	volatile uint32_t *p = (volatile uint32_t *)address;
+	/* the address words first, the branch last: a thread running in meanwhile sees the old code or the whole jump */
+	p[2] = code[2];
+	p[3] = code[3];
+	p[1] = code[1];
+	p[0] = code[0];
+	vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)address, sizeof(code));
+	return true;
+}
+
+static int
+take_over(void)
+{
+	static const char path[] =
+	    "/System/Library/PrivateFrameworks/VideoToolboxParavirtualizationSupport.framework/VideoToolboxParavirtualizationSupport";
+	static const struct { const char *name; const void *ours; } four[] = {
+		{ "VTParavirtualizationGuestSupportSetUpWithHandlers", (const void *)my_setup },
+		{ "VTParavirtualizationGuestSupportRegisterGuestUUID", (const void *)my_register },
+		{ "VTParavirtualizationGuestSupportDeregisterGuestUUID", (const void *)my_deregister },
+		{ "VTParavirtualizationGuestSupportSendRawMessageToHost", (const void *)my_send },
+	};
+	void *framework = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+	int done = 0;
+
+	if (framework == NULL) {
+		framework = dlopen(path, RTLD_LAZY);
+	}
+	if (framework == NULL) {
+		vtpv_say("paravirtual decoders: no bridge framework");
+		return 0;
+	}
+	for (size_t i = 0; i < 4; i++) {
+		void *target = dlsym(framework, four[i].name);
+		const void *ours = ptrauth_strip(four[i].ours, ptrauth_key_function_pointer);
+
+		if (target == NULL) {
+			vtpv_say("paravirtual decoders: no %s", four[i].name);
+			continue;
+		}
+		target = ptrauth_strip(target, ptrauth_key_function_pointer);
+		if (patch_jump(target, ours)) {
+			done++;
+		} else {
+			vtpv_say("paravirtual decoders: %s not patched", four[i].name);
+		}
+	}
+	return done;
+}
 /* called from videodec.c's constructor */
 void
 vtpv_start(void)
 {
-	vtpv_on = access("/private/var/tmp/vtpv-off", F_OK) != 0;
-	if (!vtpv_on) {
-		vtpv_say("paravirtual decoders: off (/private/var/tmp/vtpv-off)");
-	}
+	/* whether VideoToolbox runs them: asks the bridge now if it has not yet (once per process, VideoToolbox's dispatch_once) */
+	bool asked = vtpv_asked;
+	int patched = asked ? 0 : take_over();
+	bool (*in_guest)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "VTParavirtualizationIsRunningInGuest");
+	int yes = in_guest != NULL ? in_guest() : -1;
+
+	vtpv_say("paravirtual decoders: %d of 4 patched; VideoToolbox in guest %d (asked %s)", patched, yes,
+	    asked ? "before" : vtpv_asked ? "now" : "never");
 }

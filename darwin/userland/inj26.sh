@@ -164,8 +164,6 @@ if [ -f "$FFP/lib/libavcodec.a" ]; then
 		-Wl,-U,_VTRegisterVideoDecoder -Wl,-U,_VTVideoDecoderGetClassID -Wl,-U,_VTDecoderSessionGetPixelBufferPool \
 		-Wl,-U,_VTDecoderSessionSetPixelBufferAttributes -Wl,-U,_VTDecoderSessionEmitDecodedFrame \
 		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage -framework IOSurface \
-		-Wl,-U,_VTParavirtualizationGuestSupportSetUpWithHandlers -Wl,-U,_VTParavirtualizationGuestSupportRegisterGuestUUID \
-		-Wl,-U,_VTParavirtualizationGuestSupportDeregisterGuestUUID -Wl,-U,_VTParavirtualizationGuestSupportSendRawMessageToHost \
 		-o "$O/libhakios-videodec.dylib" "$RN/../components/video/src/videodec.c" "$RN/../components/video/src/vtparavirt.c" \
 		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
 fi
