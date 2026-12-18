@@ -163,8 +163,11 @@ if [ -f "$FFP/lib/libavcodec.a" ]; then
 		-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework AudioToolbox -lobjc \
 		-Wl,-U,_VTRegisterVideoDecoder -Wl,-U,_VTVideoDecoderGetClassID -Wl,-U,_VTDecoderSessionGetPixelBufferPool \
 		-Wl,-U,_VTDecoderSessionSetPixelBufferAttributes -Wl,-U,_VTDecoderSessionEmitDecodedFrame \
-		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage -o "$O/libhakios-videodec.dylib" \
-		"$RN/../components/video/src/videodec.c" "$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
+		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage -framework IOSurface \
+		-Wl,-U,_VTParavirtualizationGuestSupportSetUpWithHandlers -Wl,-U,_VTParavirtualizationGuestSupportRegisterGuestUUID \
+		-Wl,-U,_VTParavirtualizationGuestSupportDeregisterGuestUUID -Wl,-U,_VTParavirtualizationGuestSupportSendRawMessageToHost \
+		-o "$O/libhakios-videodec.dylib" "$RN/../components/video/src/videodec.c" "$RN/../components/video/src/vtparavirt.c" \
+		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
 fi
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"

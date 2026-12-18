@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios ]
+install-name:    '/System/Library/PrivateFrameworks/VideoToolboxParavirtualizationSupport.framework/VideoToolboxParavirtualizationSupport'
+exports:
+  - targets:     [ arm64-ios, arm64e-ios ]
+    symbols:     [ _VTParavirtualizationGuestSupportDeregisterGuestUUID, _VTParavirtualizationGuestSupportRegisterGuestUUID,
+                   _VTParavirtualizationGuestSupportSendRawMessageToHost, _VTParavirtualizationGuestSupportSetUpWithHandlers ]
+...

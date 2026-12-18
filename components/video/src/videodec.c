@@ -83,16 +83,13 @@ extern void *CMBaseObjectGetDerivedStorage(CMBaseObjectRef);
 static int console = -1;
 static const char *me = "?";
 
-static void __attribute__((format(printf, 1, 2)))
-say(const char *format, ...)
+static void
+vsay(const char *format, va_list ap)
 {
 	char line[400];
-	va_list ap;
 	int n = snprintf(line, sizeof(line), "hakios: video: %s[%d]: ", me, getpid());
 
-	va_start(ap, format);
 	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
-	va_end(ap);
 	if (n > (int)sizeof(line) - 2) {
 		n = sizeof(line) - 2;
 	}
@@ -100,6 +97,30 @@ say(const char *format, ...)
 	if (console >= 0) {
 		(void)write(console, line, (size_t)n);
 	}
+}
+
+static void __attribute__((format(printf, 1, 2)))
+say(const char *format, ...)
+{
+	va_list ap;
+
+	va_start(ap, format);
+	vsay(format, ap);
+	va_end(ap);
+}
+
+/* (vtparavirt.c: VideoToolbox's paravirtualized decoders, answered here by FFmpeg too) */
+void vtpv_start(void);
+void vtpv_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+void
+vtpv_say(const char *format, ...)
+{
+	va_list ap;
+
+	va_start(ap, format);
+	vsay(format, ap);
+	va_end(ap);
 }
 
 static const char *
@@ -663,4 +684,5 @@ start(void)
 	OSStatus hevc = VTRegisterVideoDecoder(kCMVideoCodecType_HEVC, create);
 
 	say("registered avc1 %d, hvc1 %d", (int)h264, (int)hevc);
+	vtpv_start();
 }
