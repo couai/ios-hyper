@@ -754,6 +754,7 @@ static uint8_t pk_awdl_asked_mac[6];    /* (pk_awdl_lock) */
 static unsigned pk_awdl_wanted;         /* boot-arg awdl */
 static unsigned pk_awdl_stage;          /* 0 nothing made, 1 access point made, 2 monitor made, 8 made and idle, 9 running, 99 failed */
 static unsigned pk_awdl_epoch;          /* firmware bring-ups since boot (wifi_restart_mission counts them) */
+static bool pk_awdl_crashed;            /* the last one was not asked for (leaving a network restarts the firmware too) */
 static unsigned pk_awdl_pass;           /* pk_awdl_epoch the vdevs were made in */
 static uint64_t pk_awdl_at;
 static uint8_t pk_awdl_mac[6];          /* the access point's address, on the air */
@@ -998,8 +999,11 @@ wifi_awdl(void)
 		pk_note("awdl: the firmware restarted: the vdevs are made again when online");
 		if (pk_awdl_stage == 9) {
 			board_awdl_state(0, 0, NULL, 0);
-			pk_awdl_depth = 1;              /* (perhaps for what we sent: one at a time from now on, at its own rate) */
+			if (pk_awdl_crashed) {
+				pk_awdl_depth = 1;      /* (perhaps for what we sent: one at a time from now on, at its own rate) */
+			}
 		}
+		pk_awdl_crashed = false;
 		memset(pk_awdl_air, 0, sizeof(*pk_awdl_air) * PEACH_WMI_EXTRA_TX);
 		awdl_rate_start(&pk_awdl_rate, pk_awdl_depth == 1 ? 0 : AWDL_RATES - 1);
 		pk_awdl_stage = 0;
@@ -2098,6 +2102,7 @@ wifi_firmware_recover(int error)
 	calibration = wifi_wlfw.calibration;
 	memcpy(mac, wifi_wmi.mac, sizeof(mac));
 	wifi_net_state = PeachNetRecovering;
+	pk_awdl_crashed = true;
 	peach_net_recovering(error);
 	peach_rsn_clear(&wifi_rsn);
 	while (!wifi_fault && wifi_recoveries < WIFI_RECOVERIES) {
