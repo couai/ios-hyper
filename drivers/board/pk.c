@@ -749,6 +749,7 @@ static LCK_MTX_DECLARE(pk_awdl_lock, &pk_awdl_grp);
 static struct pk_awdl_frame { uint64_t until; uint16_t length; int32_t token; uint8_t bytes[1600]; } *pk_awdl_q;
 static unsigned pk_awdl_head, pk_awdl_count, pk_awdl_refused;
 static int pk_awdl_want;                /* awdl0 asks: 1 on, 0 off (pk_awdl_lock) */
+static bool pk_awdl_was_off;            /* it asked for off since the last beat, perhaps on again by now (pk_awdl_lock) */
 static uint8_t pk_awdl_asked_mac[6];    /* (pk_awdl_lock) */
 static unsigned pk_awdl_wanted;         /* boot-arg awdl */
 static unsigned pk_awdl_stage;          /* 0 nothing made, 1 access point made, 2 monitor made, 8 made and idle, 9 running, 99 failed */
@@ -780,6 +781,7 @@ pk_awdl_enable(int on, const uint8_t mac[6])
 	}
 	if (!on) {
 		pk_awdl_count = 0;
+		pk_awdl_was_off = true;
 	}
 	lck_mtx_unlock(&pk_awdl_lock);
 	return 0;
@@ -980,12 +982,15 @@ wifi_awdl(void)
 	uint64_t t = wifi_now(NULL);
 	uint8_t asked[6];
 	int want, err;
+	bool was_off;
 
 	if (pk_awdl_stage == 99) {
 		return 0;
 	}
 	lck_mtx_lock(&pk_awdl_lock);
 	want = pk_awdl_want;
+	was_off = pk_awdl_was_off;
+	pk_awdl_was_off = false;
 	memcpy(asked, pk_awdl_asked_mac, 6);
 	lck_mtx_unlock(&pk_awdl_lock);
 	/* the firmware was brought up again since the vdevs were made: they are gone */
@@ -1010,6 +1015,11 @@ wifi_awdl(void)
 			wifi_rx.awdl_raw_get = wifi_rx.awdl_raw_put;
 		}
 		return 0;
+	}
+	/* off and on again between two beats (wifid's hand-over between foreground and background takes 0.1 ms): awdl0 waits to
+	 * be told that the radio runs, so it goes through "made and idle" here too */
+	if (was_off && pk_awdl_stage == 9) {
+		pk_awdl_stage = 8;
 	}
 	if (wifi_net_state != PeachNetOnline || !wifi_tx.authorized) {
 		return 0;                       /* (the station first) */
