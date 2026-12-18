@@ -86,6 +86,7 @@ and patched there; none of their code is kept here, except our patch files, whic
 | [UniXNU](https://github.com/UniXNU): AdrenoMetal, Adreno740, Ath12kWifi | MIT | Metal frontend, GPU interface header, Wi-Fi runtime, *fetched* |
 | UniXNU's Peach Wi-Fi core ([unixnu-wcn7860-wifidriver](https://github.com/u0er/unixnu-wcn7860-wifidriver)) | GPL-2.0-only | `drivers/board/Peach*`, kept here with their own SPDX headers (the radio of the Xiaomi 17 Ultra and of this phone) |
 | [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (steelbrain) | GPL-2.0-or-later / LGPL-3.0-or-later | Metal on Vulkan, *fetched* |
+| [iDroid](https://github.com/tiann/iDroid) (its authors), `gpu/patches/metal2vulkan` | GPL-2.0-or-later / LGPL-3.0-or-later, as metal2vulkan | Its metal2vulkan changes, inside `external/metal2vulkan/metal2vulkan-13d88d6e.patch` |
 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (Turnip, OSMesa, zink, ir3) | MIT | GPU driver and OpenGL, *fetched* |
 | [MoltenVK](https://github.com/KhronosGroup/MoltenVK) 1.2.11 | Apache-2.0 | Its API headers only, *fetched* |
 | [Linux](https://kernel.org) 7.0.14 ath12k, MHI, QMI | BSD-3-Clause-Clear, GPL-2.0 (MHI/QMI) | The Wi-Fi driver, *fetched*, compiled into one object |
