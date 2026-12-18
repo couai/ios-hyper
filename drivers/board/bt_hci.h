@@ -186,4 +186,227 @@ bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
 	return n;
 }
 
+/*
+ * BT_Q_ADV_ADDR: an advertising set's random address said before the set is there. bluetoothd sends LE Set Advertising
+ * Set Random Address (0x2035) for a set it has not made yet with LE Set Extended Advertising Parameters (0x2036); the
+ * Qualcomm controller refuses that, as the Core specification says it shall ("Unknown Advertising Identifier", 0x42,
+ * Vol 4 E 7.8.52 -- every boot since menu86 has the refusal), and the set then has no address of its own. Here the
+ * address is kept and bluetoothd told it is done; when the set's 0x2036 has been answered the address goes to the
+ * controller, and the answer to that 0x2036 waits until the controller has taken the address (so that bluetoothd's next
+ * command does not come while ours is out). A set the controller already has gets its address straight away.
+ */
+#define BT_Q_ADV_ADDR           0x40u
+#define BT_ADV_SETS             16
+
+struct bt_adv_addr {
+	uint16_t made;                          /* the sets the controller has, a bit each */
+	uint16_t pending;                       /* the sets an address waits for */
+	uint8_t addr[BT_ADV_SETS][6];
+	int params_set;                         /* the set of the 0x2036 that is out, -1: none */
+	uint8_t held[16];                       /* that 0x2036's answer, while ours is out */
+	unsigned held_length;
+	bool ours_out;                          /* our 0x2035 sent, its answer not bluetoothd's */
+	uint8_t ours_status;                    /* what the controller said to the last one */
+	unsigned kept, sent;                    /* addresses kept here, sent afterwards */
+	/* the set made here (bt_adv_addr_before): our commands, one at a time, then bluetoothd's held one */
+	uint8_t chain[2][32];
+	unsigned chain_length[2], chain_count, chain_next;
+	uint8_t host[4 + 255];                  /* bluetoothd's command, held while ours are out */
+	unsigned host_length;
+	uint8_t chain_status[2];
+	unsigned made_here;
+};
+
+static inline void
+bt_adv_addr_reset(struct bt_adv_addr *s)
+{
+	memset(s, 0, sizeof(*s));
+	s->params_set = -1;
+}
+
+/*
+ * A command bluetoothd wrote: the answer it gets here instead (EVENT, its length) when it is an address kept for a set
+ * that is not there yet; 0: the command goes on (and what it says about the sets is noted).
+ */
+static inline unsigned
+bt_adv_addr_command(struct bt_adv_addr *s, const uint8_t *c, unsigned n, uint8_t *event, unsigned room)
+{
+	uint16_t op = bt_opcode(c, n);
+	unsigned set = n >= 5 ? c[4] : BT_ADV_SETS;
+
+	switch (op) {
+	case 0x0c03:                            /* HCI_Reset: no sets any more */
+	case 0x203d:                            /* LE Clear Advertising Sets */
+		s->made = s->pending = 0;
+		s->params_set = -1;
+		return 0;
+	case 0x203c:                            /* LE Remove Advertising Set */
+		if (set < BT_ADV_SETS) {
+			s->made &= (uint16_t)~(1u << set);
+			s->pending &= (uint16_t)~(1u << set);
+		}
+		return 0;
+	case 0x2036:                            /* LE Set Extended Advertising Parameters: makes the set */
+		s->params_set = set < BT_ADV_SETS ? (int)set : -1;
+		return 0;
+	case 0x2035:
+		if (set >= BT_ADV_SETS || n < 4 + 7 || c[3] < 7 || (s->made & (1u << set))) {
+			return 0;
+		}
+		memcpy(s->addr[set], c + 5, 6);
+		s->pending |= (uint16_t)(1u << set);
+		s->kept++;
+		return bt_command_complete(event, room, op, 0, 0);
+	default:
+		return 0;
+	}
+}
+
+/*
+ * A packet from the controller (P, N bytes, in a buffer of ROOM): the length of what bluetoothd is to get, in P (0:
+ * nothing now). COMMAND gets a command for the controller when one is due (*COMMAND_LENGTH, else 0).
+ */
+/*
+ * The set bluetoothd never makes. Darwin's bluetoothd sets an advertising set's parameters through Apple's own vendor
+ * commands (answered here, never sent), never with 0x2036, then sends the set's data (0x2037) and enables it (0x2039):
+ * the controller has no parameters and no address for it and refuses the enable ("Invalid HCI Command Parameters",
+ * 0x12, for every AirDrop announcement). So before the first 0x2037 or 0x2039 (enable, one set) for a set not
+ * made, that command is held and the set made here: 0x2036 (legacy, non-connectable, 30-40 ms, all three channels,
+ * the random address kept for it, else the public one), then 0x2035 with that address; their answers are not
+ * bluetoothd's; then its command goes on, and its answer is its own. True: C is held and COMMAND is the first of ours.
+ */
+static inline bool
+bt_adv_addr_before(struct bt_adv_addr *s, const uint8_t *c, unsigned n, uint8_t *command, unsigned *command_length)
+{
+	uint16_t op = bt_opcode(c, n);
+	unsigned set;
+
+	*command_length = 0;
+	if (s->chain_count != 0 || n > sizeof(s->host)) {
+		return false;
+	}
+	if (op == 0x2037 && n >= 5) {
+		set = c[4];
+	} else if (op == 0x2039 && n >= 4 + 2 + 4 && c[4] == 1 && c[5] == 1) {
+		set = c[6];
+	} else {
+		return false;
+	}
+	if (set >= BT_ADV_SETS || (s->made & (1u << set))) {
+		return false;
+	}
+	bool random = (s->pending & (1u << set)) != 0;
+	static const uint8_t parameters[25] = {
+		0,                      /* the set (below) */
+		0x10, 0x00,             /* properties: legacy, not connectable, not scannable (ADV_NONCONN_IND) */
+		0x30, 0x00, 0x00,       /* primary interval min: 48 x 0.625 ms = 30 ms */
+		0x40, 0x00, 0x00,       /* max: 40 ms */
+		0x07,                   /* all three primary channels */
+		0,                      /* own address type (below) */
+		0, 0, 0, 0, 0, 0, 0,    /* peer address type and address: none */
+		0x00,                   /* no filter */
+		0x7f,                   /* no transmit power preferred */
+		0x01, 0x00, 0x01,       /* primary PHY 1M, no secondary skip, secondary PHY 1M */
+		0,                      /* SID (below) */
+		0x00,                   /* no scan request notifications */
+	};
+	uint8_t *p = s->chain[0];
+	p[0] = BT_H4_COMMAND;
+	p[1] = 0x36;
+	p[2] = 0x20;
+	p[3] = sizeof(parameters);
+	memcpy(p + 4, parameters, sizeof(parameters));
+	p[4] = (uint8_t)set;
+	p[4 + 10] = random ? 1 : 0;
+	p[4 + 23] = (uint8_t)(set & 0x0f);
+	s->chain_length[0] = 4 + sizeof(parameters);
+	s->chain_count = 1;
+	if (random) {
+		p = s->chain[1];
+		p[0] = BT_H4_COMMAND;
+		p[1] = 0x35;
+		p[2] = 0x20;
+		p[3] = 7;
+		p[4] = (uint8_t)set;
+		memcpy(p + 5, s->addr[set], 6);
+		s->chain_length[1] = 11;
+		s->chain_count = 2;
+		s->pending &= (uint16_t)~(1u << set);
+	}
+	s->made |= (uint16_t)(1u << set);
+	s->made_here++;
+	memcpy(s->host, c, n);
+	s->host_length = n;
+	s->chain_next = 1;
+	memcpy(command, s->chain[0], s->chain_length[0]);
+	*command_length = s->chain_length[0];
+	return true;
+}
+
+static inline unsigned
+bt_adv_addr_event(struct bt_adv_addr *s, uint8_t *p, unsigned n, unsigned room, uint8_t *command, unsigned *command_length)
+{
+	*command_length = 0;
+	if (n < 7 || p[0] != BT_H4_EVENT || p[1] != 0x0e || p[2] < 4) {
+		return n;
+	}
+	if (s->chain_count != 0) {
+		const uint8_t *now = s->chain[s->chain_next - 1];
+
+		if (p[4] == now[1] && p[5] == now[2]) {
+			/* the answer to one of ours: the next of ours, or bluetoothd's held command */
+			s->chain_status[s->chain_next - 1] = p[6];
+			if (s->chain_next < s->chain_count) {
+				memcpy(command, s->chain[s->chain_next], s->chain_length[s->chain_next]);
+				*command_length = s->chain_length[s->chain_next];
+				s->chain_next++;
+			} else {
+				memcpy(command, s->host, s->host_length);
+				*command_length = s->host_length;
+				s->chain_count = 0;
+				s->host_length = 0;
+			}
+			return 0;
+		}
+	}
+	if (p[4] == 0x35 && p[5] == 0x20 && s->ours_out) {
+		/* the answer to our address: not bluetoothd's; its 0x2036 answer now */
+		s->ours_out = false;
+		s->ours_status = p[6];
+		if (s->held_length == 0 || s->held_length > room) {
+			return 0;
+		}
+		memcpy(p, s->held, s->held_length);
+		n = s->held_length;
+		s->held_length = 0;
+		return n;
+	}
+	if (p[4] == 0x36 && p[5] == 0x20 && s->params_set >= 0) {
+		unsigned set = (unsigned)s->params_set;
+
+		s->params_set = -1;
+		if (p[6] != 0) {
+			return n;
+		}
+		s->made |= (uint16_t)(1u << set);
+		if (!(s->pending & (1u << set)) || s->ours_out || n > sizeof(s->held)) {
+			return n;
+		}
+		s->pending &= (uint16_t)~(1u << set);
+		memcpy(s->held, p, n);
+		s->held_length = n;
+		command[0] = BT_H4_COMMAND;
+		command[1] = 0x35;
+		command[2] = 0x20;
+		command[3] = 7;
+		command[4] = (uint8_t)set;
+		memcpy(command + 5, s->addr[set], 6);
+		*command_length = 11;
+		s->ours_out = true;
+		s->sent++;
+		return 0;
+	}
+	return n;
+}
+
 #endif /* BOARD_BT_HCI_H */

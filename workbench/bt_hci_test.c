@@ -202,6 +202,154 @@ supported_commands(void)
 	    "the reporting said only when it is answered");
 }
 
+/* a Command Complete from the controller for OP with STATUS (and DATA bytes after it), into P: its length */
+static unsigned
+controller_completes(uint8_t *p, uint16_t op, uint8_t status, unsigned data)
+{
+	memset(p, 0, 7 + data);
+	p[0] = BT_H4_EVENT;
+	p[1] = 0x0e;
+	p[2] = (uint8_t)(4 + data);
+	p[3] = 1;
+	p[4] = (uint8_t)op;
+	p[5] = (uint8_t)(op >> 8);
+	p[6] = status;
+	return 7 + data;
+}
+
+/*
+ * BT_Q_ADV_ADDR: a set's random address before the set is made is kept and answered here, and goes to the controller
+ * once the set's parameters are answered, that answer held back until the controller has taken the address; a set
+ * that is there gets its address at once; a reset, a removed set and a refused 0x2036 leave nothing behind.
+ */
+static void
+advertising_set_address(void)
+{
+	static const uint8_t address[7] = { 2, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6 };
+	static const uint8_t params[25] = { 2 };
+	struct bt_adv_addr s;
+	uint8_t c[64], p[64], out[16];
+	unsigned n, length, out_length;
+
+	bt_adv_addr_reset(&s);
+	/* set 2's address before its parameters: kept, answered done here */
+	n = command(c, 0x2035, address, sizeof(address));
+	length = bt_adv_addr_command(&s, c, n, event, sizeof(event));
+	CHECK(completes(length, 0x2035, 0), "the early address answered here (%u)", length);
+	CHECK(s.pending == 1u << 2 && memcmp(s.addr[2], address + 1, 6) == 0 && s.kept == 1, "kept for set 2");
+	/* its parameters go on; their answer is held and our address sent */
+	n = command(c, 0x2036, params, sizeof(params));
+	CHECK(bt_adv_addr_command(&s, c, n, event, sizeof(event)) == 0, "0x2036 goes to the controller");
+	n = controller_completes(p, 0x2036, 0, 1);
+	p[7] = 0xf9;                            /* (the power it chose) */
+	length = bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length);
+	CHECK(length == 0, "the 0x2036 answer held back (%u)", length);
+	CHECK(out_length == 11 && out[0] == BT_H4_COMMAND && out[1] == 0x35 && out[2] == 0x20 && out[3] == 7 && out[4] == 2 &&
+	    memcmp(out + 5, address + 1, 6) == 0, "our 0x2035 for set 2 (%u bytes)", out_length);
+	CHECK(s.made == 1u << 2 && s.pending == 0 && s.ours_out && s.sent == 1, "set 2 made, the address out");
+	/* the controller takes it: bluetoothd gets the held 0x2036 answer, not ours */
+	n = controller_completes(p, 0x2035, 0, 0);
+	length = bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length);
+	CHECK(length == 8 && p[4] == 0x36 && p[5] == 0x20 && p[6] == 0 && p[7] == 0xf9 && out_length == 0 && !s.ours_out &&
+	    s.ours_status == 0, "the held answer handed on in place of ours (%u)", length);
+	/* the set is there now: its next address goes straight to the controller, and its answer to bluetoothd */
+	n = command(c, 0x2035, address, sizeof(address));
+	CHECK(bt_adv_addr_command(&s, c, n, event, sizeof(event)) == 0, "an address for a made set goes on");
+	n = controller_completes(p, 0x2035, 0, 0);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == n && out_length == 0, "and its answer is bluetoothd's");
+	/* removed: an address for it is kept again */
+	n = command(c, 0x203c, address, 1);
+	(void)bt_adv_addr_command(&s, c, n, event, sizeof(event));
+	CHECK(s.made == 0, "set 2 removed");
+	n = command(c, 0x2035, address, sizeof(address));
+	CHECK(completes(bt_adv_addr_command(&s, c, n, event, sizeof(event)), 0x2035, 0), "kept again after the removal");
+	/* a refused 0x2036: handed on as it is, the address still waits */
+	n = command(c, 0x2036, params, sizeof(params));
+	(void)bt_adv_addr_command(&s, c, n, event, sizeof(event));
+	n = controller_completes(p, 0x2036, 0x12, 1);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == n && out_length == 0 && s.pending == 1u << 2 && s.made == 0,
+	    "a refused 0x2036 handed on, nothing sent");
+	/* a reset forgets it all */
+	n = command(c, 0x0c03, NULL, 0);
+	(void)bt_adv_addr_command(&s, c, n, event, sizeof(event));
+	CHECK(s.pending == 0 && s.made == 0 && s.params_set == -1, "the reset forgets the sets");
+	/* other events and short ones untouched; an out-of-range set goes on */
+	n = controller_completes(p, 0x0c03, 0, 0);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == n && out_length == 0, "another answer untouched");
+	CHECK(bt_adv_addr_event(&s, p, 3, sizeof(p), out, &out_length) == 3, "a short packet untouched");
+	{
+		uint8_t far[7] = { 16, 1, 2, 3, 4, 5, 6 };
+
+		n = command(c, 0x2035, far, sizeof(far));
+		CHECK(bt_adv_addr_command(&s, c, n, event, sizeof(event)) == 0, "set 16 is not one kept here");
+		n = command(c, 0x2035, address, 3);
+		CHECK(bt_adv_addr_command(&s, c, n, event, sizeof(event)) == 0, "a short 0x2035 goes on");
+	}
+}
+
+/*
+ * A set bluetoothd never makes with 0x2036: its first 0x2037 is held, the set made here (0x2036, then the kept address),
+ * their answers swallowed, then bluetoothd's 0x2037 goes on; a made set's commands and other sets' enables go straight
+ * on; an enable of an unmade set is held the same way, with no address kept: public, no 0x2035.
+ */
+static void
+advertising_set_made_here(void)
+{
+	static const uint8_t address[7] = { 1, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xcf };
+	uint8_t data[4 + 27] = { 1, 3, 1, 27, 2, 1, 6 };
+	struct bt_adv_addr s;
+	uint8_t c[300], p[64], out[300];
+	unsigned n, out_length;
+
+	bt_adv_addr_reset(&s);
+	n = command(c, 0x2035, address, sizeof(address));
+	CHECK(completes(bt_adv_addr_command(&s, c, n, event, sizeof(event)), 0x2035, 0), "address kept for set 1");
+	n = command(c, 0x2037, data, sizeof(data));
+	CHECK(bt_adv_addr_command(&s, c, n, event, sizeof(event)) == 0, "0x2037 not answered here");
+	CHECK(bt_adv_addr_before(&s, c, n, out, &out_length), "0x2037 for unmade set 1 held");
+	CHECK(out_length == 29 && out[1] == 0x36 && out[2] == 0x20 && out[3] == 25 && out[4] == 1 && out[5] == 0x10 &&
+	    out[4 + 10] == 1 && out[4 + 9] == 0x07, "our 0x2036: set 1, legacy, random address, 3 channels (%u)", out_length);
+	CHECK(s.made == 1u << 1 && s.pending == 0, "set 1 counted as made, its address in the chain");
+	/* a second command while the chain is out is not held again */
+	CHECK(!bt_adv_addr_before(&s, c, n, out, &out_length), "one chain at a time");
+	/* 0x2036 answered: our 0x2035 next, nothing for bluetoothd */
+	n = controller_completes(p, 0x2036, 0, 1);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == 0, "0x2036 answer swallowed");
+	CHECK(out_length == 11 && out[1] == 0x35 && out[4] == 1 && memcmp(out + 5, address + 1, 6) == 0, "then our 0x2035");
+	/* an unrelated answer in between goes to bluetoothd */
+	n = controller_completes(p, 0x0c14, 0, 0);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == n && out_length == 0, "another answer handed on");
+	/* 0x2035 answered: bluetoothd's held 0x2037 goes on, whole */
+	n = controller_completes(p, 0x2035, 0, 0);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == 0, "0x2035 answer swallowed");
+	CHECK(out_length == 4 + sizeof(data) && out[1] == 0x37 && out[2] == 0x20 && memcmp(out + 4, data, sizeof(data)) == 0,
+	    "bluetoothd's 0x2037 sent (%u)", out_length);
+	CHECK(s.chain_count == 0 && s.chain_status[0] == 0 && s.chain_status[1] == 0 && s.made_here == 1, "chain done");
+	/* its answer is bluetoothd's */
+	n = controller_completes(p, 0x2037, 0, 0);
+	CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == n && out_length == 0, "0x2037 answer handed on");
+	/* set 1 is made now: its enable goes straight on */
+	{
+		uint8_t enable[6] = { 1, 1, 1, 0, 0, 0 };
+
+		n = command(c, 0x2039, enable, sizeof(enable));
+		CHECK(!bt_adv_addr_before(&s, c, n, out, &out_length), "enable of a made set goes on");
+		/* set 3, unmade, no address: held, public address, one command of ours */
+		enable[2] = 3;
+		n = command(c, 0x2039, enable, sizeof(enable));
+		CHECK(bt_adv_addr_before(&s, c, n, out, &out_length) && out[4] == 3 && out[4 + 10] == 0 && s.chain_count == 1,
+		    "enable of unmade set 3 held, public address");
+		n = controller_completes(p, 0x2036, 0x12, 1);
+		CHECK(bt_adv_addr_event(&s, p, n, sizeof(p), out, &out_length) == 0 && out_length == 4 + 6 && out[1] == 0x39 &&
+		    s.chain_status[0] == 0x12, "a refused 0x2036: bluetoothd's enable goes on anyway (%u)", out_length);
+		/* a disable is never held */
+		enable[0] = 0;
+		enable[2] = 4;
+		n = command(c, 0x2039, enable, sizeof(enable));
+		CHECK(!bt_adv_addr_before(&s, c, n, out, &out_length), "a disable goes on");
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -209,6 +357,7 @@ main(int argc, char **argv)
 		{ "lengths", lengths }, { "from_host", from_host }, { "to_the_controller", to_the_controller }, { "erroneous_data_reporting", erroneous_data_reporting },
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
 		{ "supported_commands", supported_commands }, { "qualcomm_le", qualcomm_le },
+		{ "advertising_set_address", advertising_set_address }, { "advertising_set_made_here", advertising_set_made_here },
 	};
 
 	if (argc < 2) {

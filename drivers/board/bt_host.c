@@ -860,6 +860,66 @@ check_now(void)
 
 static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300];
 
+/* BT_Q_ADV_ADDR (board/bt_hci.h): advertising sets' addresses kept until their sets are there; on with awdl=1 */
+static struct bt_adv_addr adv_addr = { .params_set = -1 };
+static uint8_t adv_command[4 + 255];
+static uint64_t adv_out_at;
+static unsigned said_le;
+
+/* LE advertising and scanning, the first 60 commands and refusals however many came before: what AirDrop needs of them */
+static void
+say_le(const uint8_t *p, unsigned n, const char *how)
+{
+	uint16_t op = bt_opcode(p, n);
+
+	if (said_le >= 60 || !((op >= 0x2035 && op <= 0x203d) || op == 0x2041 || op == 0x2042 || op == 0x2005 || op == 0x2006 ||
+	    op == 0x2008 || op == 0x200a || op == 0x200b || op == 0x200c)) {
+		return;
+	}
+	said_le++;
+	say("bt: LE: 0x%04x, set/first %u, %u bytes (%02x %02x %02x %02x): %s\n", op, n > 4 ? p[4] : 0, n > 3 ? p[3] : 0,
+	    n > 5 ? p[5] : 0, n > 6 ? p[6] : 0, n > 7 ? p[7] : 0, n > 8 ? p[8] : 0, how);
+}
+
+/*
+ * Broadcom's and Apple's vendor commands (answered here, never sent: BT_Q_VENDOR), each command and sub-command the
+ * first time, 64 of them, with its count so far each 64th time: which of them stand for scanning and advertising
+ * (an LE scan has never been switched on here -- 0x2041 over and over, no 0x2042 -- so bluetoothd may be scanning
+ * through one of these). Only with awdl=1.
+ */
+static struct { uint16_t op; uint8_t sub; unsigned count; } vendor_seen[64];
+static unsigned vendor_kinds;
+
+static void
+say_vendor(const uint8_t *p, unsigned n)
+{
+	uint16_t op = bt_opcode(p, n);
+	uint8_t sub = n > 4 ? p[4] : 0;
+	unsigned i;
+
+	if ((op >> 10) != 0x3f || !(quirks & BT_Q_ADV_ADDR)) {
+		return;
+	}
+	for (i = 0; i < vendor_kinds; i++) {
+		if (vendor_seen[i].op == op && vendor_seen[i].sub == sub) {
+			if (++vendor_seen[i].count % 64 == 0) {
+				say("bt: vendor: 0x%04x sub 0x%02x: %u times\n", op, sub, vendor_seen[i].count);
+			}
+			return;
+		}
+	}
+	if (vendor_kinds >= 64) {
+		return;
+	}
+	vendor_seen[vendor_kinds].op = op;
+	vendor_seen[vendor_kinds].sub = sub;
+	vendor_seen[vendor_kinds].count = 1;
+	vendor_kinds++;
+	say("bt: vendor: 0x%04x sub 0x%02x, %u bytes (%02x %02x %02x %02x %02x %02x %02x %02x): first time\n", op, sub,
+	    n > 3 ? p[3] : 0, n > 5 ? p[5] : 0, n > 6 ? p[6] : 0, n > 7 ? p[7] : 0, n > 8 ? p[8] : 0, n > 9 ? p[9] : 0,
+	    n > 10 ? p[10] : 0, n > 11 ? p[11] : 0, n > 12 ? p[12] : 0);
+}
+
 /*
  * The controller does not take what it is sent any more (its driver gave up: a packet went out in part): bluetoothd is told of a
  * hardware error, and the service goes, so that its next start finds no controller (and is the stand-in of
@@ -933,6 +993,29 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			busy = true;
+			if ((quirks & BT_Q_ADV_ADDR) &&
+			    (length = (int)bt_adv_addr_command(&adv_addr, to_controller, (unsigned)n, answer, sizeof(answer))) > 0) {
+				answered_here++;
+				say_le(to_controller, (unsigned)n, "the address kept until its set is made");
+				deliver(answer, (unsigned)length);
+				continue;
+			}
+			if (quirks & BT_Q_ADV_ADDR) {
+				unsigned command_length;
+
+				if (bt_adv_addr_before(&adv_addr, to_controller, (unsigned)n, adv_command, &command_length)) {
+					say_le(to_controller, (unsigned)n, "held: its set made here first (0x2036, then its address)");
+					adv_out_at = mach_absolute_time();
+					if (controller->send(adv_command, command_length) == 0) {
+						sent++;
+					} else {
+						controller_lost();
+					}
+					continue;
+				}
+			}
+			say_le(to_controller, (unsigned)n, "to the controller");
+			say_vendor(to_controller, (unsigned)n);
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
 				say_command(to_controller, (unsigned)n, true);
@@ -959,8 +1042,63 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			received++;
 			say_refusal(from_controller, (unsigned)length);
 			check_in(from_controller, (unsigned)length);
+			if (quirks & BT_Q_ADV_ADDR) {
+				unsigned command_length;
+				bool was_out = adv_addr.ours_out, was_chain = adv_addr.chain_count != 0;
+
+				length = (int)bt_adv_addr_event(&adv_addr, from_controller, (unsigned)length, sizeof(from_controller),
+				    adv_command, &command_length);
+				if (was_chain && adv_addr.chain_count == 0 && said_le < 60) {
+					said_le++;
+					say("bt: LE: set made here: 0x2036 status %#x, address status %#x (%u made here); bluetoothd's 0x%04x goes on\n",
+					    adv_addr.chain_status[0], adv_addr.chain_status[1], adv_addr.made_here, bt_opcode(adv_command,
+					    command_length));
+				}
+				if (was_out && !adv_addr.ours_out && said_le < 60) {
+					said_le++;
+					say("bt: LE: the kept address given to its set: status %#x (%u kept, %u given)\n", adv_addr.ours_status,
+					    adv_addr.kept, adv_addr.sent);
+				}
+				if (command_length != 0) {
+					adv_out_at = mach_absolute_time();
+					if (controller->send(adv_command, command_length) == 0) {
+						sent++;
+					} else {
+						controller_lost();
+					}
+				}
+				if (length == 0) {
+					continue;
+				}
+			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
+			}
+		}
+		/* ours unanswered for a second while bluetoothd's command is held: it goes on all the same */
+		if (adv_addr.chain_count != 0) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - adv_out_at, &ns);
+			if (ns > NSEC_PER_SEC) {
+				say("bt: LE: the set made here was never answered: bluetoothd's command goes on all the same\n");
+				adv_addr.chain_count = 0;
+				if (controller->send(adv_addr.host, adv_addr.host_length) == 0) {
+					sent++;
+				}
+				adv_addr.host_length = 0;
+			}
+		}
+		/* our address unanswered for a second: bluetoothd gets its 0x2036 answer all the same, not a stalled controller */
+		if (adv_addr.ours_out && adv_addr.held_length != 0) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - adv_out_at, &ns);
+			if (ns > NSEC_PER_SEC) {
+				adv_addr.ours_out = false;
+				say("bt: LE: the kept address was never answered: bluetoothd told its set is made all the same\n");
+				deliver(adv_addr.held, adv_addr.held_length);
+				adv_addr.held_length = 0;
 			}
 		}
 		check_now();
@@ -993,6 +1131,14 @@ board_bt_start(const struct board_bt_controller *given)
 		return EBUSY;
 	}
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
+	{
+		uint32_t awdl = 0;
+
+		if (PE_parse_boot_argn("awdl", &awdl, sizeof(awdl)) && awdl != 0) {
+			quirks |= BT_Q_ADV_ADDR;        /* (AirDrop's announcements: board/bt_hci.h) */
+		}
+	}
+	bt_adv_addr_reset(&adv_addr);
 	if ((error = nodes_make()) != 0) {
 		return error;
 	}
