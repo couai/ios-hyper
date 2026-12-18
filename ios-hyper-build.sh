@@ -166,8 +166,16 @@ step_loader() {
 
 step_boot() {
 	[ -n "${SEED:-}" ] || step_identity > /dev/null
-	local line="loader_return_after=0 sb_delay=8 bootcpu=1 cpus=7 torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
-	line="$line ufs=2 ufs_write=1 untethered=1 spk_gain=20 ${BOOT_ARGS_EXTRA:-}"
+	# CORES=8: the kernel has core 0 too and the storage to itself (c8=12; the loader reads ufs_native=1). Nothing resets
+	# a hang then (hold Power for 15 s), and there is no live log over USB: 7 cores, the loader on core 0, unless asked
+	local cores="bootcpu=1 cpus=7" storage=""
+	case "${CORES:-7}" in
+	7) ;;
+	8) cores="cpus=8" storage=" ufs_native=1 c8=12" ;;
+	*) die "CORES=${CORES}: 7 or 8" ;;
+	esac
+	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
+	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
 	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/popsicle.dtb" \
 		--payload "$B/payload.bin" -o "$B/base.img"

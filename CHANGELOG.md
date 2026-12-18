@@ -8,6 +8,14 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
+- **All eight cores on the Xiaomi 17 Pro Max.** The loader kept core 0 to serve the storage; now the kernel's own UFS
+  driver can do all of it: it reads and writes on a UFSHCI 4.0 controller (`ufs_native=1`, `c8=BITS`), and with
+  `cpus=8` and no `bootcpu=` core 0 is iOS's too. Writes go only into the blocks of iOS's data, through windows made from
+  the DSU image's own extents, and each is flushed, read back and compared. Built with `CORES=8`; seven cores stay the
+  default, since with eight nothing resets a kernel that hangs (hold Power for 15 seconds) and the loader gives no live
+  log over USB. `c8=16` keeps the log in the boot menu's partition instead. Every mode before it can be run by itself:
+  `c8=2` reads natively and checks the loader's writes, `c8=4` writes natively, `c8=12` takes the storage for the run with
+  the loader still watching. Run on one phone, a few minutes a mode, no error in any. ([boot-args.md](Documentation/boot-args.md))
 - **The way from nothing to a package, walked with a made-up phone, and what it tripped on put right.** One page has
   the whole layout of a phone's repository: every file and directory, who writes it and whether it is committed
   ([porting.md](Documentation/porting.md), "Or keep it in a repository of your own"). Bringing a package in from the
