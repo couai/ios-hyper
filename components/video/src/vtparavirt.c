@@ -1265,16 +1265,65 @@ take_over(void)
 	}
 	return done;
 }
-/* called from videodec.c's constructor */
+/*
+ * VideoToolbox asks the bridge once per process (VTParavirtualizationIsRunningInGuest: dispatch_once, the answer kept). If
+ * it asked before the four were taken over, its "no" stands: then its once-flag is cleared and it asks again -- only where
+ * its code is the 24A437 code read for this (adrp/ldr of the flag, cmn #1, b.ne, adrp/ldr of the answer, cmp, cset), the
+ * flag's and the answer's addresses decoded from those instructions.
+ */
+static const uint32_t guest_check_code[8] = {
+	0xb02c0788, 0xf943d108, 0xb100051f, 0x540000c1, 0xb02c0788, 0xb9477508, 0x7100011f, 0x1a9f17e0,
+};
+
+static uintptr_t
+adrp_page(uintptr_t pc, uint32_t w)
+{
+	int64_t imm = (int64_t)((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3));
+
+	if (imm & (1 << 20)) {
+		imm -= 1 << 21;
+	}
+	return (pc & ~(uintptr_t)0xfff) + (uintptr_t)(imm << 12);
+}
+
+static bool
+clear_guest_check(const void *function)
+{
+	const uint32_t *code = function;
+
+	if (memcmp(code, guest_check_code, sizeof(guest_check_code)) != 0) {
+		vtpv_say("paravirtual decoders: VideoToolbox's guest check is not the code expected: left alone");
+		return false;
+	}
+	uintptr_t pc = (uintptr_t)code;
+	volatile long *once = (volatile long *)(adrp_page(pc, code[0]) + ((code[1] >> 10) & 0xfff) * 8);
+	volatile int32_t *answer = (volatile int32_t *)(adrp_page(pc + 16, code[4]) + ((code[5] >> 10) & 0xfff) * 4);
+
+	if (*once != -1) {
+		return false;   /* never asked: nothing to clear */
+	}
+	vtpv_say("paravirtual decoders: VideoToolbox had asked already (answer %d): asking again", (int)*answer);
+	*once = 0;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return true;
+}
+
+/* called from videodec.c's constructor, before its decoders are registered */
 void
 vtpv_start(void)
 {
-	/* whether VideoToolbox runs them: asks the bridge now if it has not yet (once per process, VideoToolbox's dispatch_once) */
 	bool asked = vtpv_asked;
 	int patched = asked ? 0 : take_over();
-	bool (*in_guest)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "VTParavirtualizationIsRunningInGuest");
+	void *check = dlsym(RTLD_DEFAULT, "VTParavirtualizationIsRunningInGuest");
+	bool (*in_guest)(void) = (bool (*)(void))check;
 	int yes = in_guest != NULL ? in_guest() : -1;
+	bool again = false;
 
-	vtpv_say("paravirtual decoders: %d of 4 patched; VideoToolbox in guest %d (asked %s)", patched, yes,
-	    asked ? "before" : vtpv_asked ? "now" : "never");
+	if (yes == 0 && !vtpv_asked && patched == 4 && access("/private/var/tmp/vtpv-off", F_OK) != 0 &&
+	    clear_guest_check(ptrauth_strip(check, ptrauth_key_function_pointer))) {
+		again = true;
+		yes = in_guest();
+	}
+	vtpv_say("paravirtual decoders: %d of 4 patched; VideoToolbox in guest %d (asked %s%s)", patched, yes,
+	    asked ? "before" : vtpv_asked ? "now" : "never", again ? ", second time" : "");
 }

@@ -680,9 +680,10 @@ start(void)
 		return;
 	}
 	av_log_set_callback(ffmpeg_log);
+	/* (first: VideoToolbox asks for the paravirtual host once, and registering a decoder can be what makes it ask) */
+	vtpv_start();
 	OSStatus h264 = VTRegisterVideoDecoder(kCMVideoCodecType_H264, create);
 	OSStatus hevc = VTRegisterVideoDecoder(kCMVideoCodecType_HEVC, create);
 
 	say("registered avc1 %d, hvc1 %d", (int)h264, (int)hevc);
-	vtpv_start();
 }
