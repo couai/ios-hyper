@@ -200,6 +200,17 @@ if ! outdated ramfs_flash_test; then
 	fi
 fi
 
+# AirDrop's Wi-Fi link (drivers/board/awdl_*.c): two engines on one channel, each hearing what the other sends
+if ! outdated awdl_engine_test; then
+	echo "== awdl_engine_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=c11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$SRC/board" "$HERE/awdl_engine_test.c" \
+	    "$SRC"/board/awdl_{core,data,radio,schedule,services,tx,wire}.c -o "$WORK/awdl_engine_test"; then
+		timeout 300 "$WORK/awdl_engine_test" | tail -1 || failed=1
+	else
+		failed=1
+	fi
+fi
+
 # plain C without the fake kernel, a scenario a process, on the host under the sanitizers and under qemu-aarch64 as the
 # drivers' tests are, with the maths library: the cameras' picture processor of Darwin's capture device
 # (components/camera/src/camera_isp.c) as libhakios-media builds it, and the WPA2 handshake of the Wi-Fi driver's object

@@ -1,10 +1,13 @@
 Valid-License-Identifier: BSD-2-Clause-Patent
 SPDX-URL: https://spdx.org/licenses/BSD-2-Clause-Patent.html
 Usage-Guide:
-  The licence of the kernel patches taken from UniXNU (NOTICE.md says which), and of the files that say so.
+  The licence of the kernel patches taken from UniXNU and of AirDrop's link taken from OneiOS (NOTICE.md says which), and of
+  the files that say so.
 License-Text:
 
 Copyright (c) 2026, UniXNU contributors. All rights reserved.
+Copyright (c) 2026 akshaynexus and OneiOS contributors (drivers/board/awdl*, drivers/iokit/BoardAWDL.cpp)
+Copyright (C) 2026 Bruno St John (the same files, from ios-on-switch-lmao)
 
 SPDX-License-Identifier: BSD-2-Clause-Patent
 
