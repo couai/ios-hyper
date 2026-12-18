@@ -17,6 +17,13 @@ struct ufshc_loader {
 	volatile uint32_t *list_in;             /* this kernel's: its list is in */
 	uint32_t *switched_in, *switched_out;
 	volatile uint32_t *cnr_at_switch;       /* this kernel's: UTRLCNR when its list went in */
+	int (*nudge)(void);                     /* (core8) one plain read asked of the loader's mailbox; NULL: none */
+};
+
+/* (core8 stage 2) a window writes may go to: blocks [first, first + blocks) of 4096 bytes of logical unit lun */
+struct ufshc_window {
+	uint8_t lun;
+	uint64_t first, blocks;
 };
 
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
@@ -28,5 +35,13 @@ bool ufshc_list_in(void);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
+/* (core8 stage 2) writes: windows set once, writes turned on, then WRITE(10)+FUA and SYNCHRONIZE CACHE inside them only */
+int ufshc_windows_set(const struct ufshc_window *w, uint32_t n);
+const char *ufshc_windows_check(struct ufshc_window *w, uint32_t n);
+void ufshc_writes_enable(bool on);
+int ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks);
+int ufshc_sync(uint8_t lun);
+int ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks);
+void ufshc_own(bool on);
 
 #endif

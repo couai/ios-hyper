@@ -112,10 +112,166 @@ static volatile bool list_in;                  /* this kernel's own transfer lis
 static unsigned flushes;
 
 /* A write the port may make: into darwin, from the block past what the build puts there, inside the partition. */
+static uint32_t dsu_write_part = ~0u;           /* (core8 stage 2) the DSU image, when it is darwin and takes writes */
 static bool
 allowed(uint32_t part, uint64_t lba, uint64_t count)
 {
+	if (part == dsu_write_part) {
+		return lba >= page->write_first && count <= page->part[part].blocks && lba <= page->part[part].blocks - count;
+	}
 	return part == DARWIN && lba >= WRITE_FIRST && count <= DARWIN_BLOCKS && lba <= DARWIN_BLOCKS - count;
+}
+
+/*
+ * (core8) A phone whose system image is a DSU image (popsicle): three more entries in the loader's table -- metadata, with
+ * Android's lp_metadata in it, userdata, and the image itself, whose blocks are where its extents in userdata put them.
+ * Only the dsu_ scenarios list them (page->parts); the loader's answers for the image go through the same extents.
+ */
+enum { METADATA = PARTS, USERDATA, DSU_IMAGE, PARTS_DSU };
+#define USERDATA_ON_ITS_UNIT    0x2000000ull    /* where userdata begins on its unit, in bytes */
+#define USERDATA_BLOCKS         (1ull << 20)    /* 4 GiB (made up: nothing of it is kept but what is written) */
+#define META_BLOCKS             64
+static uint8_t meta_image[META_BLOCKS * 4096];
+static struct { uint64_t sector, count; } dsu_model[8] = {
+	{ 409600, 8192 }, { 8, 2048 }, { 200000, 16 }, { 300000, 4096 },   /* 4 MiB, 1 MiB, 8 KiB, 2 MiB: out of order on purpose */
+};
+static unsigned dsu_model_n = 4;
+static uint64_t
+dsu_model_bytes(void)
+{
+	uint64_t total = 0;
+
+	for (unsigned x = 0; x < dsu_model_n; x++) {
+		total += dsu_model[x].count * 512;
+	}
+	return total;
+}
+
+/* byte `at` of the image: the userdata byte its extent puts there */
+static uint8_t
+dsu_byte(uint64_t at)
+{
+	for (unsigned x = 0; x < dsu_model_n; x++) {
+		if (at < dsu_model[x].count * 512) {
+			return made_up(USERDATA, dsu_model[x].sector * 512 + at);
+		}
+		at -= dsu_model[x].count * 512;
+	}
+	return 0xee;                            /* (past the image) */
+}
+
+/*
+ * (core8 stage 2) The unit userdata is on, as both ways see it -- the loader's (its writes into the DSU image go through
+ * the extents, as the loader's dsu_write does) and this kernel's own (ufshc_read/ufshc_write below): blocks written are
+ * kept by their place on the unit; the rest is made up (userdata), the metadata image, a GPT (own), or zero (boot_b).
+ */
+#define OVER            8192
+static struct over { uint64_t block; uint8_t data[4096]; } *over;
+static unsigned over_n;
+static volatile bool loader_writes_wrong, native_writes_wrong;
+static bool s2_model;                           /* (core8 stage 2) the unit's GPT, metadata, userdata, boot_b: one model both ways */
+static uint8_t gpt_image[8 * 4096];            /* blocks 0..7 of the unit, for ufs_own=1: its GPT */
+#define META_ON_ITS_UNIT        (1000ull * 4096)
+#define BOOTB_FIRST             1100000ull     /* boot_b's first block on the unit (past userdata) */
+#define BOOTB_BLOCKS            24576ull       /* 96 MiB */
+
+static struct over *
+over_find(uint64_t block)
+{
+	for (unsigned i = over_n; i-- > 0;) {
+		if (over[i].block == block) {
+			return &over[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+over_put(uint64_t block, const uint8_t *d, bool wrong)
+{
+	struct over *o = over_find(block);
+
+	if (over == NULL) {
+		over = calloc(OVER, sizeof(*over));
+	}
+	if (o == NULL) {
+		if (over_n == OVER) {
+			fprintf(stderr, "MODEL: more blocks written than kept\n");
+			return;
+		}
+		o = &over[over_n++];
+		o->block = block;
+	}
+	memcpy(o->data, d, 4096);
+	if (wrong) {
+		o->data[123] ^= 0x40;
+	}
+}
+
+/* bytes [off, off + len) of the unit: false if that is not a place the model has */
+static bool
+unit_read(uint64_t off, uint8_t *dst, uint64_t len)
+{
+	for (uint64_t i = 0; i < len;) {
+		uint64_t at = off + i, block = at / 4096, in = at % 4096, n = 4096 - in < len - i ? 4096 - in : len - i;
+		const struct over *o = over_find(block);
+
+		if (o != NULL) {
+			memcpy(dst + i, o->data + in, n);
+		} else if (at + n <= sizeof(gpt_image)) {
+			memcpy(dst + i, gpt_image + at, n);
+		} else if (at >= META_ON_ITS_UNIT && at + n <= META_ON_ITS_UNIT + sizeof(meta_image)) {
+			memcpy(dst + i, meta_image + (at - META_ON_ITS_UNIT), n);
+		} else if (at >= USERDATA_ON_ITS_UNIT && at + n <= USERDATA_ON_ITS_UNIT + USERDATA_BLOCKS * 4096) {
+			for (uint64_t b = 0; b < n; b++) {
+				dst[i + b] = made_up(USERDATA, at - USERDATA_ON_ITS_UNIT + b);
+			}
+		} else if (at >= BOOTB_FIRST * 4096 && at + n <= (BOOTB_FIRST + BOOTB_BLOCKS) * 4096) {
+			memset(dst + i, 0, n);
+		} else {
+			return false;
+		}
+		i += n;
+	}
+	return true;
+}
+
+/* byte `at` of the DSU image: where on the unit its extent puts it (~0: past the image) */
+static uint64_t
+image_to_unit(uint64_t at)
+{
+	for (unsigned x = 0; x < dsu_model_n; x++) {
+		if (at < dsu_model[x].count * 512) {
+			return USERDATA_ON_ITS_UNIT + dsu_model[x].sector * 512 + at;
+		}
+		at -= dsu_model[x].count * 512;
+	}
+	return ~0ull;
+}
+
+static bool
+image_read(uint64_t at, uint8_t *dst, uint64_t len)
+{
+	for (uint64_t i = 0; i < len; i += 4096) {
+		uint64_t u = image_to_unit(at + i);
+
+		if (u == ~0ull || u % 4096 != 0 || !unit_read(u, dst + i, 4096)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint8_t
+model_byte(uint32_t part, uint64_t offset)
+{
+	if (part == METADATA) {
+		return offset < sizeof(meta_image) ? meta_image[offset] : 0;
+	}
+	if (part == DSU_IMAGE) {
+		return dsu_byte(offset);
+	}
+	return made_up(part, offset);
 }
 
 static void
@@ -132,7 +288,7 @@ serve(void)
 	}
 	asked_n++;
 	page->answer.status = 0;
-	if (part >= PARTS || count == 0 || count > BUFFER / page->part[part].block_size) {
+	if (part >= page->parts || count == 0 || count > BUFFER / page->part[part].block_size) {
 		too_long++;
 		page->answer.status = (int64_t)0x8000000000000002ull;   /* (EFI_INVALID_PARAMETER) */
 		return;
@@ -150,6 +306,26 @@ serve(void)
 		page->answer.status = answer_status;
 		return;
 	}
+	if (s2_model && (page->part[part].flags & BLOCK_PART_UNIT) && op == BLOCK_OP_READ) {
+		/* (core8 stage 2) the whole unit, as this kernel's own driver reads it too */
+		if (!unit_read(lba * size, buffer, count * size)) {
+			page->answer.status = (int64_t)0x8000000000000002ull;
+		}
+		return;
+	}
+	if (part == dsu_write_part) {
+		/* (core8 stage 2) the image as the loader has it: through the extents, onto the unit both ways see */
+		for (uint64_t i = 0; i < count; i++) {
+			uint64_t u = image_to_unit((lba + i) * 4096);
+
+			if (op == BLOCK_OP_WRITE) {
+				over_put(u / 4096, buffer + i * 4096, loader_writes_wrong);
+			} else if (!unit_read(u, buffer + i * 4096, 4096)) {
+				page->answer.status = (int64_t)0x8000000000000002ull;
+			}
+		}
+		return;
+	}
 	for (uint64_t i = 0; i < count; i++) {
 		if (op == BLOCK_OP_WRITE) {
 			if (kept_n < KEPT) {
@@ -162,7 +338,7 @@ serve(void)
 			memcpy(buffer + i * size, written(part, lba + i), size);
 		} else {
 			for (uint64_t b = 0; b < size; b++) {
-				buffer[i * size + b] = made_up(part, (lba + i) * size + b);
+				buffer[i * size + b] = model_byte(part, (lba + i) * size + b);
 			}
 		}
 	}
@@ -201,7 +377,11 @@ FlushPoC_DcacheRegion(vm_offset_t va __unused, size_t length __unused)
 		then();
 	}
 }
-void loader_return(void) {}
+static unsigned loader_returns;
+void loader_return(void) { loader_returns++; }
+/* (core8) what ufs.c calls now that the test had no stand-in for (mpss.c's TrustZone lock, ramfs_flash.h's commit) */
+void hakios_scm_serialize(bool enter __unused) {}
+void hakios_ramfs_flash_commit(const char *why __unused) {}
 
 /*
  * this kernel's own driver of the controller (board/ufshc.c) is not part of this: it is there, and not used -- but by
@@ -210,13 +390,107 @@ void loader_return(void) {}
  */
 static unsigned switched_out, switched_in, native_reads;
 static int native_error = EIO, switch_in_error = EIO;
-bool ufshc_probe(const struct ufshc_loader *loader __unused, bool only __unused) { return false; }
-bool ufshc_available(void) { return false; }
+static bool probe_ok;                           /* (core8 stage 2) the stand-in's probe takes the controller */
+static bool nudge_given;
+bool ufshc_probe(const struct ufshc_loader *loader, bool only __unused) { nudge_given = loader->nudge != NULL; return probe_ok; }
+bool ufshc_available(void) { return probe_ok; }
 void ufshc_set_luns(uint32_t mask __unused) {}
 static void (*while_switching_in)(void);       /* (what happens elsewhere while the list goes in, with the mailbox held) */
-int ufshc_switch_in(bool prove __unused) { switched_in++; if (while_switching_in != NULL) { while_switching_in(); } return switch_in_error; }
-int ufshc_switch_out(const char *why __unused) { switched_out++; return 0; }
+static bool own_held;
+int ufshc_switch_in(bool prove __unused) { switched_in++; if (while_switching_in != NULL) { while_switching_in(); } if (switch_in_error == 0 && probe_ok) { list_in = true; } return switch_in_error; }
+int ufshc_switch_out(const char *why __unused) { if (own_held) { return EPERM; } switched_out++; if (probe_ok) { list_in = false; } return 0; }
 bool ufshc_list_in(void) { return list_in; }
+
+/*
+ * (core8 stage 2) its writes: windows set once, writes turned on, every native write and flush noted -- and refused, as
+ * the driver does, outside the windows (board/ufshc.c's own refusals are ufs_native_write_test's; here, what ufs.c asks)
+ */
+#define NATIVE_KEPT     512
+static struct ufshc_window *win;
+static uint32_t win_n;
+static bool win_sealed, writes_on;
+static struct { uint8_t lun; uint64_t lba, blocks; } native_w[NATIVE_KEPT];
+static unsigned native_w_n, native_w_outside, native_syncs;
+static bool
+in_windows(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].lun == lun && lba >= w[i].first && blocks <= w[i].blocks && lba - w[i].first <= w[i].blocks - blocks) {
+			return true;
+		}
+	}
+	return false;
+}
+static int
+window_order(const void *a, const void *b)
+{
+	const struct ufshc_window *x = a, *y = b;
+
+	return x->lun != y->lun ? (x->lun < y->lun ? -1 : 1) : x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
+}
+const char *
+ufshc_windows_check(struct ufshc_window *w, uint32_t n)
+{
+	if (n == 0) {
+		return "none";
+	}
+	qsort(w, n, sizeof(*w), window_order);
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].blocks == 0 || (i > 0 && w[i].lun == w[i - 1].lun && w[i - 1].first + w[i - 1].blocks > w[i].first)) {
+			return "two windows overlap, or one has no blocks";
+		}
+	}
+	return NULL;
+}
+int
+ufshc_windows_set(const struct ufshc_window *w, uint32_t n)
+{
+	if (win_sealed) {
+		return EBUSY;
+	}
+	win = calloc(n, sizeof(*win));
+	memcpy(win, w, n * sizeof(*win));
+	if (ufshc_windows_check(win, n) != NULL) {
+		return EINVAL;
+	}
+	win_n = n;
+	win_sealed = true;
+	return 0;
+}
+void ufshc_writes_enable(bool on) { writes_on = on && win_sealed; }
+int
+ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	return blocks != 0 && in_windows(w, n, lun, lba, blocks) ? 0 : EPERM;
+}
+int
+ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+{
+	if (!list_in) {
+		return ENXIO;
+	}
+	if (native_w_n < NATIVE_KEPT) {
+		native_w[native_w_n].lun = lun;
+		native_w[native_w_n].lba = lba;
+		native_w[native_w_n].blocks = blocks;
+	}
+	native_w_n++;
+	if (!writes_on || !in_windows(win, win_n, lun, lba, blocks)) {
+		native_w_outside++;
+		return EPERM;
+	}
+	for (uint64_t i = 0; i < blocks; i++) {
+		over_put(lba + i, src + i * 4096, native_writes_wrong);
+	}
+	return 0;
+}
+int
+ufshc_sync(uint8_t lun __unused)
+{
+	native_syncs++;
+	return list_in && writes_on ? 0 : EPERM;
+}
+void ufshc_own(bool on) { own_held = on; }
 #define DARWIN_ON_ITS_UNIT 0x100000ull         /* (where darwin begins on its unit, as a GPT would say) */
 int
 ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
@@ -224,6 +498,13 @@ ufshc_read(uint8_t lun __unused, uint64_t offset, uint8_t *dst, uint64_t len)
 	native_reads++;
 	if (native_error != 0) {
 		return native_error;
+	}
+	if (page->parts >= PARTS_DSU) {
+		/* (core8) the dsu_ scenarios: the unit userdata is on, as the model has it; nothing else is read */
+		if (!s2_model ? offset < META_ON_ITS_UNIT || !unit_read(offset, dst, len) : !unit_read(offset, dst, len)) {
+			return EINVAL;
+		}
+		return 0;
 	}
 	for (uint64_t i = 0; i < len; i++) {
 		dst[i] = made_up(2, offset - DARWIN_ON_ITS_UNIT + i);  /* (darwin's, part 2) */
@@ -248,7 +529,7 @@ partition(uint32_t index, const char *name, uint32_t block_size, uint64_t blocks
 static void
 loader(const char *arguments)
 {
-	static char line[160];
+	static char line[400];
 	pthread_t thread;
 
 	board = "phone-video";
@@ -1065,10 +1346,675 @@ a_request_that_waits(void)
 	    sizeof(data)) && ufs_async == 0, "served at once, not queued");
 }
 
+/* ---- (core8) the DSU image through its extents (ufs_hci4=1) ---------------------------------------------------- */
+
+static void
+put32(uint8_t *p, uint32_t v)
+{
+	memcpy(p, &v, 4);
+}
+
+static void
+put64(uint8_t *p, uint64_t v)
+{
+	memcpy(p, &v, 8);
+}
+
+/* An lp_metadata as libfiemap writes one for a DSU image, at block `block` of the metadata partition: a geometry block,
+ * then the header and its tables -- "scratch" with one extent, then system_gsi with the model's */
+static void
+lp_metadata_at(unsigned block, uint32_t source_of_the_last)
+{
+	uint8_t *g = meta_image + block * 4096, *h = g + 4096, *t = h + 128;
+	uint32_t extents = 1 + dsu_model_n;
+
+	memset(g, 0, 2 * 4096);
+	put32(g, 0x616c4467u);                  /* LP_METADATA_GEOMETRY_MAGIC */
+	put32(h, 0x414c5030u);                  /* LP_METADATA_HEADER_MAGIC */
+	put32(h + 8, 128);                      /* header_size */
+	put32(h + 44, 2 * 52 + extents * 24);   /* tables_size */
+	put32(h + 80, 0), put32(h + 84, 2), put32(h + 88, 52);                  /* partitions: offset, count, entry size */
+	put32(h + 92, 2 * 52), put32(h + 96, extents), put32(h + 100, 24);       /* extents */
+	memcpy(t, "scratch", 8);
+	put32(t + 40, 0), put32(t + 44, 1);
+	memcpy(t + 52, "system_gsi", 11);
+	put32(t + 52 + 40, 1), put32(t + 52 + 44, dsu_model_n);
+	put64(t + 104, 8), put32(t + 104 + 8, 0), put64(t + 104 + 12, 520000), put32(t + 104 + 20, 0);
+	for (unsigned x = 0; x < dsu_model_n; x++) {
+		uint8_t *e = t + 104 + (1 + x) * 24;
+
+		put64(e, dsu_model[x].count);
+		put32(e + 8, 0);                /* linear */
+		put64(e + 12, dsu_model[x].sector);
+		put32(e + 20, x + 1 == dsu_model_n ? source_of_the_last : 0);
+	}
+}
+
+/* the loader's table with the three more entries, the metadata as `copies` copies of it */
+static void
+dsu_loader(unsigned copies)
+{
+	loader("");
+	memset(meta_image, 0, sizeof(meta_image));
+	for (unsigned c = 0; c < copies; c++) {
+		lp_metadata_at(3 + 20 * c, 0);
+	}
+	page->parts = PARTS_DSU;
+	partition(METADATA, "metadata", 4096, META_BLOCKS, 1000, 0);
+	partition(USERDATA, "userdata", 4096, USERDATA_BLOCKS, USERDATA_ON_ITS_UNIT / 4096, 0);
+	partition(DSU_IMAGE, "dsu", 4096, dsu_model_bytes() / 4096, 0, BLOCK_PART_DSU);
+	page->part[DSU_IMAGE].unit = 0xffff;
+	ufs_hci4 = 1;
+	hakios_ufs_init();
+}
+
+/* the image read both ways -- through the loader, through the extents -- is the same, and the model's, across every seam */
+static void
+dsu_through_its_extents(void)
+{
+	static uint8_t mine[3 << 20], theirs[3 << 20];
+	const struct { uint64_t at, len; } spans[] = {
+		{ 0, 4096 }, { 100, 5000 }, { (4u << 20) - 4096, 8192 }, { (4u << 20) - 7, 3 << 20 }, { (5u << 20) - 1, 2 },
+		{ (5u << 20) + 8191, 1 }, { (5u << 20) - 100, 8192 + 200 }, { 0, 3 << 20 }, { (7u << 20) + 8192 - 4096, 4096 },
+	};
+
+	dsu_loader(2);
+	CHECK(ufs_dsu_find(ufs_read_mailbox) && ufs_dsu_part == DSU_IMAGE && ufs_dsu_n == 4 && ufs_dsu_bytes == dsu_model_bytes(),
+	    "found: part %u, %u extents, %llu bytes: %s", ufs_dsu_part, ufs_dsu_n, (unsigned long long)ufs_dsu_bytes, log_text);
+	CHECK(logged("4 extents in userdata (2 copies of the metadata, all the same"), "said: %s", log_text);
+	CHECK(ufs_dsu_ext[1].image_at == 4u << 20 && ufs_dsu_ext[1].unit_at == USERDATA_ON_ITS_UNIT + 8 * 512 &&
+	    ufs_dsu_ext[3].len == 2u << 20, "the table");
+	CHECK(!ufs_dsu_map() && !ufs_dsu_native, "not mapped while userdata's unit is not known");
+	ufs_lun[USERDATA] = 0;                  /* (as ufs_native_map leaves it: unit 0 is LUN 0) */
+	CHECK(ufs_dsu_map() && ufs_dsu_native && ufs_lun[DSU_IMAGE] == 0, "mapped");
+	native_error = 0;                       /* (the stand-in of this kernel's driver reads from here on) */
+	for (unsigned i = 0; i < sizeof(spans) / sizeof(spans[0]); i++) {
+		bool model = true;
+
+		memset(mine, 0, spans[i].len);
+		memset(theirs, 1, spans[i].len);
+		CHECK(ufs_read_native(DSU_IMAGE, spans[i].at, mine, spans[i].len) == 0, "read through the extents: span %u", i);
+		CHECK(ufs_read_mailbox(DSU_IMAGE, spans[i].at, theirs, spans[i].len) == 0, "read through the loader: span %u", i);
+		for (uint64_t b = 0; b < spans[i].len; b++) {
+			model &= mine[b] == dsu_byte(spans[i].at + b);
+		}
+		CHECK(memcmp(mine, theirs, spans[i].len) == 0 && model, "span %u (%llu bytes from %llu): the same both ways, the model's", i,
+		    (unsigned long long)spans[i].len, (unsigned long long)spans[i].at);
+	}
+	CHECK(ufs_read_native(DSU_IMAGE, dsu_model_bytes() - 10, mine, 11) == EINVAL, "nothing past the image");
+	/* and a program's read of /dev/rufs_dsu, the driver's way on */
+	{
+		size_t done = 0;
+		unsigned before = native_reads;
+
+		ufs_native_on = true;
+		native_error = 0;
+		CHECK(fake_dev_pread("rufs_dsu", mine, 8192, AT(1023), &done) == 0 && done == 8192 && native_reads > before, "read");
+		for (uint64_t b = 0; b < 8192; b++) {
+			if (mine[b] != dsu_byte(1023 * 4096 + b)) {
+				CHECK(false, "byte %llu of the device's read", (unsigned long long)b);
+				break;
+			}
+		}
+	}
+}
+
+/* what is not taken: copies that differ, an extent off userdata or on another device, a sum other than the loader's */
+static void
+dsu_not_taken(void)
+{
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+
+	if (k == 0) {
+		dsu_loader(2);
+		dsu_model[3].count -= 8;        /* (a third copy, written later, that differs) */
+		lp_metadata_at(50, 0);
+		dsu_model[3].count += 8;
+		CHECK(!ufs_dsu_find(ufs_read_mailbox) && logged("two different copies of the metadata"), "refused: %s", log_text);
+	} else if (k == 1) {
+		dsu_model[2].sector = USERDATA_BLOCKS * 8 - 8;  /* (16 sectors from 8 before userdata's end) */
+		dsu_loader(1);
+		CHECK(!ufs_dsu_find(ufs_read_mailbox) && logged("not inside it"), "refused: %s", log_text);
+	} else if (k == 2) {
+		dsu_loader(1);
+		lp_metadata_at(3, 1);           /* (the last extent on block device 1) */
+		CHECK(!ufs_dsu_find(ufs_read_mailbox) && logged("not on userdata"), "refused: %s", log_text);
+	} else if (k == 3) {
+		dsu_loader(1);
+		page->part[DSU_IMAGE].blocks -= 1;   /* (the loader's entry a block short) */
+		CHECK(!ufs_dsu_find(ufs_read_mailbox) && logged("do not add up"), "refused: %s", log_text);
+	} else if (k == 4) {
+		dsu_loader(0);
+		CHECK(!ufs_dsu_find(ufs_read_mailbox) && logged("no lp_metadata with a system_gsi"), "refused: %s", log_text);
+	} else {
+		/* no DSU image at all: nothing to map, and nothing that must be */
+		loader("");
+		ufs_hci4 = 1;
+		hakios_ufs_init();
+		CHECK(ufs_dsu_find(ufs_read_mailbox) && ufs_dsu_part == BLOCK_MAX_PARTS && ufs_dsu_map() && !ufs_dsu_native, "nothing to do");
+	}
+	CHECK(!ufs_dsu_native, "never mapped");
+}
+
+/* ---- (core8 stage 2) writes of this kernel's own, the controller its own, the log window --------------------------- */
+
+/* osfmk/arm64/loader_return.c's live log, as ufs.c reads it */
+#define LOG_HEAD        (256u << 10)
+#define LOG_RING        (1024u << 10)
+static char live_log[LOG_HEAD + LOG_RING];
+static uint32_t live_len, live_ring_at;
+static bool live_wrapped;
+struct loader_live loader_live = {
+	.magic = 0x214556494c554e58ULL, .log = live_log, .log_len = &live_len, .log_ring_at = &live_ring_at,
+	.log_wrapped = &live_wrapped, .log_head = LOG_HEAD, .log_ring = LOG_RING,
+};
+
+static void
+live_say(const char *s)
+{
+	for (; *s != 0; s++) {
+		if (live_len < LOG_HEAD) {
+			live_log[live_len++] = *s;
+		} else {
+			live_log[LOG_HEAD + live_ring_at] = *s;
+			live_ring_at = (live_ring_at + 1) % LOG_RING;
+			live_wrapped |= live_ring_at == 0;
+			live_len = LOG_HEAD + (live_wrapped ? LOG_RING : live_ring_at);
+		}
+	}
+}
+
+enum { BOOTB = PARTS_DSU, PARTS_S2 };
+#define S2_WRITE_FIRST          262144ull       /* (the loader's own bound for darwin: at least 1 GiB in) */
+#define KLOG_BLOCK              (BOOTB_FIRST + (88ull << 20) / 4096)
+
+/* a GPT for the unit, as the loader's table has its partitions (the CRCs right, or `wrong` one) */
+static void
+gpt_make(int wrong)
+{
+	uint8_t *h = gpt_image + 4096, *e = gpt_image + 2 * 4096;
+	unsigned n = 0;
+
+	memset(gpt_image, 0, sizeof(gpt_image));
+	for (uint32_t i = 0; i < page->parts; i++) {
+		volatile struct loader_block_part *p = &page->part[i];
+
+		if ((p->flags & (BLOCK_PART_UNIT | BLOCK_PART_DSU)) != 0 || p->unit != 0) {
+			continue;
+		}
+		memset(e + n * 128, 0x11, 16);          /* (a type) */
+		put64(e + n * 128 + 32, p->start_lba + (wrong == 2 && i == SUPER ? 1 : 0));
+		put64(e + n * 128 + 40, p->start_lba + p->blocks - 1);
+		for (unsigned k = 0; k < 36 && p->name[k] != 0; k++) {
+			e[n * 128 + 56 + 2 * k] = (uint8_t)p->name[k];
+		}
+		n++;
+	}
+	memcpy(h, "EFI PART", 8);
+	put32(h + 8, 0x10000);
+	put32(h + 12, 92);
+	put64(h + 24, 1);
+	put64(h + 72, 2);
+	put32(h + 80, 16);
+	put32(h + 84, 128);
+	put32(h + 88, (uint32_t)crc32(0, e, 16 * 128));
+	put32(h + 16, (uint32_t)crc32(0, h, 92) ^ (wrong == 1 ? 1u : 0u));
+}
+
+/*
+ * The phone of popsicle as stage 2 sees it: darwin the DSU image (1 GiB of system, then the store, 13 MiB here), the loader
+ * offering it for writes from block S2_WRITE_FIRST on, the unit with a GPT, boot_b on it; this kernel's own driver taking
+ * the controller (the stand-ins) -- with ufs_native=1 ufs_hci4=1 and what `arguments` adds.
+ */
+static void
+s2_loader(const char *arguments)
+{
+	static char line[300];
+	static const struct { uint64_t sector, count; } model[] = {
+		{ 409600, 8192 }, { 8, 2048 }, { 200000, 16 }, { 3000000, 2097152 }, { 600000, 16384 },
+	};
+
+	for (unsigned x = 0; x < 5; x++) {
+		dsu_model[x].sector = model[x].sector;
+		dsu_model[x].count = model[x].count;
+	}
+	dsu_model_n = 5;
+	if (arguments[0] == '!') {
+		snprintf(line, sizeof(line), "ufs_hci4_wait=0 ufs_write=1 %s", arguments + 1);  /* (c8=: no long names) */
+	} else {
+		snprintf(line, sizeof(line), "ufs_native=1 ufs_hci4=1 ufs_hci4_wait=0 ufs_write=1 %s", arguments);
+	}
+	loader(line);
+	memset(meta_image, 0, sizeof(meta_image));
+	lp_metadata_at(3, 0);
+	page->parts = PARTS_S2;
+	partition(DARWIN, "system_a", 4096, DARWIN_BLOCKS, DARWIN_FIRST, 0);
+	partition(METADATA, "metadata", 4096, META_BLOCKS, META_ON_ITS_UNIT / 4096, 0);
+	partition(USERDATA, "userdata", 4096, USERDATA_BLOCKS, USERDATA_ON_ITS_UNIT / 4096, 0);
+	partition(DSU_IMAGE, "darwin", 4096, dsu_model_bytes() / 4096, 0, BLOCK_PART_DSU);
+	page->part[DSU_IMAGE].unit = 0xffff;
+	partition(BOOTB, "boot_b", 4096, BOOTB_BLOCKS, BOOTB_FIRST, 0);
+	partition(BOOT, "boot", 4096, 64, 2048, 0);
+	page->write_part_plus_one = DSU_IMAGE + 1;
+	page->write_first = S2_WRITE_FIRST;
+	dsu_write_part = DSU_IMAGE;
+	s2_model = true;
+	gpt_make(0);
+	probe_ok = true;
+	switch_in_error = 0;
+	native_error = 0;
+}
+
+static bool
+image_is(uint64_t at, const uint8_t *b, uint64_t len)
+{
+	static uint8_t got[64 * 4096];
+
+	return len <= sizeof(got) && image_read(at, got, len) && memcmp(got, b, len) == 0;
+}
+
+static void
+fill(uint8_t *b, uint64_t n, uint8_t seed)
+{
+	for (uint64_t i = 0; i < n; i++) {
+		b[i] = (uint8_t)(i * 29 + seed + i / 4096);
+	}
+}
+
+/* the system part of the image (blocks before write_first) is in no window: its pieces on the unit, against the plan */
+static bool
+system_in_no_window(const struct ufshc_window *w, uint32_t n)
+{
+	for (uint64_t b = 0; b < S2_WRITE_FIRST; b += 1) {
+		uint64_t u = image_to_unit(b * 4096) / 4096;
+
+		for (uint32_t i = 0; i < n; i++) {
+			if (u >= w[i].first && u < w[i].first + w[i].blocks) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/* the darwin bytes across the seam of the last two extents (8 blocks: 4 on each side) */
+#define SEAM            ((dsu_model_bytes() - 16384ull * 512) - 4 * 4096)
+
+/* ufs_nw=1: the native write a run with ufs_nwr=1 would make is worked out and said; everything goes through the loader */
+static void
+s2_dry_run(void)
+{
+	static uint8_t b[8 * 4096];
+
+	s2_loader("ufs_nw=1");
+	hakios_ufs_init();
+	CHECK(ufs_native_on && ufs_dsu_native && ufs_write_part == DSU_IMAGE && ufs_write_first == S2_WRITE_FIRST, "mapped: %s", log_text);
+	CHECK(logged("the store's windows: 2 on LUN 0, 3330 blocks"), "the plan: %s", log_text);
+	CHECK(ufs_plan_n == 2 && system_in_no_window(ufs_plan, ufs_plan_n), "the system part in none of its windows");
+	CHECK(!win_sealed && !writes_on, "no windows given to the driver: nothing natively");
+	fill(b, sizeof(b), 1);
+	CHECK(ufs_write(DSU_IMAGE, SEAM, b, sizeof(b)) == 0, "written: %s", log_text);
+	CHECK(writes_asked >= 1 && native_w_n == 0, "through the loader, nothing natively: %u, %u", writes_asked, native_w_n);
+	CHECK(ufs_nw_planned == 1 && ufs_nw_pieces == 2 && ufs_nw_refused == 0, "planned: %llu, %llu pieces, %llu refused",
+	    (unsigned long long)ufs_nw_planned, (unsigned long long)ufs_nw_pieces, (unsigned long long)ufs_nw_refused);
+	CHECK(logged("would be written natively (WRITE(10) FUA, then SYNCHRONIZE CACHE)"), "said: %s", log_text);
+	CHECK(image_is(SEAM, b, sizeof(b)), "the loader wrote it, through the extents");
+	CHECK(ufs_write(DSU_IMAGE, (S2_WRITE_FIRST - 1) * 4096, b, 4096) == EROFS, "the system part: never");
+}
+
+/* ufs_nw=2: the loader's writes read back natively once the list is in again; the same, different, written over */
+static void
+s2_shadow(void)
+{
+	static uint8_t b[8 * 4096], c2[4 * 4096];
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+
+	s2_loader("ufs_nw=2");
+	hakios_ufs_init();
+	fill(b, sizeof(b), 2);
+	fill(c2, sizeof(c2), 9);
+	loader_writes_wrong = k == 1;
+	CHECK(ufs_write(DSU_IMAGE, SEAM, b, sizeof(b)) == 0, "written");
+	CHECK(!list_in && switched_out == 1, "the list out for it");
+	if (k == 2) {
+		CHECK(ufs_write(DSU_IMAGE, SEAM + 2 * 4096, c2, sizeof(c2)) == 0, "written over");
+	} else {
+		CHECK(ufs_write(DSU_IMAGE, (S2_WRITE_FIRST + 10) * 4096, c2, sizeof(c2)) == 0, "another");
+	}
+	ufs_write_restore();
+	CHECK(list_in && native_w_n == 0, "the list in again; nothing written natively");
+	if (k == 0) {
+		CHECK(ufs_shadow_checked == 2 && ufs_shadow_bad == 0 && logged("all the same"), "the same: %s", log_text);
+	} else if (k == 1) {
+		CHECK(ufs_shadow_bad == 2 && logged("SOME DIFFERENT") && logged("read back natively DIFFERENT"), "different: %s", log_text);
+	} else {
+		CHECK(ufs_shadow_checked == 1 && ufs_shadow_bad == 0, "the one written over not compared: %llu",
+		    (unsigned long long)ufs_shadow_checked);
+	}
+}
+
+/* the list back in by itself, 2 s after the last write (ramfs on flash never closes the device) */
+static void
+s2_idle_restore(void)
+{
+	static uint8_t b[4096];
+
+	s2_loader("");
+	hakios_ufs_init();
+	CHECK(ufs_restore_call != NULL, "the timer made");
+	CHECK(ufs_write(DSU_IMAGE, S2_WRITE_FIRST * 4096, b, sizeof(b)) == 0 && !list_in, "written, the list out");
+	for (int i = 0; i < 400 && !list_in; i++) {
+		usleep(10000);
+	}
+	CHECK(list_in && ufs_native_on && !ufs_write_out, "in again, reads natively, without a close");
+}
+
+/* ufs_nwr=1: natively -- the pieces cut by the extents, a flush, read back; one that reads back wrong: the loader again */
+static void
+s2_native_writes(void)
+{
+	static uint8_t b[8 * 4096], d[4 * 4096];
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+
+	s2_loader("ufs_nwr=1");
+	hakios_ufs_init();
+	CHECK(win_sealed && writes_on && win_n == 2 && ufs_nwr_on && system_in_no_window(win, win_n), "the windows: %s", log_text);
+	fill(b, sizeof(b), 3);
+	native_writes_wrong = k == 1;
+	CHECK(ufs_write(DSU_IMAGE, SEAM, b, sizeof(b)) == 0, "written: %s", log_text);
+	if (k == 0) {
+		CHECK(writes_asked == 0 && native_w_n == 2 && native_w_outside == 0 && native_syncs == 1, "natively, two pieces, one flush:"
+		    " %u asked, %u, %u, %u", writes_asked, native_w_n, native_w_outside, native_syncs);
+		CHECK(native_w[0].blocks == 4 && native_w[1].blocks == 4 && image_is(SEAM, b, sizeof(b)), "the bytes where they belong");
+		CHECK(list_in && switched_out == 0 && ufs_nw_native == 1, "the list never out");
+		fill(d, sizeof(d), 4);
+		CHECK(ufs_write(DSU_IMAGE, dsu_model_bytes() - sizeof(d), d, sizeof(d)) == 0 && image_is(dsu_model_bytes() - sizeof(d), d,
+		    sizeof(d)), "the image's last blocks");
+		CHECK(ufs_write(DSU_IMAGE, dsu_model_bytes() - 4096, d, sizeof(d)) == EROFS && native_w_n == 3, "nothing past its end");
+		CHECK(ufs_write(DSU_IMAGE, (S2_WRITE_FIRST - 1) * 4096, d, 8192) == EROFS && native_w_n == 3, "nor before write_first");
+	} else {
+		CHECK(!ufs_nwr_on && !writes_on && logged("read back natively DIFFERENT") && logged("native writes OFF"), "off: %s", log_text);
+		CHECK(writes_asked >= 1 && image_is(SEAM, b, sizeof(b)), "and through the loader instead, right");
+	}
+}
+
+/* a native write a window would not take: the driver's refusal is an error like another -- through the loader */
+static void
+s2_window_refuses(void)
+{
+	static uint8_t b[4096];
+
+	s2_loader("ufs_nwr=1");
+	hakios_ufs_init();
+	win[0].blocks = 1;                      /* (the driver's windows narrower than ufs.c's plan: its refusal is what counts) */
+	win[1].blocks = 1;
+	CHECK(ufs_write(DSU_IMAGE, (S2_WRITE_FIRST + 100) * 4096, b, sizeof(b)) == 0 && native_w_outside == 1 && writes_asked >= 1,
+	    "refused natively, through the loader: %s", log_text);
+}
+
+/* not taken: no ufs_write=1, or the DSU image not mapped -- then no window, nothing natively */
+static void
+s2_not_taken(void)
+{
+	s2_loader("ufs_nwr=1 ufs_nw=1");
+	page->write_part_plus_one = 0;          /* (a loader started without ufs_write=1) */
+	hakios_ufs_init();
+	CHECK(ufs_write_part < 0 && !win_sealed && ufs_nw == 0 && ufs_nwr == 0 && logged("ufs: nw: off"), "off: %s", log_text);
+}
+
+/* two of the image's extents on the same blocks of the unit: not mapped, nothing through them */
+static void
+s2_extents_overlap(void)
+{
+	s2_loader("ufs_nwr=1");
+	dsu_model[4].sector = 3000000 + 2097152 - 8;    /* (the last extent's first block the one before's last) */
+	lp_metadata_at(3, 0);
+	hakios_ufs_init();
+	CHECK(!ufs_dsu_native && logged("two of its extents overlap on the unit") && !win_sealed, "refused: %s", log_text);
+}
+
+/* the log window: blank taken, changed blocks only, the header last; the end said */
+static void
+s2_klog(void)
+{
+	struct ufs_klog_header h;
+	uint8_t blk[4096];
+	unsigned before;
+
+	live_say("first words of the run\n");
+	s2_loader("ufs_klog=1 ufs_klog_secs=600");
+	hakios_ufs_init();
+	CHECK(ufs_klog_part == BOOTB && ufs_klog_writing && win_sealed && win_n == 1 && win[0].first == KLOG_BLOCK && win[0].blocks == 512,
+	    "the window: %s", log_text);
+	CHECK(logged("blank; written every few seconds"), "said: %s", log_text);
+	lck_mtx_lock(&ufs_klog_mtx);
+	ufs_klog_round(1);
+	lck_mtx_unlock(&ufs_klog_mtx);
+	CHECK(unit_read(KLOG_BLOCK * 4096, blk, 4096) && memcmp(blk, "IOSHKLG1", 8) == 0, "the header");
+	memcpy(&h, blk, sizeof(h));
+	CHECK(h.crc == ufs_klog_crc(&h) && h.state == 1 && h.head_len == live_len && h.seq == 1, "its fields");
+	CHECK(unit_read((KLOG_BLOCK + 1) * 4096, blk, 4096) && memcmp(blk, live_log, live_len) == 0, "the head");
+	CHECK(native_w_n == 2 && native_w[0].lba == KLOG_BLOCK + 1 && native_w[1].lba == KLOG_BLOCK && native_syncs == 1,
+	    "the changed block, then the header, then a flush: %u", native_w_n);
+	before = native_w_n;
+	lck_mtx_lock(&ufs_klog_mtx);
+	ufs_klog_round(1);
+	lck_mtx_unlock(&ufs_klog_mtx);
+	CHECK(native_w_n == before, "nothing changed: nothing written");
+	for (unsigned i = 0; i < 64; i++) {
+		live_say("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567\n");
+	}
+	live_say("the last words\n");
+	lck_mtx_lock(&ufs_klog_mtx);
+	ufs_klog_round(1);
+	lck_mtx_unlock(&ufs_klog_mtx);
+	CHECK(native_w_n == before + 2, "only the changed run and the header: %u", native_w_n - before);
+	for (uint32_t i = 0; i < native_w_n && i < NATIVE_KEPT; i++) {
+		CHECK(native_w[i].lun == 0 && native_w[i].lba >= KLOG_BLOCK && native_w[i].lba + native_w[i].blocks <= KLOG_BLOCK + 321,
+		    "write %u inside what the log uses", i);
+	}
+	hakios_var_save_on_return();
+	CHECK(unit_read(KLOG_BLOCK * 4096, blk, 4096), "read");
+	memcpy(&h, blk, sizeof(h));
+	CHECK(h.state == 2 && h.crc == ufs_klog_crc(&h) && logged("rounds,"), "ended in order: %s", log_text);
+}
+
+/* the log window not blank and not this log's, or this log's from a run before, or looked at only, or no boot_b as expected */
+static void
+s2_klog_not_blank(void)
+{
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+	uint8_t blk[4096];
+
+	live_say("words\n");
+	s2_loader(k == 2 ? "ufs_klog=2 ufs_klog_secs=600" : "ufs_klog=1 ufs_klog_secs=600");
+	if (k == 0) {
+		memset(blk, 0x5a, sizeof(blk));         /* (something else's, in the window's middle) */
+		over_put(KLOG_BLOCK + 300, blk, false);
+		hakios_ufs_init();
+		CHECK(ufs_klog_part == BLOCK_MAX_PARTS && !win_sealed && logged("not blank, and not this log's"), "refused: %s", log_text);
+	} else if (k == 1) {
+		struct ufs_klog_header h = { .version = 1, .header_bytes = sizeof(h), .boot_id = 7, .seq = 42, .head_size = LOG_HEAD,
+			                     .ring_size = LOG_RING, .head_len = 6, .ring_at = 20, .state = 1, .uptime_ms = 61000 };
+
+		memcpy(h.magic, "IOSHKLG1", 8);
+		h.crc = ufs_klog_crc(&h);
+		memset(blk, 0, sizeof(blk));
+		memcpy(blk, &h, sizeof(h));
+		over_put(KLOG_BLOCK, blk, false);
+		memset(blk, 0, sizeof(blk));
+		memcpy(blk, "words\n", 6);
+		over_put(KLOG_BLOCK + 1, blk, false);
+		memset(blk, 0, sizeof(blk));
+		memcpy(blk, "panic: the end came\n", 20);
+		over_put(KLOG_BLOCK + 65, blk, false);
+		hakios_ufs_init();
+		CHECK(ufs_klog_prev != NULL && logged("did NOT say it ended") && logged("panic: the end came") &&
+		    logged("this log's, from a run before"), "kept: %s", log_text);
+		CHECK(win_sealed && ufs_klog_writing, "and the window taken again");
+	} else if (k == 2) {
+		hakios_ufs_init();
+		lck_mtx_lock(&ufs_klog_mtx);
+		ufs_klog_round(1);
+		lck_mtx_unlock(&ufs_klog_mtx);
+		CHECK(ufs_klog_part == BOOTB && !ufs_klog_writing && !win_sealed && native_w_n == 0 && ufs_klog_would == 2 &&
+		    logged("nothing written"), "looked at only: %s", log_text);
+	} else {
+		page->part[BOOTB].blocks -= 1;
+		hakios_ufs_init();
+		CHECK(ufs_klog_part == BLOCK_MAX_PARTS && !win_sealed && logged("not the menu's 96 MiB partition"), "refused: %s", log_text);
+	}
+	CHECK(native_w_outside == 0, "nothing outside a window");
+}
+
+/* ufs_own=1: nothing asked of the loader at all, from the start; reads natively; writes refused without ufs_nwr=1 */
+static void
+s2_own(void)
+{
+	static uint8_t b[8 * 4096], got[8 * 4096];
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+
+	s2_loader(k == 1 ? "ufs_own=1 ufs_nwr=1 cpus=8" : "ufs_own=1 cpus=8");
+	hakios_ufs_init();
+	CHECK(ufs_own_on && own_held && ufs_dsu_native && ufs_native_on && loader_returns == 0, "own: %s", log_text);
+	CHECK(asked_n == 0, "nothing asked of the loader: %u", asked_n);
+	CHECK(logged("its GPT, read natively (CRCs right), has all"), "the unit told: %s", log_text);
+	CHECK(ufs_read(DSU_IMAGE, SEAM, got, sizeof(got)) == 0 && image_read(SEAM, b, sizeof(b)) && memcmp(got, b, sizeof(b)) == 0,
+	    "darwin read natively");
+	fill(b, sizeof(b), 5);
+	if (k == 0) {
+		CHECK(ufs_write(DSU_IMAGE, SEAM, b, sizeof(b)) == EROFS && native_w_n == 0, "a write refused");
+		CHECK(!win_sealed, "no windows");
+	} else {
+		CHECK(ufs_write(DSU_IMAGE, SEAM, b, sizeof(b)) == 0 && native_w_n == 2 && image_is(SEAM, b, sizeof(b)), "written natively");
+		native_error = EIO;
+		CHECK(ufs_read(DSU_IMAGE, SEAM, got, 4096) == EIO, "a failed read: no other way");
+	}
+	CHECK(ufs_request(BLOCK_OP_READ, BOOT, 0, 1, buffer, NULL) == ENXIO && asked_n == 0, "the mailbox: refused");
+	CHECK(ufs_native_out("the test") != 0 || list_in, "the list stays in");
+	CHECK(asked_n == 0 && writes_asked == 0, "and still nothing asked of the loader");
+}
+
+/* ufs_own=1 not taken: a GPT that is not right, a partition not where the loader says, the driver not usable -- through
+ * the loader if it is served, else back to it at once */
+static void
+s2_own_refused(void)
+{
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+	bool served = k == 0;
+
+	s2_loader(served ? "ufs_own=1" : "ufs_own=1 cpus=8");
+	if (k <= 1) {
+		gpt_make(1);                    /* (the header's CRC wrong) */
+	} else if (k == 2) {
+		gpt_make(2);                    /* (super a block off) */
+	} else {
+		probe_ok = false;
+	}
+	hakios_ufs_init();
+	CHECK(!ufs_own_on && !own_held && !win_sealed, "not taken: %s", log_text);
+	if (served) {
+		CHECK(loader_returns == 0 && logged("own: not taken") && !list_in, "through the loader: %s", log_text);
+	} else {
+		CHECK(loader_returns == 1 && logged("own: REFUSED"), "back to the loader: %u: %s", loader_returns, log_text);
+	}
+	if (k == 1) {
+		CHECK(logged("its GPT header's CRC is wrong"), "why: %s", log_text);
+	} else if (k == 2) {
+		CHECK(logged("super: not in LUN 0's GPT"), "why: %s", log_text);
+	}
+}
+
+/*
+ * (core8) a check boot (ufs_native_check=1) whose check cannot run goes back to the loader at once, saying why --
+ * the driver not taken, or the DSU image or the units not mapped -- and not on into a boot without writes
+ */
+static void
+check_not_run(void)
+{
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+
+	if (k == 0) {
+		loader("ufs_native=1 ufs_native_check=1 ufs_hci4=1");   /* (the driver's probe says no) */
+	} else if (k == 1) {
+		s2_loader("ufs_native_check=1");
+		switch_in_error = EIO;                  /* (the list does not go in: the units not told) */
+	} else {
+		s2_loader("ufs_native_check=1");
+		dsu_model[4].sector = 3000000;          /* (two extents overlap: the DSU image not mapped) */
+		lp_metadata_at(3, 0);
+	}
+	hakios_ufs_init();
+	CHECK(loader_returns >= 1 && logged("ufs_native_check=1: the check did not run") && !ufs_native_on, "back to the loader: %u: %s",
+	    loader_returns, log_text);
+}
+
+/* the read asked of the loader before the probe's look at UEFI's slot 0: block 1 of the first unit it lists, one block */
+static void
+nudge_reads_block_1(void)
+{
+	const char *c = getenv("UFS_CASE");
+
+	if (c != NULL && atoi(c) == 1) {
+		s2_loader("cpus=8");
+		probe_ok = false;
+		hakios_ufs_init();
+		CHECK(!nudge_given && asked_n == 0, "nobody serves the mailbox: no read to ask for");
+		return;
+	}
+	s2_loader("");
+	probe_ok = false;
+	hakios_ufs_init();
+	CHECK(nudge_given, "the probe is given it");
+	asked_n = 0;
+	CHECK(ufs_nudge() == 0 && asked_n == 1 && asked[0].op == BLOCK_OP_READ && asked[0].part == UNIT0 && asked[0].lba == 1 &&
+	    asked[0].count == 1, "one read: part %u, block %llu, %llu blocks", asked[0].part, (unsigned long long)asked[0].lba,
+	    (unsigned long long)asked[0].count);
+	list_in = true;
+	CHECK(ufs_nudge() == ENXIO && asked_n == 1, "none while this kernel's list is in");
+}
+
+/* c8=BITS: the same as the long names, in a few characters; the long names, given too, win; no bit of its own: nothing */
+static void
+s2_c8(void)
+{
+	const char *c = getenv("UFS_CASE");
+	int k = c != NULL ? atoi(c) : 0;
+	static const char *const args[] = { "!c8=12 cpus=8", "!c8=1", "!c8=64", "!c8=17 ufs_klog=0", "!c8=34 ufs_klog_secs=600" };
+
+	s2_loader(args[k]);
+	hakios_ufs_init();
+	if (k == 0) {
+		CHECK(ufs_hci4 && ufs_own_on && ufs_nwr_on && win_sealed && asked_n == 0, "own + native writes: %s", log_text);
+	} else if (k == 1) {
+		CHECK(ufs_hci4 && ufs_native_on && ufs_nw == 1 && !ufs_nwr_on && !ufs_own_on && ufs_klog == 0, "dry run: %s", log_text);
+	} else if (k == 2) {
+		CHECK(!ufs_hci4 && !ufs_native_on && ufs_nw == 0 && !win_sealed, "no bit of its own: nothing: %s", log_text);
+	} else if (k == 3) {
+		CHECK(ufs_nw == 1 && ufs_klog == 0 && ufs_klog_part == BLOCK_MAX_PARTS, "ufs_klog=0 wins over its bit: %s", log_text);
+	} else {
+		CHECK(ufs_nw == 2 && ufs_klog == 2 && !ufs_klog_writing && !win_sealed, "shadow, log looked at: %s", log_text);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
+		{ "s2_c8", s2_c8, 5 }, { "check_not_run", check_not_run, 3 }, { "nudge_reads_block_1", nudge_reads_block_1, 2 },
+		{ "dsu_through_its_extents", dsu_through_its_extents, 1 }, { "dsu_not_taken", dsu_not_taken, 6 },
+		{ "s2_dry_run", s2_dry_run, 1 }, { "s2_shadow", s2_shadow, 3 }, { "s2_idle_restore", s2_idle_restore, 1 },
+		{ "s2_native_writes", s2_native_writes, 2 }, { "s2_window_refuses", s2_window_refuses, 1 }, { "s2_not_taken", s2_not_taken, 1 },
+		{ "s2_extents_overlap", s2_extents_overlap, 1 }, { "s2_klog", s2_klog, 1 }, { "s2_klog_not_blank", s2_klog_not_blank, 4 },
+		{ "s2_own", s2_own, 2 }, { "s2_own_refused", s2_own_refused, 4 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },
 		{ "long_write", long_write, 1 }, { "writer_claims_first", writer_claims_first, 1 },

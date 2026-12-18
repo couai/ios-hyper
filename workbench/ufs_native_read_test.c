@@ -43,7 +43,9 @@ vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size __unused) { return p
 vm_offset_t ml_io_map_unmappable(vm_offset_t p, vm_size_t s __unused, unsigned int f __unused) { return p; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 boolean_t pmap_valid_address(uint64_t addr __unused) { return TRUE; }
-void FlushPoC_DcacheRegion(vm_offset_t va __unused, size_t length __unused) { }
+/* (a scenario's: what another core's cache holds of the memory cleaned, written to it) */
+static void (*cleaned)(vm_offset_t va, size_t length);
+void FlushPoC_DcacheRegion(vm_offset_t va, size_t length) { if (cleaned != NULL) { cleaned(va, length); } }
 boolean_t ml_set_interrupts_enabled(boolean_t enable __unused) { return FALSE; }
 unsigned int cpu_broadcast_xcall(uint32_t *s __unused, boolean_t x __unused, void (*f)(void *) __unused, void *p __unused) { return 0; }
 
@@ -625,10 +627,101 @@ no_read_before_the_proof(void)
 	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0 && commands == 1, "rung once proven");
 }
 
+/*
+ * (core8) UEFI's slot 0 holding the loader's cache flush of its log at the jump: not a read, so a read is asked of
+ * the loader and slot 0 looked at again -- until it holds one, or 33 times, or the loader does not answer. A flush, a write:
+ * never accepted themselves.
+ */
+static unsigned nudges, nudges_until;
+static int nudge_error;
+static int
+nudge(void)
+{
+	struct hc_cmd c;
+
+	if (++nudges == nudges_until) {
+		hc_make_read(&c, 0, 0, 1, 1);
+		memcpy(uefi_ucd, c.upiu, sizeof(c.upiu));
+		uefi_list[0] = c.dw0;
+	}
+	return nudge_error;
+}
+
+static void
+uefis_last(bool write)
+{
+	struct hc_cmd c;
+
+	if (write) {
+		hc_make_write(&c, 4, 1, 1000, 1);
+	} else {
+		hc_make_sync(&c, 4, 0x8a);
+		c.dw0 = 1u << 24;               /* (as the phone has it: 01000000) */
+	}
+	memcpy(uefi_ucd, c.upiu, sizeof(c.upiu));
+	uefi_list[0] = c.dw0;
+	nudges = 0;
+	nudge_error = 0;
+}
+
+static void
+nudged(void)
+{
+	uint8_t upiu[32];
+	uint32_t dw0;
+
+	uefi_has_it();
+	for (int write = 0; write < 2; write++) {
+		uefis_last(write);
+		CHECK(ufshc_switch_in(false) == EIO && !hc_in && logged("does not hold a read"), "%d: the list does not go in", write);
+		CHECK(hc_uefi_slot0_nudged(NULL, upiu, &dw0) != NULL && nudges == 0, "%d: nobody to ask: refused, nothing asked", write);
+		nudges_until = 1;
+		CHECK(hc_uefi_slot0_nudged(nudge, upiu, &dw0) == NULL && nudges == 1 && upiu[16] == 0x28, "%d: one read: %u", write, nudges);
+		uefis_last(write);
+		nudges_until = 32;
+		CHECK(hc_uefi_slot0_nudged(nudge, upiu, &dw0) == NULL && nudges == 32, "%d: slots taken in turn: %u", write, nudges);
+		uefis_last(write);
+		nudges_until = 0;
+		CHECK(hc_uefi_slot0_nudged(nudge, upiu, &dw0) != NULL && nudges == 33, "%d: 33, then refused: %u", write, nudges);
+		uefis_last(write);
+		nudge_error = EIO;
+		CHECK(hc_uefi_slot0_nudged(nudge, upiu, &dw0) != NULL && nudges == 1, "%d: no answer: not asked again: %u", write, nudges);
+	}
+	CHECK(logged("still not a read") && commands == 0, "said; nothing rung: %s", log_text);
+	uefis_last(false);
+	nudges_until = 1;
+	CHECK(hc_uefi_slot0_nudged(nudge, upiu, &dw0) == NULL && ufshc_switch_in(false) == 0 && hc_in, "then the list goes in");
+}
+
+/* a WRITE(10) in another core's cache, a read still in memory: the write is what the look sees, and the list does not go in */
+static void
+write_comes_out_of_a_cache(vm_offset_t va, size_t length)
+{
+	struct hc_cmd c;
+
+	hc_make_write(&c, 4, 1, 1000, 1);
+	if (va == (vm_offset_t)uefi_ucd && length >= 32) {
+		memcpy(uefi_ucd, c.upiu, sizeof(c.upiu));
+	} else if (va == (vm_offset_t)uefi_list) {
+		uefi_list[0] = c.dw0;
+	}
+}
+
+static void
+a_stale_look(void)
+{
+	uefi_has_it();                          /* (memory: a read) */
+	hc_clean = true;                        /* (as the probe leaves it with ufs_hci4=1) */
+	cleaned = write_comes_out_of_a_cache;
+	CHECK(ufshc_switch_in(false) == EIO && !hc_in && logged("does not hold a read"), "the write seen: %s", log_text);
+	cleaned = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "nudged", nudged }, { "a_stale_look", a_stale_look },
 		{ "a_read", a_read }, { "a_long_read", a_long_read }, { "rung_only_while_in", rung_only_while_in },
 		{ "a_bad_answer", a_bad_answer }, { "switched_in_and_out", switched_in_and_out }, { "not_put_in", not_put_in },
 		{ "the_controller_refuses", the_controller_refuses }, { "proved", proved }, { "stuck_when_going_out", stuck_when_going_out }, { "reads_in_flight", reads_in_flight }, { "two_readers", two_readers }, { "a_slow_controller", a_slow_controller }, { "not_usable", not_usable },

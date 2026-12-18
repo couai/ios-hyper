@@ -46,6 +46,26 @@
  * The list and the command descriptors are mapped here without caching (nothing of them is ever
  * in a cache line of this kernel's to be written back over what the controller writes); the data
  * buffers are this kernel's memory, cleaned and invalidated around every read.
+ *
+ * (core8 stage 2, 2026-12-18) Writes, in windows and nowhere else. board/ufs.c may give this file, once per run, a table
+ * of windows -- a logical unit and a range of its 4096-byte blocks each (ufshc_windows_set: sorted, no two overlapping,
+ * none on a well-known unit, every one below 2^32 blocks; a second table is refused) -- and turn writes on
+ * (ufshc_writes_enable). Only then does the whitelist let WRITE(10)/WRITE(16) through (data to the device, the W flag and
+ * not the R flag, no CDB bit but FUA, the UPIU's length the CDB's) and SYNCHRONIZE CACHE(10) of a whole unit that has a
+ * window (no IMMED, no range): a write whose blocks are not all inside one window is refused like any other command not on
+ * the list, at ufshc_write() before anything is sent, and again in hc_place() for every command put in a slot. Nothing
+ * else changes: no UNMAP, WRITE SAME, FORMAT, query or task management, ever. board/ufs.c gives the table the DSU image's
+ * blocks past what the build writes (the /private/var store, read through the same strict extents as stage 1) -- only with
+ * ufs_nwr=1 -- and the UFS log window (ufs_klog=1); with neither, there is no table, and this file writes nothing.
+ *
+ * ufshc_own(true): this kernel's list stays in for the rest of the run (no switch out for a write, no way back to the
+ * loader's mailbox but the end of the run itself, hakios_ufs_quiesce) -- what a run on all eight cores needs, where nobody
+ * is left on core 0 to serve the mailbox.
+ *
+ * Before this file's buffers are used on a UFSHCI 4.x host (ufs_hci4=1), the SMMU's mapping of the controller's stream
+ * is looked at, read only (hc_smmu_check): the stream must bypass translation, or its context bank translate this
+ * kernel's buffers and the loader's area one to one. (On SM8550 a kernel buffer the stream's tables did not map reset the
+ * phone at the first command: blu-sharky's ShengUfs notes, BSD-2-Clause; facts only, no code of theirs here.)
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -97,6 +117,13 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UFSHC_UTMRLBAU      0x74
 #define UFSHC_UTMRLDBR      0x78
 #define UFSHC_UTMRLRSR      0x80
+/*
+ * (core8, 2026-12-18) UFSHCI 4.x (JESD223E): the host's configuration register, whose bit 0 selects the multi-circular-
+ * queue mode; clear, the controller runs the legacy single-doorbell transfer list this file drives, as UFSHCI 3.x did.
+ * Only read here, and only on a 4.x host with ufs_hci4=1 (SM8850's is 4.0: VER 00000400, CAP d5c7031f on popsicle).
+ */
+#define UFSHC_MEM_CFG       0x300
+#define MEM_CFG_MCQ         (1u << 0)
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
 #define CAP_64AS            (1u << 24)
@@ -132,6 +159,13 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #define TIMEOUT_MS          10000
 
+/* (core8 stage 2) the operations writes may use, inside windows only */
+#define OP_WRITE_10         0x2a
+#define OP_WRITE_16         0x8a
+#define OP_SYNC_CACHE_10    0x35
+#define CDB_FUA             0x08                /* WRITE(10)/(16) byte 1: force unit access */
+#define HC_WINDOWS_MAX      8192
+
 struct hc_cmd {
 	uint8_t upiu[32];
 	uint32_t dw0;
@@ -153,6 +187,7 @@ static uint32_t hc_list_lo, hc_list_hi;         /* this kernel's list's address 
 static volatile uint32_t *hc_uefi_list;         /* UEFI's list, not cached here, only read */
 static uint64_t hc_uefi_map_pa, hc_uefi_map_size;
 static vm_offset_t hc_uefi_map_va;
+static bool hc_clean;                           /* (core8) ufs_hci4=1: what the coherent controller may find in a cache is cleaned out */
 static struct hc_slot hc_slots[SLOTS];
 static uint32_t hc_nslots;                      /* slots 1..hc_nslots carry reads */
 static uint32_t hc_free;                        /* bit i: hc_slots[i] free */
@@ -173,6 +208,14 @@ static uint64_t hc_switch_in_count, hc_switch_out_count;
 static uint32_t hc_in_flight;
 /* where the time goes: doorbell reads while waiting, waits for a free slot, taking hc_lock, how many in flight */
 static uint64_t hc_polls, hc_slot_waits, hc_slot_wait_ticks, hc_lock_ticks, hc_flight_hist[6];
+/* (core8 stage 2) the windows writes may go to, set once; writes on; the list kept in for good */
+static struct ufshc_window *hc_win;
+static uint32_t hc_win_n;
+static bool hc_win_sealed, hc_writes_on, hc_own;
+static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_write_refused, hc_syncs;
+static uint32_t hc_smmu_skip;                   /* ufs_smmu=0: the SMMU not looked at (a test) */
+static uint32_t hc_sid = 0x60;                  /* ufs_sid=: the controller's stream (SM8550/SM8650's; SM8850's assumed) */
+static uint64_t hc_smmu_pa = 0x15000000;        /* ufs_smmu_pa=: apps_smmu (pcie.c's SMMU_PHYS) */
 
 static LCK_GRP_DECLARE(hc_lck_grp, "hakios-ufshc");
 static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
@@ -253,32 +296,231 @@ hc_us_since(uint64_t start)
 	return ns / 1000;
 }
 
+/* ---- (core8 stage 2) the windows writes may go to ---- */
+
+static int
+hc_window_order(const void *a, const void *b)
+{
+	const struct ufshc_window *x = a, *y = b;
+
+	if (x->lun != y->lun) {
+		return x->lun < y->lun ? -1 : 1;
+	}
+	return x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
+}
+
+/* the table sorted by unit, then first block (a shell sort: the kernel exports no qsort to drivers; a few thousand at most) */
+static void
+hc_windows_sort(struct ufshc_window *w, uint32_t n)
+{
+	for (uint32_t gap = n / 2; gap > 0; gap /= 2) {
+		for (uint32_t i = gap; i < n; i++) {
+			struct ufshc_window t = w[i];
+			uint32_t j = i;
+
+			for (; j >= gap && hc_window_order(&w[j - gap], &t) > 0; j -= gap) {
+				w[j] = w[j - gap];
+			}
+			w[j] = t;
+		}
+	}
+}
+
+/* blocks [lba, lba + blocks) of unit lun all inside one window of the (sorted) table */
+static bool
+hc_window_has(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	uint32_t lo = 0, hi = n;
+
+	if (w == NULL || n == 0 || blocks == 0) {
+		return false;
+	}
+	/* the last window at or before (lun, lba) */
+	while (hi - lo > 1) {
+		uint32_t mid = lo + (hi - lo) / 2;
+
+		if (w[mid].lun < lun || (w[mid].lun == lun && w[mid].first <= lba)) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return w[lo].lun == lun && lba >= w[lo].first && lba - w[lo].first < w[lo].blocks &&
+	       blocks <= w[lo].blocks - (lba - w[lo].first);
+}
+
+static bool
+hc_window_on_unit(const struct ufshc_window *w, uint32_t n, uint8_t lun)
+{
+	for (uint32_t i = 0; w != NULL && i < n; i++) {
+		if (w[i].lun == lun) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* why a table of windows is not one to take, or NULL; sorts it */
+static const char *
+hc_windows_wrong(struct ufshc_window *w, uint32_t n)
+{
+	if (n == 0 || n > HC_WINDOWS_MAX) {
+		return "no window, or more than are taken";
+	}
+	hc_windows_sort(w, n);
+	for (uint32_t i = 0; i < n; i++) {
+		if (w[i].lun >= 8) {
+			return "a window on a well-known unit, or past unit 7";
+		}
+		if (w[i].blocks == 0 || w[i].first > 0xffffffffULL || w[i].blocks > 0x100000000ULL - w[i].first) {
+			return "a window of no blocks, or past what WRITE(10) reaches";
+		}
+		if (i > 0 && w[i - 1].lun == w[i].lun && w[i - 1].first + w[i - 1].blocks > w[i].first) {
+			return "two windows overlap";
+		}
+	}
+	return NULL;
+}
+
+/*
+ * The run's windows, once: sorted, checked, kept. 0, or EBUSY (a table was given already), EINVAL (not one to take), ENOMEM.
+ * Writes are still off until ufshc_writes_enable(true).
+ */
+int
+ufshc_windows_set(const struct ufshc_window *w, uint32_t n)
+{
+	struct ufshc_window *copy;
+	const char *why;
+
+	if (hc_win_sealed) {
+		hc_say("ufs: native: a second table of write windows: refused\n");
+		return EBUSY;
+	}
+	if (w == NULL || n == 0 || n > HC_WINDOWS_MAX) {
+		hc_say("ufs: native: write windows: %u is no number of windows to take\n", n);
+		return EINVAL;
+	}
+	copy = kalloc_data(n * sizeof(*copy), Z_WAITOK);
+	if (copy == NULL) {
+		return ENOMEM;
+	}
+	memcpy(copy, w, n * sizeof(*copy));
+	why = hc_windows_wrong(copy, n);
+	if (why != NULL) {
+		hc_say("ufs: native: write windows refused: %s\n", why);
+		kfree_data(copy, n * sizeof(*copy));
+		return EINVAL;
+	}
+	lck_mtx_lock(&hc_lock);
+	hc_win = copy;
+	hc_win_n = n;
+	hc_win_sealed = true;
+	lck_mtx_unlock(&hc_lock);
+	{
+		uint64_t blocks = 0;
+
+		for (uint32_t i = 0; i < n; i++) {
+			blocks += copy[i].blocks;
+		}
+		hc_say("ufs: native: %u write windows, %llu blocks (%llu MB), set for the run: nothing outside them is ever written\n",
+		    n, blocks, blocks * BLOCK >> 20);
+	}
+	return 0;
+}
+
+void
+ufshc_writes_enable(bool on)
+{
+	lck_mtx_lock(&hc_lock);
+	hc_writes_on = on && hc_win_sealed;
+	lck_mtx_unlock(&hc_lock);
+}
+
 /* ---- the whitelist: the one check every command passes before it goes into a slot ---- */
 
+/* (core8) a write's or a cache flush's own checks: the windows ws (NULL: no write at all) */
 static const char *
-hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
+hc_refusal_write(const uint8_t *upiu, uint32_t dd, uint64_t expected, const struct ufshc_window *ws, uint32_t wn)
+{
+	const uint8_t *cdb = upiu + 16;
+	uint8_t lun = upiu[2];
+	uint64_t lba, blocks;
+
+	if (ws == NULL || wn == 0) {
+		return "a write, and no window to write in";
+	}
+	if (cdb[0] == OP_SYNC_CACHE_10) {
+		if (dd != UTRD_DD_NONE || expected != 0 || (upiu[1] & (UPIU_FLAG_READ | UPIU_FLAG_WRITE)) != 0) {
+			return "SYNCHRONIZE CACHE with data";
+		}
+		if (cdb[1] != 0 || cdb[2] | cdb[3] | cdb[4] | cdb[5] | cdb[6] | cdb[7] | cdb[8] | cdb[9]) {
+			return "SYNCHRONIZE CACHE of a range, or IMMED";
+		}
+		return hc_window_on_unit(ws, wn, lun) ? NULL : "SYNCHRONIZE CACHE of a unit without a window";
+	}
+	if (dd != UTRD_DD_OUT || (upiu[1] & UPIU_FLAG_WRITE) == 0 || (upiu[1] & UPIU_FLAG_READ) != 0) {
+		return "a write without data to the device, or with the R flag";
+	}
+	if ((cdb[1] & ~CDB_FUA) != 0) {
+		return "a write with a CDB bit other than FUA";
+	}
+	if (cdb[0] == OP_WRITE_10) {
+		if (cdb[6] != 0 || cdb[9] != 0) {
+			return "a WRITE(10) with a group or control byte";
+		}
+		lba = (uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5];
+		blocks = (uint64_t)cdb[7] << 8 | cdb[8];
+	} else {
+		if (cdb[14] != 0 || cdb[15] != 0) {
+			return "a WRITE(16) with a group or control byte";
+		}
+		lba = 0;
+		for (int i = 2; i < 10; i++) {
+			lba = lba << 8 | cdb[i];
+		}
+		blocks = (uint64_t)cdb[10] << 24 | (uint64_t)cdb[11] << 16 | (uint64_t)cdb[12] << 8 | cdb[13];
+	}
+	if (blocks == 0 || expected != blocks * BLOCK) {
+		return "a write whose length is not what the UPIU expects";
+	}
+	return hc_window_has(ws, wn, lun, lba, blocks) ? NULL : "a write not inside one window";
+}
+
+static const char *
+hc_refusal_w(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type, const struct ufshc_window *ws,
+    uint32_t wn)
 {
 	const uint8_t *cdb = upiu + 16;
 	uint32_t dd = dw0 & UTRD_DD_MASK;
 	uint64_t expected = (uint64_t)upiu[12] << 24 | (uint64_t)upiu[13] << 16 | (uint64_t)upiu[14] << 8 | upiu[15];
 	uint8_t lun = upiu[2];
+	bool write = (upiu[0] & 0x3f) == UPIU_COMMAND && (cdb[0] == OP_WRITE_10 || cdb[0] == OP_WRITE_16 || cdb[0] == OP_SYNC_CACHE_10);
 
-	/* the data direction: from the device, or none -- never to it */
-	if (dd == UTRD_DD_OUT || dd == UTRD_DD_MASK) {
+	/* the data direction: from the device, or none -- to it only for a write the windows take (below) */
+	if (dd == UTRD_DD_MASK || (dd == UTRD_DD_OUT && (!write || ws == NULL || wn == 0))) {
 		return "data from host to device";
 	}
 	if (!any_command_type && (dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
 		return "not a UFS storage command type";
 	}
-	/* a SCSI command, and its flags: never W */
+	/* a SCSI command, and its flags: never W but for a write */
 	if ((upiu[0] & 0x3f) != UPIU_COMMAND) {
 		return "not a SCSI command (a query, task management, NOP, ...)";
 	}
-	if (upiu[1] & UPIU_FLAG_WRITE) {
+	if ((upiu[1] & UPIU_FLAG_WRITE) && !write) {
 		return "the W flag";
 	}
 	if (upiu[4] & 0x0f) {
 		return "not the SCSI command set";
+	}
+	if (write) {
+		if (lun & LUN_WELL_KNOWN) {
+			return "a well-known logical unit";
+		}
+		if (lun >= 8 || (lun_mask & (1u << lun)) == 0) {
+			return "a logical unit reads do not go to now";
+		}
+		return hc_refusal_write(upiu, dd, expected, ws, wn);
 	}
 	/* a normal logical unit, and one reads may go to now */
 	if (lun & LUN_WELL_KNOWN) {
@@ -316,10 +558,18 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	}
 }
 
+/* the whitelist as it was: no window, so no write of any kind */
+static const char *
+hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
+{
+	return hc_refusal_w(upiu, dw0, lun_mask, any_command_type, NULL, 0);
+}
+
 static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
-	const char *why = hc_refusal(upiu, dw0, hc_lun_mask, false);
+	/* the run's windows only while writes are on; else none, and every write is refused as it always was */
+	const char *why = hc_refusal_w(upiu, dw0, hc_lun_mask, false, hc_writes_on ? hc_win : NULL, hc_writes_on ? hc_win_n : 0);
 
 	if (why == NULL) {
 		return true;
@@ -364,6 +614,85 @@ hc_make_tur(struct hc_cmd *c, uint8_t lun, uint8_t tag)
 	c->upiu[3] = tag;
 	c->upiu[16] = 0x00;                     /* TEST UNIT READY */
 	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+}
+
+/* (core8) WRITE(10), force unit access: the blocks are on the medium when it is answered */
+static void
+hc_make_write(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks)
+{
+	uint32_t bytes = blocks * BLOCK;
+
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[1] = UPIU_FLAG_WRITE;           /* simple task attribute */
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[12] = (uint8_t)(bytes >> 24);
+	c->upiu[13] = (uint8_t)(bytes >> 16);
+	c->upiu[14] = (uint8_t)(bytes >> 8);
+	c->upiu[15] = (uint8_t)bytes;
+	c->upiu[16] = OP_WRITE_10;
+	c->upiu[17] = CDB_FUA;
+	c->upiu[18] = (uint8_t)(lba >> 24);
+	c->upiu[19] = (uint8_t)(lba >> 16);
+	c->upiu[20] = (uint8_t)(lba >> 8);
+	c->upiu[21] = (uint8_t)lba;
+	c->upiu[23] = (uint8_t)(blocks >> 8);
+	c->upiu[24] = (uint8_t)blocks;
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_OUT;
+}
+
+/* (core8) SYNCHRONIZE CACHE(10) of the whole unit */
+static void
+hc_make_sync(struct hc_cmd *c, uint8_t lun, uint8_t tag)
+{
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[16] = OP_SYNC_CACHE_10;
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+}
+
+/*
+ * (core8) Whether a write of blocks [lba, lba + blocks) of unit lun would be sent, against the windows w (n of them, sorted:
+ * ufshc_windows_check sorts a copy): 0, or EPERM. Pure: what ufshc_write() would make, a slot's buffer at a time, put
+ * through the whitelist; nothing touches the controller. board/ufs.c's dry run (ufs_nw=1) asks it of every write the loader
+ * makes, with the windows a ufs_nwr=1 run would have.
+ */
+int
+ufshc_write_check(const struct ufshc_window *w, uint32_t n, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	uint64_t per = hc_slot_buffer / BLOCK;
+	uint32_t mask = hc_lun_mask;
+
+	if (blocks == 0 || !hc_window_has(w, n, lun, lba, blocks)) {
+		return EPERM;
+	}
+	while (blocks > 0) {
+		uint64_t k = blocks > per ? per : blocks;
+		struct hc_cmd c;
+
+		hc_make_write(&c, lun, 1, (uint32_t)lba, (uint32_t)k);
+		if (hc_refusal_w(c.upiu, c.dw0, mask, false, w, n) != NULL) {
+			return EPERM;
+		}
+		lba += k;
+		blocks -= k;
+	}
+	{
+		struct hc_cmd c;
+
+		hc_make_sync(&c, lun, 1);
+		return hc_refusal_w(c.upiu, c.dw0, mask, false, w, n) == NULL ? 0 : EPERM;
+	}
+}
+
+/* (core8) a table of windows sorted and checked into out (n of them), as ufshc_windows_set would take it: NULL, or why not */
+const char *
+ufshc_windows_check(struct ufshc_window *w, uint32_t n)
+{
+	return hc_windows_wrong(w, n);
 }
 
 /*
@@ -453,6 +782,85 @@ hc_whitelist_selftest(void)
 		hc_make_tur(&c, 0, 0);
 		right &= hc_refusal(c.upiu, c.dw0, 1u << 0, false) == NULL;
 	}
+	/*
+	 * (core8) writes: with no window none passes (above, and here what this file makes); with a window of unit 0's blocks
+	 * 1000..1999 and one of unit 4's 50..57, only what lies inside one of them, and the cache flush of a unit that has one
+	 */
+	{
+		static const struct ufshc_window w[] = { { 0, 1000, 1000 }, { 4, 50, 8 } };
+		struct hc_cmd c;
+		bool wright;
+		unsigned step = 0, bad = 0;
+#define HC_W(e) do { step++; if (!(e) && bad == 0) { bad = step; } } while (0)
+
+		hc_make_write(&c, 0, 1, 1000, 64);
+		HC_W(hc_refusal(c.upiu, c.dw0, 0x11, false) != NULL);                   /* no window given */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) == NULL);           /* inside */
+		hc_make_write(&c, 0, 1, 1999, 1);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) == NULL);           /* its last block */
+		hc_make_write(&c, 0, 1, 1999, 2);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* one past its end */
+		hc_make_write(&c, 0, 1, 999, 1);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* one before it */
+		hc_make_write(&c, 4, 1, 1000, 1);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* unit 0's blocks on unit 4 */
+		hc_make_write(&c, 4, 1, 50, 8);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) == NULL);           /* unit 4's window whole */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x01, false, w, 2) != NULL);           /* a unit reads may not go to */
+		hc_make_write(&c, 0, 1, 1000, 8);
+		c.upiu[1] = UPIU_FLAG_WRITE | UPIU_FLAG_READ;
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* W and R */
+		hc_make_write(&c, 0, 1, 1000, 8);
+		c.dw0 = UTRD_CT_UFS | UTRD_DD_IN;
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* data from the device */
+		hc_make_write(&c, 0, 1, 1000, 8);
+		c.upiu[17] = CDB_FUA | 0x10;
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* a CDB bit beside FUA */
+		hc_make_write(&c, 0, 1, 1000, 8);
+		c.upiu[14] ^= 0x10;                     /* (32 KB expected as 28 KB) */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* a length not the CDB's */
+		hc_make_write(&c, 0x80 | 0, 1, 1000, 8);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* a well-known unit */
+		hc_make_sync(&c, 0, 1);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) == NULL);           /* the flush of a unit with a window */
+		HC_W(hc_refusal(c.upiu, c.dw0, 0x11, false) != NULL);                   /* ... not without windows */
+		c.upiu[17] = 0x02;
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* IMMED */
+		hc_make_sync(&c, 0, 1);
+		c.upiu[24] = 1;
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);           /* a range */
+		hc_make_sync(&c, 1, 1);
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x13, false, w, 2) != NULL);           /* a unit with no window */
+		hc_make_write(&c, 0, 1, 1000, 8);
+		c.upiu[16] = 0x41;                      /* WRITE SAME(10) */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);
+		c.upiu[16] = 0x42;                      /* UNMAP */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);
+		c.upiu[16] = 0x2e;                      /* WRITE AND VERIFY(10) */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);
+		/* WRITE(16) inside, and past */
+		hc_make_write(&c, 0, 1, 0, 8);
+		memset(c.upiu + 16, 0, 16);
+		c.upiu[16] = OP_WRITE_16;
+		c.upiu[16 + 9] = (uint8_t)(1500 & 0xff);
+		c.upiu[16 + 8] = (uint8_t)(1500 >> 8);
+		c.upiu[16 + 13] = 8;
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) == NULL);
+		c.upiu[16 + 2] = 1;                     /* (block 2^56 + 1500) */
+		HC_W(hc_refusal_w(c.upiu, c.dw0, 0x11, false, w, 2) != NULL);
+		/* what a dry run asks */
+		HC_W(ufshc_write_check(w, 2, 0, 1000, 1000) == 0 && ufshc_write_check(w, 2, 0, 1000, 1001) == EPERM &&
+		    ufshc_write_check(w, 2, 4, 50, 9) == EPERM && ufshc_write_check(NULL, 0, 0, 1000, 1) == EPERM);
+#undef HC_W
+		wright = bad == 0;
+		hc_say("ufs: native: the whitelist's writes are %s: refused without a window, and outside one; WRITE(10/16) inside one "
+		    "and SYNCHRONIZE CACHE of its unit pass (a test table, never used)%s\n", wright ? "as they should be" : "WRONG",
+		    wright ? "" : " -- the case that is not is said next");
+		if (!wright) {
+			hc_say("ufs: native: the whitelist's write case %u of %u is wrong\n", bad, step);
+		}
+		right &= wright;
+	}
 	/* (the verdict first: a line is kept to 207 characters, and the list after it is long) */
 	hc_say("ufs: native: the whitelist is %s, tried on %u commands made up and never sent\n", right ? "as it should be" : "WRONG",
 	    (unsigned)(sizeof(cases) / sizeof(cases[0])) + 3);
@@ -512,6 +920,11 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 	s->utrd[6] = ((UCD_RESPONSE / 4) << 16) | (UCD_RESPONSE / 4);   /* response: offset, length in dwords */
 	s->utrd[7] = ((UCD_PRDT / 4) << 16) | n;                        /* PRD table: offset in dwords, entries */
 	hakios_barrier();
+	if (hc_clean) {
+		/* (core8) a line of this area the loader's core read ahead would answer a coherent controller in place of memory */
+		FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 16 * n);
+		FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
+	}
 	for (int i = 0; i < 8; i++) {
 		back[i] = s->ucd[i];
 	}
@@ -849,24 +1262,186 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 	return error;
 }
 
+/* ---- (core8 stage 2) writes, inside the run's windows ---- */
+
+static void
+hc_write_said(const char *why, uint8_t lun, uint64_t lba, uint64_t blocks)
+{
+	if (hc_write_refused++ < 8) {
+		hc_say("ufs: native: a write of %llu blocks from %llu of LUN %u: REFUSED (%s)\n", blocks, lba, lun, why);
+	}
+}
+
+/*
+ * Blocks [lba, lba + blocks) of unit lun from src, a slot's buffer at a time, one command in flight, each WRITE(10) with
+ * force unit access. Only while writes are on and every block is inside one window -- looked at here before anything is
+ * sent (so a write the windows do not take is not half done), and for every command again as it goes into its slot.
+ * 0, or the first error (the rest is not sent: what went before it is on the medium, what the caller reads back says so).
+ */
+int
+ufshc_write(uint8_t lun, uint64_t lba, const uint8_t *src, uint64_t blocks)
+{
+	uint64_t per = hc_slot_buffer / BLOCK;
+	int error = 0;
+
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	if (!hc_writes_on) {
+		hc_write_said("writes are off", lun, lba, blocks);
+		return EPERM;
+	}
+	if (src == NULL || blocks == 0 || !hc_window_has(hc_win, hc_win_n, lun, lba, blocks)) {
+		hc_write_said("not inside one window", lun, lba, blocks);
+		return EPERM;
+	}
+	while (blocks > 0 && error == 0) {
+		uint64_t k = blocks > per ? per : blocks;
+		struct hc_slot *s = hc_take(true);
+		struct hc_cmd c;
+		char what[56];
+
+		if (s == NULL) {
+			error = ENXIO;                  /* the path went off while waiting */
+			break;
+		}
+		memcpy(s->data, src, (size_t)(k * BLOCK));
+		/* the bytes out of this core's cache, into memory, where the controller takes them from */
+		FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)(k * BLOCK));
+		hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)lba, (uint32_t)k);
+		error = hc_place(s, &c, (uint32_t)(k * BLOCK));
+		if (error == 0) {
+			error = hc_ring(s);
+		}
+		if (error == 0) {
+			snprintf(what, sizeof(what), "WRITE LUN %u, blocks %llu..%llu", lun, lba, lba + k - 1);
+			error = hc_complete(s, what, false);
+		}
+		if (error != ETIMEDOUT) {
+			hc_give(s);                     /* (a slot that never came back is not used again) */
+		}
+		if (error == 0) {
+			os_atomic_inc(&hc_writes, relaxed);
+			os_atomic_add(&hc_write_bytes, k * BLOCK, relaxed);
+			lba += k;
+			src += k * BLOCK;
+			blocks -= k;
+		}
+	}
+	if (error != 0) {
+		os_atomic_inc(&hc_write_errors, relaxed);
+	}
+	return error;
+}
+
+/* SYNCHRONIZE CACHE(10) of unit lun, which must have a window: whatever was written there before is on the medium */
+int
+ufshc_sync(uint8_t lun)
+{
+	struct hc_slot *s;
+	struct hc_cmd c;
+	int error;
+
+	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	if (!hc_writes_on || !hc_window_on_unit(hc_win, hc_win_n, lun)) {
+		hc_write_said("a cache flush of a unit without a window, or writes off", lun, 0, 0);
+		return EPERM;
+	}
+	s = hc_take(true);
+	if (s == NULL) {
+		return ENXIO;
+	}
+	hc_make_sync(&c, lun, (uint8_t)s->number);
+	error = hc_place(s, &c, 0);
+	if (error == 0) {
+		error = hc_ring(s);
+	}
+	if (error == 0) {
+		error = hc_complete(s, "SYNCHRONIZE CACHE", false);
+	}
+	if (error != ETIMEDOUT) {
+		hc_give(s);
+	}
+	if (error == 0) {
+		os_atomic_inc(&hc_syncs, relaxed);
+	} else {
+		os_atomic_inc(&hc_write_errors, relaxed);
+	}
+	return error;
+}
+
+/* (core8) the list kept in for the rest of the run: ufshc_switch_out refuses from now on (the end of the run still puts
+ * UEFI's back, hakios_ufs_quiesce) */
+void
+ufshc_own(bool on)
+{
+	lck_mtx_lock(&hc_lock);
+	hc_own = on;
+	lck_mtx_unlock(&hc_lock);
+	hc_say("ufs: native: this kernel's list %s\n", on ? "stays in for the rest of the run (own): nothing more of the loader's "
+	    "mailbox until the run ends" : "may go out again");
+}
+
 /* ---- the proof, and the switches ---- */
 
-/* UEFI's slot 0 holds a read (what the controller would run were it to take no notice of this list) */
+/*
+ * UEFI's slot 0 holds a read (what the controller would run were it to take no notice of this list).
+ * (core8, 2026-12-18) Looked at past the caches: the host is coherent on popsicle (dma-coherent), so UEFI may keep its list
+ * and descriptors in cached memory, where this kernel's uncached mapping would see an older command than the controller
+ * does. The lines of both are cleaned out of every core's cache first (DC CIVAC, by an uncached address: to all of them).
+ */
 static const char *
 hc_uefi_slot0(uint8_t *upiu, uint32_t *dw0)
 {
-	uint64_t ucd = (uint64_t)hc_uefi_list[5] << 32 | hc_uefi_list[4];
+	uint64_t ucd;
 	volatile const uint8_t *u;
 
+	if (hc_clean) {
+		FlushPoC_DcacheRegion((vm_offset_t)hc_uefi_list, 32);
+	}
+	ucd = (uint64_t)hc_uefi_list[5] << 32 | hc_uefi_list[4];
 	*dw0 = hc_uefi_list[0];
 	if (ucd < hc_uefi_map_pa || ucd + 32 > hc_uefi_map_pa + hc_uefi_map_size) {
 		return "UEFI's command descriptor is not where it was";
 	}
 	u = (volatile const uint8_t *)(hc_uefi_map_va + (ucd - hc_uefi_map_pa));
+	if (hc_clean) {
+		FlushPoC_DcacheRegion((vm_offset_t)u, 32);
+	}
 	for (int i = 0; i < 32; i++) {
 		upiu[i] = u[i];
 	}
 	return hc_refusal(upiu, *dw0, 0xff, true) == NULL ? NULL : "UEFI's slot 0 does not hold a read";
+}
+
+/*
+ * (core8) The probe's look at UEFI's slot 0. The loader's last command before the jump is the flush of its log
+ * (run.c flush_log, slot.c menu_keep_log), and the probe runs before this kernel has asked the loader for anything: slot 0
+ * then holds that flush. So the loader is asked for one plain read (nudge, board/ufs.c) and slot 0 looked at again, up to
+ * 33 times (once round 32 slots, were UEFI's driver to take them in turn). What is accepted stays the same: a read.
+ * A read the loader does not answer ends it: nobody is there, and each would wait its whole time.
+ */
+#define HC_NUDGES       33
+static const char *
+hc_uefi_slot0_nudged(int (*nudge)(void), uint8_t *upiu, uint32_t *dw0)
+{
+	const char *no = hc_uefi_slot0(upiu, dw0);
+	uint8_t was = upiu[16];
+	unsigned k = 0;
+	int e = 0;
+
+	while (no != NULL && nudge != NULL && k < HC_NUDGES && e == 0) {
+		k++;
+		e = nudge();
+		no = hc_uefi_slot0(upiu, dw0);
+	}
+	if (k != 0) {
+		hc_say("ufs: native: UEFI's slot 0 held CDB %02x; after %u reads asked of the loader (%d) CDB %02x, LUN %02x, tag %02x: "
+		    "%s\n", was, k, e, upiu[16], upiu[2], upiu[3], no == NULL ? "a read" : "still not a read");
+	}
+	return no;
 }
 
 /* This kernel's slot 0: TEST UNIT READY rung, and its status must come back in this list */
@@ -1091,6 +1666,12 @@ ufshc_switch_out(const char *why)
 		lck_mtx_unlock(&hc_lock);
 		return 0;
 	}
+	if (hc_own) {
+		/* (core8) no way back during the run: nobody may be on core 0 to take the controller (cpus=8) */
+		lck_mtx_unlock(&hc_lock);
+		hc_say("ufs: native: the list is this kernel's for the run (own): not put out (%s)\n", why);
+		return EPERM;
+	}
 	hc_in = false;                          /* nothing more is rung */
 	wakeup(&hc_free);
 	lck_mtx_unlock(&hc_lock);
@@ -1153,6 +1734,11 @@ hc_report(const char *when, bool late)
 		(late ? hc_say_late : hc_say)("ufs: native: %s: waiters spin %u us, then sleep: %llu slept; the poller %llu "
 		    "rounds, %llu doorbell reads\n", when, hc_spin_us, hc_sleeps, hc_poller_rounds, hc_poller_polls);
 	}
+	if (hc_win_sealed || hc_write_refused != 0) {
+		(late ? hc_say_late : hc_say)("ufs: native: %s: writes %s: %llu WRITE(10) (%llu bytes), %llu cache flushes, %llu errors, "
+		    "%llu refused; %u windows%s\n", when, hc_writes_on ? "on" : "off", hc_writes, hc_write_bytes, hc_syncs,
+		    hc_write_errors, hc_write_refused, hc_win_n, hc_own ? "; the list this kernel's for the run" : "");
+	}
 }
 
 void
@@ -1161,6 +1747,198 @@ ufshc_report(const char *when)
 	if (hc_usable) {
 		hc_report(when, false);
 	}
+}
+
+/* ---- (core8) the SMMU's mapping of the controller's stream, read only ---- */
+
+/*
+ * The SoC's SMMU (MMU-500, SMMUv2; bsd/dev/board/smmu.h): which stream-match group takes the controller's stream (ufs_sid,
+ * default 0x60), what its stream-to-context register does with it, and -- if a context bank translates it -- whether that
+ * bank's tables map every page of this kernel's slot buffers and of the loader's area to itself. Nothing is written.
+ */
+static vm_offset_t hc_smmu_va;
+static struct { uint64_t pa; vm_offset_t va; } hc_tmap[16];
+static uint32_t hc_tmap_n;
+static uint64_t hc_tread;                       /* table reads made (a bound on the walk) */
+
+static uint32_t
+hc_smmu_rd(vm_offset_t base, uint32_t off)
+{
+	return *(volatile uint32_t *)(base + off);
+}
+
+/* a 64-bit word of physical memory the SMMU's tables are in, through a mapping of its page made once, uncached, read only */
+static bool
+hc_phys64(uint64_t pa, uint64_t *v)
+{
+	uint64_t page = pa & ~(uint64_t)PAGE_MASK;
+	vm_offset_t va = 0;
+
+	if ((pa & 7) != 0 || ++hc_tread > 200000) {
+		return false;
+	}
+	for (uint32_t i = 0; i < hc_tmap_n && i < 16; i++) {
+		if (hc_tmap[i].pa == page) {
+			va = hc_tmap[i].va;
+			break;
+		}
+	}
+	if (va == 0) {
+		va = ml_io_map_unmappable((vm_offset_t)page, PAGE_SIZE, VM_WIMG_WCOMB);
+		if (va == 0) {
+			return false;
+		}
+		hc_tmap[hc_tmap_n % 16].pa = page;
+		hc_tmap[hc_tmap_n % 16].va = va;
+		hc_tmap_n++;
+	}
+	*v = *(volatile uint64_t *)(va + (vm_offset_t)(pa - page));
+	return true;
+}
+
+/* An address of the stream through tables at ttbr (4 KB granule, ia bits of input, starting at level), as the SMMU walks */
+static bool
+hc_smmu_walk(uint64_t ttbr, unsigned ia, int level, uint64_t va, uint64_t *pa)
+{
+	uint64_t table = ttbr & 0x0000fffffffff000ULL;
+
+	if (ia < 25 || ia > 48 || level < 0 || level > 3 || (va >> ia) != 0) {
+		return false;
+	}
+	for (bool first = true; level <= 3; level++, first = false) {
+		unsigned shift = 12 + 9 * (unsigned)(3 - level);
+		uint64_t index = va >> shift, d;
+
+		/* the start level may have more than 512 entries (stage 2's tables side by side), no other */
+		index &= first ? ((ia - shift >= 64 ? ~0ULL : (1ULL << (ia - shift)) - 1)) : 511;
+		if (!hc_phys64(table + index * 8, &d) || (d & 1) == 0) {
+			return false;
+		}
+		if (level < 3 && (d & 3) == 1) {
+			uint64_t m = (1ULL << shift) - 1;
+
+			if (level == 0) {
+				return false;
+			}
+			*pa = (d & 0x0000fffffffff000ULL & ~m) | (va & m);
+			return true;
+		}
+		if ((d & 3) != 3) {
+			return false;
+		}
+		if (level == 3) {
+			*pa = (d & 0x0000fffffffff000ULL) | (va & 0xfff);
+			return true;
+		}
+		table = d & 0x0000fffffffff000ULL;
+	}
+	return false;
+}
+
+/* 0 the stream reaches ranges [pa, pa + len) at those very addresses; else why not (said) */
+struct hc_range {
+	uint64_t pa, len;
+};
+
+static const char *
+hc_smmu_check(const struct hc_range *r, uint32_t nr)
+{
+	uint32_t scr0, idr0, idr1, groups, pages, psize, s2cr = 0, smr = 0, matched = 0, bank, cbar, cba2r, sctlr, tcr;
+	uint64_t ttbr, checked = 0;
+	vm_offset_t cb;
+	unsigned ia;
+	int level;
+
+	if (hc_smmu_skip) {
+		hc_say("ufs: native: SMMU not looked at (ufs_smmu=0)\n");
+		return NULL;
+	}
+	/* (the global space: page 0 and page 1 -- GR1, the context banks' attributes -- whatever the page size, 4 or 64 KB) */
+	hc_smmu_va = ml_io_map((vm_offset_t)hc_smmu_pa, 0x20000);
+	scr0 = hc_smmu_rd(hc_smmu_va, 0x000);
+	idr0 = hc_smmu_rd(hc_smmu_va, 0x020);
+	idr1 = hc_smmu_rd(hc_smmu_va, 0x024);
+	groups = idr0 & 0xff;
+	pages = 1u << (((idr1 >> 28) & 7) + 1);
+	psize = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
+	if (scr0 & 1) {
+		hc_say("ufs: native: SMMU at %llx: off as a whole (SCR0 %08x): the stream is not translated\n", hc_smmu_pa, scr0);
+		return NULL;
+	}
+	for (uint32_t i = 0; i < groups && i < 128; i++) {
+		uint32_t m = hc_smmu_rd(hc_smmu_va, 0x800 + 4 * i), s;
+
+		if ((m & (1u << 31)) == 0 || ((hc_sid ^ (m & 0x7fff)) & ~((m >> 16) & 0x7fff) & 0x7fff) != 0) {
+			continue;
+		}
+		s = hc_smmu_rd(hc_smmu_va, 0xc00 + 4 * i);
+		if (matched++ != 0 && s != s2cr) {
+			hc_say("ufs: native: SMMU: stream %#x matched by two groups that differ (S2CR %08x, %08x)\n", hc_sid, s2cr, s);
+			return "two SMMU stream groups take the controller's stream differently";
+		}
+		s2cr = s;
+		smr = m;
+	}
+	if (matched == 0) {
+		bool faults = (scr0 & (1u << 10)) != 0;
+
+		hc_say("ufs: native: SMMU at %llx: no group takes stream %#x (%u groups, SCR0 %08x): unmatched streams %s\n",
+		    hc_smmu_pa, hc_sid, groups, scr0, faults ? "FAULT" : "bypass");
+		return faults ? "the controller's stream is not one the SMMU knows (ufs_sid?), and such streams fault" : NULL;
+	}
+	hc_say("ufs: native: SMMU at %llx: stream %#x by SMR %08x, S2CR %08x\n", hc_smmu_pa, hc_sid, smr, s2cr);
+	switch ((s2cr >> 16) & 3) {
+	case 1:
+		hc_say("ufs: native: SMMU: the stream bypasses translation: this kernel's buffers are reached as they are\n");
+		return NULL;
+	case 0:
+		break;
+	default:
+		return "the SMMU faults the controller's stream";
+	}
+	bank = s2cr & 0xff;
+	cbar = hc_smmu_rd(hc_smmu_va, psize + 4 * bank);
+	cba2r = hc_smmu_rd(hc_smmu_va, psize + 0x800 + 4 * bank);
+	cb = ml_io_map((vm_offset_t)(hc_smmu_pa + (uint64_t)(pages + bank) * psize), 0x1000);
+	sctlr = hc_smmu_rd(cb, 0x00);
+	tcr = hc_smmu_rd(cb, 0x30);
+	ttbr = (uint64_t)hc_smmu_rd(cb, 0x24) << 32 | hc_smmu_rd(cb, 0x20);
+	hc_say("ufs: native: SMMU: context bank %u: CBAR %08x, CBA2R %08x, SCTLR %08x, TCR %08x, TTBR0 %016llx\n", bank, cbar, cba2r,
+	    sctlr, tcr, ttbr);
+	if ((sctlr & 1) == 0) {
+		hc_say("ufs: native: SMMU: its translation is off: this kernel's buffers are reached as they are\n");
+		return NULL;
+	}
+	if ((cba2r & 1) == 0 || ((tcr >> 14) & 3) != 0) {
+		return "the stream's SMMU context is not one this check reads (AArch64, 4 KB pages)";
+	}
+	ia = 64 - (tcr & 0x3f);
+	switch ((cbar >> 16) & 3) {
+	case 0:                                 /* stage 2: SL0 says where the walk starts */
+		level = 2 - (int)((tcr >> 6) & 3);
+		break;
+	case 1:                                 /* stage 1, stage 2 bypassed */
+		level = 3 - (int)((ia - 13) / 9);
+		break;
+	default:
+		return "the stream's SMMU context is nested or faults its second stage";
+	}
+	for (uint32_t i = 0; i < nr; i++) {
+		for (uint64_t at = r[i].pa & ~0xfffULL; at < r[i].pa + r[i].len; at += 0x1000) {
+			uint64_t out = 0;
+
+			if (!hc_smmu_walk(ttbr, ia, level, at, &out) || out != at) {
+				hc_say("ufs: native: SMMU: %llx is %s by the stream's tables: NOT one to one\n", at,
+				    hc_smmu_walk(ttbr, ia, level, at, &out) ? "mapped elsewhere" : "not mapped");
+				return "the SMMU does not map this kernel's buffers one to one for the controller (on SM8550 that reset "
+				       "the phone): native not used";
+			}
+			checked++;
+		}
+	}
+	hc_say("ufs: native: SMMU: the stream's tables map all %llu pages of this kernel's buffers and the loader's area one to one "
+	    "(%llu table reads)\n", checked, hc_tread);
+	return NULL;
 }
 
 /* ---- the probe ---- */
@@ -1173,7 +1951,7 @@ bool
 ufshc_probe(const struct ufshc_loader *loader, bool only)
 {
 	uint32_t cap, ver, hcs, hce, is, ie, iacr, ahit, base, baseu, db, rsr, cnr, tm_base, tm_baseu, tm_db, tm_rsr;
-	uint32_t uefi_dw0 = 0, slots = 31;
+	uint32_t uefi_dw0 = 0, slots = 31, hci4 = 0, mem_cfg = 0;
 	uint8_t uefi_upiu[32] = { 0 };
 	uint64_t uefi_pa;
 	const char *no = NULL;
@@ -1183,6 +1961,15 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		return false;
 	}
 	hc_loader = *loader;
+	/* (core8) ufs_hci4=1: a UFSHCI 4.x host too, if UEFI drives it through the legacy list (board/ufs.c says the rest) */
+	if (!PE_parse_boot_argn("ufs_hci4", &hci4, sizeof(hci4))) {
+		uint32_t c8 = 0;
+
+		/* (core8 stage 2) c8=BITS, any of its bits, is ufs_hci4=1 too (board/ufs.c) */
+		if (PE_parse_boot_argn("c8", &c8, sizeof(c8)) && (c8 & 63) != 0) {
+			hci4 = 1;
+		}
+	}
 	/*
 	 * ufs_native_buffer=BYTES: each slot's buffer, whole blocks up to 4 MB (default 256 KB).
 	 * ufs_native_slots=N: how many slots carry reads, 1 to 31 (default 31).
@@ -1197,6 +1984,15 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
 	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
+	/* (core8) the SMMU look (ufs_hci4=1): ufs_smmu=0 skips it, ufs_sid= / ufs_smmu_pa= say where to look */
+	{
+		uint32_t look = 1;
+
+		PE_parse_boot_argn("ufs_smmu", &look, sizeof(look));
+		hc_smmu_skip = look == 0;
+	}
+	PE_parse_boot_argn("ufs_sid", &hc_sid, sizeof(hc_sid));
+	PE_parse_boot_argn("ufs_smmu_pa", &hc_smmu_pa, sizeof(hc_smmu_pa));
 	hc_at = loader->hc_pa;
 	if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff) || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
 	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
@@ -1237,6 +2033,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	    "completion %08x; task management list %08x:%08x, doorbell %08x, run %08x\n", baseu, base, loader->uefi_hi,
 	    loader->uefi_lo, db, rsr, cnr, tm_baseu, tm_base, tm_db, tm_rsr);
 	uefi_pa = (uint64_t)baseu << 32 | base;
+	if (hci4 && ver >= 0x400 && ver < 0x500) {
+		mem_cfg = hc_read(UFSHC_MEM_CFG);       /* (only read: 4.x's mode, legacy list or queues) */
+	}
 
 	if ((hce & 1) == 0) {
 		no = "the controller is not enabled";
@@ -1244,8 +2043,11 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "no device present or the transfer list not ready";
 	} else if ((rsr & 1) == 0) {
 		no = "the transfer list is not running";
-	} else if (ver < 0x200 || ver >= 0x400) {
-		no = "a controller version other than 2.x or 3.x";
+	} else if (ver < 0x200 || ver >= 0x500 || (ver >= 0x400 && !hci4)) {
+		no = hci4 ? "a controller version other than 2.x, 3.x or 4.x" :
+		    "a controller version other than 2.x or 3.x (ufs_hci4=1: 4.x as well, in its legacy single-doorbell mode)";
+	} else if (ver >= 0x400 && (mem_cfg & MEM_CFG_MCQ) != 0) {
+		no = "a UFSHCI 4.x controller in its multi-circular-queue mode (this driver drives the single-doorbell list)";
 	} else if (CAP_NUTRS(cap) < SLOTS) {
 		no = "fewer than 32 slots";
 	} else if ((cap & CAP_64AS) == 0) {
@@ -1259,6 +2061,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	} else if (pmap_valid_address(uefi_pa)) {
 		no = "UEFI's transfer list is in memory this kernel manages";
 	}
+	if (hci4 && ver >= 0x400 && ver < 0x500) {
+		hc_say("ufs: native: UFSHCI %x.%x (ufs_hci4=1): MEM_CFG %08x -- %s\n", ver >> 8, (ver >> 4) & 0xf, mem_cfg,
+		    (mem_cfg & MEM_CFG_MCQ) ? "multi-circular-queue mode: not this driver's" : "the legacy single-doorbell list, as 3.x");
+	}
 	if (no == NULL) {
 		/* UEFI's list and command descriptor (the page they are in), not cached here, only read */
 		hc_uefi_map_pa = uefi_pa & ~(uint64_t)PAGE_MASK;
@@ -1267,7 +2073,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_uefi_list = (volatile uint32_t *)(hc_uefi_map_va + (uefi_pa - hc_uefi_map_pa));
 		hc_say("ufs: native: UEFI's slot 0: %08x %08x %08x %08x %08x %08x %08x %08x\n", hc_uefi_list[0], hc_uefi_list[1],
 		    hc_uefi_list[2], hc_uefi_list[3], hc_uefi_list[4], hc_uefi_list[5], hc_uefi_list[6], hc_uefi_list[7]);
-		no = hc_uefi_slot0(uefi_upiu, &uefi_dw0);
+		hc_clean = hci4 != 0;
+		no = hc_uefi_slot0_nudged(hci4 ? loader->nudge : NULL, uefi_upiu, &uefi_dw0);
 		hc_say("ufs: native: UEFI's last command: UPIU %02x %02x %02x %02x, CDB %02x %02x %02x %02x %02x %02x %02x %02x "
 		    "%02x %02x\n", uefi_upiu[0], uefi_upiu[1], uefi_upiu[2], uefi_upiu[3], uefi_upiu[16], uefi_upiu[17],
 		    uefi_upiu[18], uefi_upiu[19], uefi_upiu[20], uefi_upiu[21], uefi_upiu[22], uefi_upiu[23], uefi_upiu[24],
@@ -1311,6 +2118,24 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_make_tur(&c, 0, (uint8_t)i);
 		if (hc_place(s, &c, 0) != 0) {
 			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
+			return false;
+		}
+	}
+	/* (core8) on a 4.x host: the SMMU must let the controller reach these buffers and the loader's area as they are */
+	if (hci4 && ver >= 0x400) {
+		struct hc_range r[SLOTS + 1];
+		uint32_t nr = 0;
+		const char *smmu;
+
+		r[nr].pa = loader->area_pa;
+		r[nr++].len = loader->area_size;
+		for (uint32_t i = 1; i <= slots; i++) {
+			r[nr].pa = hc_slots[i].data_pa;
+			r[nr++].len = hc_slot_buffer;
+		}
+		smmu = hc_smmu_check(r, nr);
+		if (smmu != NULL) {
+			hc_say("ufs: native: not used: %s; the storage is read through the loader\n", smmu);
 			return false;
 		}
 	}
