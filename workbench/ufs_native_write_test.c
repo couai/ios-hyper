@@ -347,6 +347,72 @@ own_keeps_it(void)
 	ufshc_own(false);
 }
 
+/* ufs_ah8=: the link's own sleep. Set only with the list this kernel's, as Linux encodes it; off on an error; awake at the end */
+static void
+sleeps_when_idle(void)
+{
+	static uint8_t b[BLOCK];
+	const char *given = getenv("UFS_CASE");
+	unsigned way = given != NULL ? (unsigned)atoi(given) : 0;
+	struct hc_cmd c;
+
+	in_with(2);
+	REG(UFSHC_CAP) = CAP_64AS | CAP_AH8 | 31;
+	REG(UFSHC_IS) = 1u << 10;
+	CHECK(ufshc_windows_set(two, 2) == 0, "set");
+	ufshc_writes_enable(true);
+	switch (way) {
+	case 0:         /* not asked for: never touched */
+		ufshc_own(true);
+		CHECK(REG(UFSHC_AHIT) == 0 && !hc_sleeps_idle, "AHIT %08x", REG(UFSHC_AHIT));
+		return;
+	case 1:         /* a controller without it */
+		boot_args = "ufs_ah8=5000";
+		REG(UFSHC_CAP) = CAP_64AS | 31;
+		ufshc_own(true);
+		CHECK(REG(UFSHC_AHIT) == 0 && logged("no auto-hibernate"), "AHIT %08x: %s", REG(UFSHC_AHIT), log_text);
+		return;
+	case 2:         /* HyperOS's 5 ms, 500 times 10 us; and off again when the list may go out */
+		boot_args = "ufs_ah8=5000";
+		CHECK(REG(UFSHC_AHIT) == 0, "not before the list is this kernel's");
+		ufshc_own(true);
+		CHECK(REG(UFSHC_AHIT) == (1u << 10 | 500) && hc_sleeps_idle, "AHIT %08x", REG(UFSHC_AHIT));
+		CHECK(ufshc_write(0, 100, b, 1) == 0 && ufshc_read(0, 100 * BLOCK, b, BLOCK) == 0 && hc_sleeps_idle, "works on");
+		ufshc_own(false);
+		CHECK(REG(UFSHC_AHIT) == 0 && !hc_sleeps_idle, "off: %08x", REG(UFSHC_AHIT));
+		return;
+	case 3:         /* a hibernate that failed: the command's own result stands, no more sleep */
+		boot_args = "ufs_ah8=5000";
+		ufshc_own(true);
+		REG(UFSHC_IS) |= 1u << 6;
+		CHECK(ufshc_write(0, 100, b, 1) == 0, "the write went");
+		CHECK(REG(UFSHC_AHIT) == 0 && !hc_sleeps_idle && hc_sleep_errors == 1 && logged("no more of it"), "off: %s", log_text);
+		return;
+	case 4:         /* the bit there before: not this one's */
+		boot_args = "ufs_ah8=5000";
+		REG(UFSHC_IS) |= 1u << 6;
+		ufshc_own(true);
+		CHECK(ufshc_write(0, 100, b, 1) == 0 && hc_sleeps_idle, "still on");
+		return;
+	case 5:         /* the end: one command to wake the link, then the timer stopped */
+		boot_args = "ufs_ah8=5000";
+		ufshc_own(true);
+		hc_make_tur(&c, 0, SLOT_PROOF);
+		CHECK(hc_place(&hc_slots[SLOT_PROOF], &c, 0) == 0, "placed");
+		hc_sleep_end();
+		CHECK(commands == 1 && asked[0].op == 0x00 && REG(UFSHC_UTRLDBR) == 0, "a TEST UNIT READY: %u", commands);
+		CHECK(REG(UFSHC_AHIT) == 0 && !hc_sleeps_idle, "AHIT %08x", REG(UFSHC_AHIT));
+		hc_sleep_end();
+		CHECK(commands == 1, "once");
+		return;
+	default:        /* the longest, and more than it */
+		boot_args = "ufs_ah8=99000000";
+		ufshc_own(true);
+		CHECK(REG(UFSHC_AHIT) == (3u << 10 | 1000), "AHIT %08x", REG(UFSHC_AHIT));
+		return;
+	}
+}
+
 /* the dry run's question: inside the windows given (not the driver's own), in bufferfuls */
 static void
 the_dry_runs_question(void)
@@ -478,7 +544,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
 		{ "off_by_default", off_by_default, 1 }, { "windows_once", windows_once, 6 }, { "a_write", a_write, 1 },
 		{ "outside_refused", outside_refused, 1 }, { "a_write_that_fails", a_write_that_fails, 1 },
-		{ "own_keeps_it", own_keeps_it, 1 }, { "the_dry_runs_question", the_dry_runs_question, 1 }, { "smmu_ways", smmu_ways, 10 },
+		{ "own_keeps_it", own_keeps_it, 1 }, { "sleeps_when_idle", sleeps_when_idle, 7 }, { "the_dry_runs_question", the_dry_runs_question, 1 }, { "smmu_ways", smmu_ways, 10 },
 	};
 
 	if (argc < 2) {

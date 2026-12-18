@@ -127,6 +127,12 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
 #define CAP_64AS            (1u << 24)
+#define CAP_AH8             (1u << 23)
+#define UFSHC_QCOM_H8_IN    0x2700
+#define UFSHC_QCOM_H8_OUT   0x270c
+#define AHIT_TIMER          0x3ffu
+#define AHIT_SCALE_SHIFT    10
+#define IS_HIBERNATE        ((1u << 5) | (1u << 6))         /* UHXS, UHES */
 #define HCS_DP              (1u << 0)
 #define HCS_UTRLRDY         (1u << 1)
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
@@ -212,8 +218,11 @@ static uint64_t hc_polls, hc_slot_waits, hc_slot_wait_ticks, hc_lock_ticks, hc_f
 static struct ufshc_window *hc_win;
 static uint32_t hc_win_n;
 static bool hc_win_sealed, hc_writes_on, hc_own;
+static volatile bool hc_sleeps_idle;            /* the link hibernates by itself when idle (hc_sleep_start) */
+static uint32_t hc_sleep_reg, hc_sleep_is;      /* AHIT as written; IS's hibernate bits that were there before */
+static uint64_t hc_sleep_errors;
 static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_write_refused, hc_syncs;
-static uint32_t hc_smmu_skip;                   /* ufs_smmu=0: the SMMU not looked at (a test) */
+static uint32_t hc_smmu_skip;                   /* ufs_smmu=0: the SMMU not looked at (only with the owner's OK) */
 static uint32_t hc_sid = 0x60;                  /* ufs_sid=: the controller's stream (SM8550/SM8650's; SM8850's assumed) */
 static uint64_t hc_smmu_pa = 0x15000000;        /* ufs_smmu_pa=: apps_smmu (pcie.c's SMMU_PHYS) */
 
@@ -1045,6 +1054,8 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
+static void hc_sleep_start(void), hc_sleep_look(void);
+
 /* Until the controller is done with the slot's command; then whether it went well. */
 static int
 hc_complete(struct hc_slot *s, const char *what, bool tur)
@@ -1085,6 +1096,7 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 		lck_mtx_unlock(&hc_lock);
 	}
 	hakios_barrier();
+	hc_sleep_look();
 	os_atomic_add(&hc_polls, polls, relaxed);
 	if (!tur) {
 		os_atomic_add(&hc_wait_us, hc_us_since(started), relaxed);
@@ -1380,8 +1392,90 @@ ufshc_own(bool on)
 	lck_mtx_lock(&hc_lock);
 	hc_own = on;
 	lck_mtx_unlock(&hc_lock);
+	if (on) {
+		hc_sleep_start();
+	} else if (hc_sleeps_idle) {
+		hc_sleeps_idle = false;
+		hc_write(UFSHC_AHIT, 0);
+	}
 	hc_say("ufs: native: this kernel's list %s\n", on ? "stays in for the rest of the run (own): nothing more of the loader's "
 	    "mailbox until the run ends" : "may go out again");
+}
+
+/* ---- the link asleep while nothing is asked ---- */
+
+/*
+ * UFSHCI's auto-hibernate (2026-12-18): with a time in AHIT the controller takes the link to HIBERN8 by itself once it
+ * has been idle that long, and back at the next doorbell. Boot-arg ufs_ah8=US (0, the default: never, as UEFI leaves it;
+ * 5000 is what HyperOS uses on popsicle). Only with the list this kernel's for the run (ufshc_own): the loader's own
+ * driver is never left with a link it did not put to sleep. The encoding is Linux's (ufshcd_us_to_ahit).
+ */
+static void
+hc_sleep_start(void)
+{
+	uint32_t us = 0, n, scale = 0, cap = hc_read(UFSHC_CAP);
+
+	if (!PE_parse_boot_argn("ufs_ah8", &us, sizeof(us)) || us == 0) {
+		return;
+	}
+	if ((cap & CAP_AH8) == 0) {
+		hc_say("ufs: native: ufs_ah8=%u: the controller has no auto-hibernate (CAP %08x)\n", us, cap);
+		return;
+	}
+	for (n = MIN(us, 1000000); n > AHIT_TIMER; n /= 10) {
+		scale++;
+	}
+	hc_sleep_is = hc_read(UFSHC_IS) & IS_HIBERNATE;
+	hc_sleep_reg = scale << AHIT_SCALE_SHIFT | n;
+	hc_write(UFSHC_AHIT, hc_sleep_reg);
+	if (hc_read(UFSHC_AHIT) != hc_sleep_reg) {
+		hc_say("ufs: native: ufs_ah8=%u: AHIT %08x asked, %08x read back: left off\n", us, hc_sleep_reg, hc_read(UFSHC_AHIT));
+		hc_write(UFSHC_AHIT, 0);
+		return;
+	}
+	hakios_barrier();
+	hc_sleeps_idle = true;
+	hc_say("ufs: native: the link sleeps after %u us idle (AHIT %08x; IS %08x)\n", us, hc_sleep_reg, hc_read(UFSHC_IS));
+}
+
+/* after a command: a hibernate that failed (IS.UHES/UHXS) turns it off for the rest of the run */
+static void
+hc_sleep_look(void)
+{
+	uint32_t is;
+
+	if (!hc_sleeps_idle || ((is = hc_read(UFSHC_IS)) & IS_HIBERNATE & ~hc_sleep_is) == 0) {
+		return;
+	}
+	if (os_atomic_inc(&hc_sleep_errors, relaxed) == 1) {
+		hc_write(UFSHC_AHIT, 0);
+		hc_sleeps_idle = false;
+		hc_say("ufs: native: the link's hibernate went wrong (IS %08x, HCS %08x): no more of it\n", is, hc_read(UFSHC_HCS));
+	}
+}
+
+/*
+ * Awake for good, for whoever has the controller next: slot 0's TEST UNIT READY (hc_prove left it there) wakes the link,
+ * and the timer is stopped in the time it then stays awake. At the run's end: no locks, the other processors stopped.
+ */
+static void
+hc_sleep_end(void)
+{
+	uint64_t t;
+
+	if (!hc_sleeps_idle) {
+		return;
+	}
+	hc_sleeps_idle = false;
+	if (hc_in && hc_read(UFSHC_UTRLDBR) == 0 && hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi) {
+		hc_write(UFSHC_UTRLDBR, 1u << SLOT_PROOF);
+		for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & (1u << SLOT_PROOF)) && hc_us_since(t) < 1000000;) {
+			__builtin_arm_yield();
+		}
+	}
+	hc_write(UFSHC_AHIT, 0);
+	hc_say_late("ufs: native: at the end: the link awake for good (AHIT %08x, IS %08x, doorbell %08x)\n", hc_read(UFSHC_AHIT),
+	    hc_read(UFSHC_IS), hc_read(UFSHC_UTRLDBR));
 }
 
 /* ---- the proof, and the switches ---- */
@@ -1417,7 +1511,7 @@ hc_uefi_slot0(uint8_t *upiu, uint32_t *dw0)
 }
 
 /*
- * (core8) The probe's look at UEFI's slot 0. The loader's last command before the jump is the flush of its log
+ * (core8, menu100) The probe's look at UEFI's slot 0. The loader's last command before the jump is the flush of its log
  * (run.c flush_log, slot.c menu_keep_log), and the probe runs before this kernel has asked the loader for anything: slot 0
  * then holds that flush. So the loader is asked for one plain read (nudge, board/ufs.c) and slot 0 looked at again, up to
  * 33 times (once round 32 slots, were UEFI's driver to take them in turn). What is accepted stays the same: a read.
@@ -1733,6 +1827,12 @@ hc_report(const char *when, bool late)
 		    hc_flight_hist[3], hc_flight_hist[4], hc_flight_hist[5]);
 		(late ? hc_say_late : hc_say)("ufs: native: %s: waiters spin %u us, then sleep: %llu slept; the poller %llu "
 		    "rounds, %llu doorbell reads\n", when, hc_spin_us, hc_sleeps, hc_poller_rounds, hc_poller_polls);
+	}
+	if (hc_sleep_reg != 0) {
+		/* (how often the hardware itself went to sleep and came back: Qualcomm's own counters, only read) */
+		(late ? hc_say_late : hc_say)("ufs: native: %s: the link's own sleep %s (AHIT %08x), slept %u times, woke %u, %llu "
+		    "errors\n", when, hc_sleeps_idle ? "on" : "off", hc_sleep_reg, hc_read(UFSHC_QCOM_H8_IN),
+		    hc_read(UFSHC_QCOM_H8_OUT), hc_sleep_errors);
 	}
 	if (hc_win_sealed || hc_write_refused != 0) {
 		(late ? hc_say_late : hc_say)("ufs: native: %s: writes %s: %llu WRITE(10) (%llu bytes), %llu cache flushes, %llu errors, "
@@ -2193,6 +2293,7 @@ hakios_ufs_quiesce(void)
 		hc_report("at the end", true);
 		return;
 	}
+	hc_sleep_end();
 	hc_in = false;
 	if (hc_leave) {
 		hc_say_late("ufs: native: at the end: this kernel's list LEFT IN for the loader to take back "

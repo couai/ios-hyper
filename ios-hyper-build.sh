@@ -171,7 +171,7 @@ step_boot() {
 	local cores="bootcpu=1 cpus=7" storage=""
 	case "${CORES:-7}" in
 	7) ;;
-	8) cores="cpus=8" storage=" ufs_native=1 c8=12" ;;
+	8) cores="cpus=8" storage=" ufs_native=1 c8=12 ufs_ah8=5000" ;;
 	*) die "CORES=${CORES}: 7 or 8" ;;
 	esac
 	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
