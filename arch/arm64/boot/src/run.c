@@ -723,6 +723,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
+	/*
+	 * (2026-12-18) The log's own write ends with a cache flush, and UEFI keeps its last command in slot 0 of its transfer list:
+	 * a kernel with every core its own (cpus=8, no bootcpu=) has nobody to ask for a read, and puts its own list in only over a
+	 * read there (drivers/board/ufshc.c, hc_uefi_slot0). So one read after it: block 1 of the first unit.
+	 */
+	for (uint32_t i = 0; block_enabled && i < block_shared.parts; i++) {
+		if (block_shared.part[i].flags & BLOCK_PART_UNIT) {
+			efi_block_io *bio = block_bios[i];
+
+			if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, 1, bio->media->block_size, block_buffer))) {
+				print("ufs: the read before the jump failed: the kernel may not take the storage itself\n");
+			}
+			break;
+		}
+	}
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
