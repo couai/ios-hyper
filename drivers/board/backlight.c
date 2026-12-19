@@ -1142,7 +1142,13 @@ hakios_dd_off(void)
  * display_colour=0: iOS's colour matrix is not shown, as before 12-19 (Night Shift and True Tone change nothing).
  */
 #define DD_DSPP(n)              (0x105000u + 0x8000u * (n))
-#define DD_PCC                  0x1700u         /* in the DSPP: 0 = off, 1 = on; the nine numbers from +0x10, row by row */
+#define DD_PCC                  0x1700u         /* in the DSPP: 0 = off, 1 = on; the nine numbers: below */
+/*
+ * Column by column: what red gives to red, green and blue, then what green gives, then blue (Qualcomm's own driver: +0x10, +0x1c
+ * and +0x28 for the colour that comes in, 4 bytes further for each that goes out). The first version had them row by row:
+ * green's share of red went the other way, and a warm white was yellow-green (the owner's eyes beside an iPhone, 2026-12-19).
+ */
+#define DD_PCC_FROM_TO(in, out) (0x10u + 12 * (in) + 4 * (out))
 #define DD_CTL_DSPP_FLUSH(n)    (0x13cu + 4 * (n))
 #define DD_DSPP_PCC             (1u << 4)
 
@@ -1203,7 +1209,7 @@ hakios_display_colour(const int64_t matrix[9])
 		vm_offset_t block = mdp + DD_DSPP(half) + DD_PCC;
 
 		for (unsigned i = 0; i < 9 && !neutral; i++) {
-			wr(block + 0x10 + 4 * i, pcc[i]);
+			wr(block + DD_PCC_FROM_TO(i % 3, i / 3), pcc[i]);
 		}
 		wr(block, neutral ? 0 : 1);
 	}

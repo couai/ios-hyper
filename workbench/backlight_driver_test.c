@@ -967,6 +967,40 @@ static const int64_t colour_none[9] = { COLOUR_ONE, 0, 0, 0, COLOUR_ONE, 0, 0, 0
 static const int64_t colour_warm[9] = { COLOUR_ONE, 0, 0, 0, COLOUR_ONE * 3 / 4, 0, 0, 0, COLOUR_ONE * 2 / 5 };
 static const int64_t colour_warmer[9] = { COLOUR_ONE, 0, 0, 0, COLOUR_ONE / 2, 0, 0, 0, COLOUR_ONE / 4 };
 
+/* what the display makes of white: its three numbers for a colour that goes out stand 12 bytes apart */
+static uint32_t
+white_out(unsigned half, unsigned out)
+{
+	const uint32_t *pcc = &mdp.taken[half][4];
+
+	return pcc[out] + pcc[3 + out] + pcc[6 + out];
+}
+
+/* one of the phone's own of 2026-12-19: red takes a share of the green and the blue there is */
+static void
+colour_shares(void)
+{
+	static const int64_t warm[9] = { COLOUR_ONE * 861 / 1000, COLOUR_ONE * 118 / 1000, COLOUR_ONE * 21 / 1000, 0,
+		                         COLOUR_ONE * 757 / 1000, COLOUR_ONE * 3 / 1000, 0, 0, COLOUR_ONE * 511 / 1000 };
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=500";
+	hakios_backlight_init();
+	settle();
+	profile.board = "popsicle";
+	CHECK(hakios_display_colour(warm), "warm: %s", log_text);
+	mdp_frame();
+	for (unsigned half = 0; half < 2; half++) {
+		uint32_t red = white_out(half, 0), green = white_out(half, 1), blue = white_out(half, 2);
+
+		CHECK(red >= 0x8000 - 8 && red <= 0x8000, "white keeps all its red: %u", red);
+		CHECK(green > 28700 && green < 29100 && blue > 23900 && blue < 24400, "orange, not green: %u %u %u", red, green, blue);
+		CHECK(mdp.taken[half][4 + 1] == 0 && mdp.taken[half][4 + 3] > 3000, "green goes into red, red not into green: %u, %u",
+		    mdp.taken[half][4 + 3], mdp.taken[half][4 + 1]);
+	}
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 static void
 colour_phone(const char *args)
 {
@@ -1054,7 +1088,7 @@ main(int argc, char **argv)
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
-		{ "colour", colour }, { "colour_not_taken", colour_not_taken }, { "colour_turned_off", colour_turned_off },
+		{ "colour", colour }, { "colour_shares", colour_shares }, { "colour_not_taken", colour_not_taken }, { "colour_turned_off", colour_turned_off },
 		{ "colour_other_board", colour_other_board },
 	};
 
