@@ -3,22 +3,22 @@
 # each step that writes). The work is done by tools/ios-hyper/phone/'s own scripts; this one finds the files, calls them and
 # says what is already done.
 #
-#   state         reads: one "name=value" line each (device slot active dsu menu battery free_gb)
-#   check         ios-hyper-setup.sh --check: would slot b take the menu? Copies files to /data/local/tmp, changes no partition
+#   state         reads: one "name=value" line each (device slot menu_slot active dsu menu service battery free_gb)
+#   check         ios-hyper-setup.sh --check: would the slot HyperOS is not in take the menu? Copies files to /data/local/tmp, changes no partition
 #   system GB     WRITES: iOS's storage (64, 128 or 256 GB) with the system in it (install-system.sh)
 #   finish        the end of "system", when the phone went away before it was done
-#   menu          WRITES slot b: the boot menu and iOS's start; the backups are copied to the computer
+#   menu          WRITES the slot HyperOS is not in (menu_slot): the boot menu and iOS's start; the backups are copied to the computer
 #   try           restarts the phone into fastboot and starts the menu from memory, once; writes nothing
-#   switch        slot b becomes the one that starts; the phone restarts
+#   switch        the menu's slot becomes the one that starts; the phone restarts
 #
 # In the environment: ADB and FASTBOOT, the programs (Windows' adb.exe and fastboot.exe too: the paths are translated for
-# them); OUT, the build's results; BACKUP, the folder for the backups.
+# them); OUT, the build's results; BACKUP, the folder for the backups
+# (~/ios-hyper-files/backup-slot-b, or -a: the menu's slot).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/../phone" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 ADB=${ADB:-adb} FASTBOOT=${FASTBOOT:-fastboot}
 OUT=${OUT:-$ROOT/build/ios-hyper/out}
-BACKUP=${BACKUP:-$HOME/ios-hyper-files/backup-slot-b}
 POLL=${IOS_HYPER_POLL:-2}
 TMP=/data/local/tmp
 export ADB FASTBOOT
@@ -57,7 +57,14 @@ in_hyperos() {
 	[ "$(adb shell getprop ro.product.device < /dev/null | tr -d '\r')" = popsicle ] || die "this is not a Xiaomi 17 Pro Max (popsicle)"
 	[ "$(root_ 'id -u')" = 0 ] || die "no root for the shell (allow \"Shell\" in KernelSU/Magisk)"
 }
-slot_a() { [ "$(adb shell getprop ro.boot.slot_suffix < /dev/null | tr -d '\r')" = _a ] || die "HyperOS is not running from slot a (guide, section 0): nothing was changed"; }
+# H: the slot HyperOS runs from; M: the other one, the menu's
+slots() {
+	case $(adb shell getprop ro.boot.slot_suffix < /dev/null | tr -d '\r') in
+		_a) H=a; M=b ;;
+		_b) H=b; M=a ;;
+		*) die "HyperOS does not say which slot it runs from: nothing was changed" ;;
+	esac
+}
 built() { local f; for f in "$@"; do [ -s "$OUT/$f" ] || die "no $OUT/$f: build first"; done; }
 copy_menu() {
 	built boot_b-avb.img
@@ -68,9 +75,10 @@ copy_menu() {
 
 case ${1:-} in
 state)
-	in_hyperos
+	in_hyperos; slots
 	echo "device=popsicle"
-	echo "slot=$(adb shell getprop ro.boot.slot_suffix < /dev/null | tr -d '\r_')"
+	echo "slot=$H"
+	echo "menu_slot=$M"
 	case $(root_ 'service call android.hardware.boot.IBootControl/default 1') in
 		*"00000000 00000001"*) echo active=b ;;
 		*"00000000 00000000"*) echo active=a ;;
@@ -78,11 +86,11 @@ state)
 	esac
 	[ "$(root_ 'gsi_tool status' | sed -n 1p)" = installed ] && echo dsu=installed || echo dsu=none
 	menu=none
-	if [ "$(root_ 'head -c 8 /dev/block/by-name/boot_b')" = 'ANDROID!' ]; then
+	if [ "$(root_ 'head -c 8 /dev/block/by-name/boot_'$M)" = 'ANDROID!' ]; then
 		menu=other
 		if [ -s "$OUT/boot_b-avb.img" ]; then
 			n=$(stat -c %s "$OUT/boot_b-avb.img")
-			[ "$(root_ "head -c $n /dev/block/by-name/boot_b | sha256sum" | cut -c1-64)" = "$(sha256sum "$OUT/boot_b-avb.img" | cut -c1-64)" ] && menu=same
+			[ "$(root_ "head -c $n /dev/block/by-name/boot_$M | sha256sum" | cut -c1-64)" = "$(sha256sum "$OUT/boot_b-avb.img" | cut -c1-64)" ] && menu=same
 		fi
 	fi
 	echo "menu=$menu"
@@ -91,29 +99,30 @@ state)
 	echo "free_gb=$(root_ 'df -k /data' | tail -1 | awk '{printf "%d", $4 * 1024 / 1e9}')"
 	;;
 check)
-	in_hyperos; slot_a; copy_menu
+	in_hyperos; copy_menu
 	root_rc "sh $TMP/ios-hyper-setup.sh --check $TMP/boot_b-avb.img $SHA"
 	;;
 system)
 	case ${2:-} in 64|128|256) ;; *) die "usage: phone.sh system 64|128|256" ;; esac
-	in_hyperos; slot_a; built system27.apfs
+	in_hyperos; built system27.apfs
 	bash "$HERE/install-system.sh" "$OUT/system27.apfs" "$2"
 	;;
 finish)
 	bash "$HERE/install-system.sh" --finish
 	;;
 menu)
-	in_hyperos; slot_a
+	in_hyperos; slots
 	[ "$(root_ 'gsi_tool status' | sed -n 1p)" = installed ] || die "iOS's storage is not on the phone yet: nothing was changed"
 	copy_menu
 	root_rc "sh $TMP/ios-hyper-setup.sh $TMP/boot_b-avb.img $SHA" || die "the setup stopped (its own last line says why)"
+	BACKUP=${BACKUP:-$HOME/ios-hyper-files/backup-slot-$M}
 	# the backups also on the computer; an earlier copy is kept (the first one is the phone as it was)
 	if [ ! -e "$BACKUP" ]; then
 		mkdir -p "$BACKUP.part"
-		adb pull $TMP/ios-hyper-backup/. "$BACKUP.part" < /dev/null > /dev/null || die "slot b is written, but its backups could not be copied to the computer (they are on the phone in $TMP/ios-hyper-backup)"
+		adb pull $TMP/ios-hyper-backup/. "$BACKUP.part" < /dev/null > /dev/null || die "slot $M is written, but its backups could not be copied to the computer (they are on the phone in $TMP/ios-hyper-backup)"
 		mv "$BACKUP.part" "$BACKUP"
 	fi
-	echo "phone.sh: slot b's backups: $BACKUP"
+	echo "phone.sh: slot $M's backups: $BACKUP"
 	;;
 try)
 	in_hyperos; built test-boot.img
@@ -128,9 +137,9 @@ try)
 	"$FASTBOOT" boot "$(file "$OUT/test-boot.img")" < /dev/null || die "fastboot could not start it"
 	;;
 switch)
-	in_hyperos; slot_a
+	in_hyperos; slots
 	adb push "$HERE/ios-hyper-switch.sh" $TMP/ < /dev/null > /dev/null
-	root_rc "sh $TMP/ios-hyper-switch.sh --no-reboot" || die "slot b did not become the active one"
+	root_rc "sh $TMP/ios-hyper-switch.sh --no-reboot" || die "slot $M did not become the active one"
 	adb reboot < /dev/null
 	;;
 *)

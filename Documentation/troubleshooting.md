@@ -108,7 +108,7 @@ If the kernel's build fails, look first at steps 1 and 2 of `kernel/build.sh` an
 The kernel's log comes back through the loader. Boot first with one core (`cpus=1`) and no hardware
 feature on ([porting.md](porting.md), step 4).
 
-While iOS runs (from slot b, with the cable in since it started), `tools/ios-hyper/windows/livelog.ps1 -Tag NAME`
+While iOS runs (from the boot menu, with the cable in since it started), `tools/ios-hyper/windows/livelog.ps1 -Tag NAME`
 follows the log on a Windows PC: every few seconds it asks the loader for a live copy (`fastboot oem log`, then
 `get_staged`) and appends only the new lines to `live-NAME.txt`. It only reads; nothing is written to the phone.
 

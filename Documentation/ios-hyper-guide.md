@@ -12,9 +12,10 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
 - **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, any HyperOS version (the build takes what depends
   on it from your own phone in step 3), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in
   HyperOS: as much as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
-- **HyperOS running from slot a.** The boot menu goes into slot b, so HyperOS must run from slot a. Check with
-  `adb shell getprop ro.boot.slot_suffix`: it should print `_a`. Right after a system update it may print `_b` (an update
-  installs into the other slot and switches to it); the setup in step 6 then stops and changes nothing.
+- **Two slots.** The phone has a slot a and a slot b, and HyperOS runs from one of them (`adb shell getprop
+  ro.boot.slot_suffix` prints `_a` or `_b`). The boot menu goes into the other one, whichever that is, also when it is
+  empty: the setup in step 6 fills it. HyperOS in slot a is what this has been used with; **HyperOS in slot b is new
+  (2026-12-19) and has not run on a phone yet**.
 - **A computer** with Linux, or Windows with **WSL 2** (Ubuntu 26.04 was used). Disk: about **80 GB free** on the
   computer (measured: ~31 GB the unpacked iOS, ~12 GB the outside projects, ~5 GB the results, ~10 GB the iOS
   download, ~7 GB the tools). Afterwards `build/ios-hyper/ios27` and the download can be deleted (~40 GB back; on
@@ -123,7 +124,7 @@ What comes out, in `build/ios-hyper/out/`:
 | File | What |
 |---|---|
 | `system27.apfs` | iOS itself (about 5 GB) |
-| `boot_b-avb.img` | The boot menu and iOS's start, for the phone's slot b |
+| `boot_b-avb.img` | The boot menu and iOS's start, for the slot HyperOS is not in (b or a: the same file) |
 | `test-boot.img` | The same, to try from memory first |
 
 Your phone gets its own identity (serial number, addresses) from a seed made on the first build and kept in
@@ -153,10 +154,10 @@ tools/ios-hyper/phone/install-system.sh --finish
 - A newer iOS system later: section 9 puts it on the phone and keeps your apps, photos and settings.
 - This step is new: if anything goes wrong, please report it.
 
-## 6. Put the boot menu and iOS on slot B
+## 6. Put the boot menu and iOS on the other slot
 
-iOS's start (its kernel and first files, about 85 MB) lives in the phone's second slot, **slot b**, which HyperOS does
-not use. This step writes it there, but leaves the phone starting HyperOS as before. Phone in HyperOS, connected:
+iOS's start (its kernel and first files, about 85 MB) lives in the slot HyperOS does not use: **slot b** when
+HyperOS runs from slot a, slot a when it runs from slot b. The setup finds out which by itself. This step writes it there, but leaves the phone starting HyperOS as before. Phone in HyperOS, connected:
 
 ```sh
 adb push build/ios-hyper/out/boot_b-avb.img tools/ios-hyper/phone/ios-hyper-setup.sh \
@@ -165,7 +166,7 @@ adb shell su -c 'sh /data/local/tmp/ios-hyper-setup.sh /data/local/tmp/boot_b-av
 ```
 
 The setup checks everything first, backs up what it changes into `/data/local/tmp/ios-hyper-backup/` (copy that to your
-computer), copies HyperOS's own firmware from slot a to slot b, writes slot b, and installs a small service that keeps the
+computer), copies HyperOS's own firmware from its slot to the menu's, writes the menu there, and installs a small service that keeps the
 menu after HyperOS starts. It does not switch slots: the phone still starts HyperOS.
 
 ## 7. Try it once from memory
@@ -177,10 +178,10 @@ fastboot boot build/ios-hyper/out/test-boot.img
 ```
 
 The boot menu shows: **Volume** keys move, **Power** chooses. Choose **iOS**: it starts from what step 6 wrote. (Without
-step 6 the menu says "iOS not found": the menu itself comes from memory, iOS's start always from slot b.) Restart and you
+step 6 the menu says "iOS not found": the menu itself comes from memory, iOS's start always from the menu's slot.) Restart and you
 are back in HyperOS.
 
-When it worked, make the menu permanent: slot b becomes the one the phone starts from.
+When it worked, make the menu permanent: its slot becomes the one the phone starts from.
 
 ```sh
 adb shell su -c 'sh /data/local/tmp/ios-hyper-switch.sh'
@@ -251,21 +252,23 @@ minutes. Keep the phone in HyperOS until it says "done", then start iOS from the
 
 ## 10. HyperOS updates
 
-A HyperOS system update writes into the other slot, and that is the menu's slot b. Updating with the menu installed has
+A HyperOS system update writes into the other slot, and that is the menu's. Updating with the menu installed has
 not been tried: before an update, go back to plain HyperOS (section 11, "the menu only"), update, then do steps 6 and 7 again.
 
-After an update HyperOS usually runs from **slot b** (`adb shell getprop ro.boot.slot_suffix` prints `_b`), and the setup
-in step 6 needs it in slot a: it stops and changes nothing. Making the menu go into whichever slot HyperOS is not using is
-planned; until then, a phone whose HyperOS runs from slot b cannot take the menu yet. This is about the slot, not about the
-HyperOS version.
+After an update HyperOS runs from the slot the menu was in, and the menu goes into the one HyperOS left. The setup in step 6
+does that only when both slots have the same core firmware (boot loaders, TrustZone and so on): after an update the old slot
+often still has the older one, and then the setup stops, says which part differs, and changes nothing. Please report it
+then; do not copy those partitions by hand. The build of step 4 must be one made after 2026-12-19 for a menu in slot a: an
+older one is refused. Copy the phone's files again (step 3, into a new folder) after an update.
 
 ## 11. Back to plain HyperOS
 
 - **The menu only:** `adb shell su -c 'touch /data/adb/ios-hyper.off'`, then in fastboot (**Power + Volume Down**):
-  `fastboot set_active a`. The phone starts HyperOS directly; slot b is left alone.
+  `fastboot set_active a` (`b` if HyperOS runs from slot b: the last line of the setup in step 6 says which). The phone
+  starts HyperOS directly; the menu's slot is left alone.
 - **iOS's storage too:** `adb shell su -c 'gsi_tool wipe'`.
 - **If the phone does not start:** hold **Power + Volume Down** until the fastboot screen stays, then
-  `fastboot set_active a` (or flash your backups from step 6).
+  `fastboot set_active a` (`b` if HyperOS runs from slot b), or flash your backups from step 6.
 
 ## Questions and problems
 

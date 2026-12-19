@@ -1595,6 +1595,11 @@ s2_loader(const char *arguments)
 	partition(DSU_IMAGE, "darwin", 4096, dsu_model_bytes() / 4096, 0, BLOCK_PART_DSU);
 	page->part[DSU_IMAGE].unit = 0xffff;
 	partition(BOOTB, "boot_b", 4096, BOOTB_BLOCKS, BOOTB_FIRST, 0);
+	{
+		uint8_t bundle[4096] = "IOSHBOOT";      /* (the boot menu's, at 8 MiB: the partition is the menu's) */
+
+		over_put(BOOTB_FIRST + (8ull << 20) / 4096, bundle, false);
+	}
 	partition(BOOT, "boot", 4096, 64, 2048, 0);
 	page->write_part_plus_one = DSU_IMAGE + 1;
 	page->write_first = S2_WRITE_FIRST;
@@ -1864,6 +1869,19 @@ s2_klog_not_blank(void)
 		lck_mtx_unlock(&ufs_klog_mtx);
 		CHECK(ufs_klog_part == BOOTB && !ufs_klog_writing && !win_sealed && native_w_n == 0 && ufs_klog_would == 2 &&
 		    logged("nothing written"), "looked at only: %s", log_text);
+	} else if (k == 4) {
+		/* HyperOS in slot b, the menu in slot a */
+		snprintf((char *)page->part[BOOTB].name, sizeof(page->part[BOOTB].name), "boot_a");
+		hakios_ufs_init();
+		CHECK(ufs_klog_part == BOOTB && ufs_klog_writing && win_sealed && win[0].first == KLOG_BLOCK && logged("of boot_a"),
+		    "the menu's slot a: %s", log_text);
+	} else if (k == 5) {
+		/* a boot partition without the menu (HyperOS's own), its window all zero: never taken */
+		memset(blk, 0, sizeof(blk));
+		over_put(BOOTB_FIRST + (8ull << 20) / 4096, blk, false);
+		hakios_ufs_init();
+		CHECK(ufs_klog_part == BLOCK_MAX_PARTS && !win_sealed && native_w_n == 0 && logged("the boot menu is in neither"),
+		    "refused: %s", log_text);
 	} else {
 		page->part[BOOTB].blocks -= 1;
 		hakios_ufs_init();
@@ -2013,7 +2031,7 @@ main(int argc, char **argv)
 		{ "dsu_through_its_extents", dsu_through_its_extents, 1 }, { "dsu_not_taken", dsu_not_taken, 6 },
 		{ "s2_dry_run", s2_dry_run, 1 }, { "s2_shadow", s2_shadow, 3 }, { "s2_idle_restore", s2_idle_restore, 1 },
 		{ "s2_native_writes", s2_native_writes, 2 }, { "s2_window_refuses", s2_window_refuses, 1 }, { "s2_not_taken", s2_not_taken, 1 },
-		{ "s2_extents_overlap", s2_extents_overlap, 1 }, { "s2_klog", s2_klog, 1 }, { "s2_klog_not_blank", s2_klog_not_blank, 4 },
+		{ "s2_extents_overlap", s2_extents_overlap, 1 }, { "s2_klog", s2_klog, 1 }, { "s2_klog_not_blank", s2_klog_not_blank, 6 },
 		{ "s2_own", s2_own, 2 }, { "s2_own_refused", s2_own_refused, 4 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },

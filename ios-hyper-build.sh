@@ -16,7 +16,8 @@
 #
 # What comes out, in $WORK/out:
 #   system27.apfs     the iOS system image  -> tools/ios-hyper/phone/install-system.sh (first install, into a DSU)
-#   boot_b-avb.img    the boot menu + iOS   -> tools/ios-hyper/phone/ios-hyper-setup.sh (slot b), Documentation guide
+#   boot_b-avb.img    the boot menu + iOS   -> tools/ios-hyper/phone/ios-hyper-setup.sh (boot_b, or boot_a when HyperOS
+#                     runs from slot b: the same image), Documentation guide
 #   test-boot.img     the same, to try from RAM first: fastboot boot test-boot.img (Xiaomi's fastboot)
 # Nothing here writes to the phone. Everything made from your phone and from Apple's files stays in $WORK.
 set -euo pipefail
@@ -161,7 +162,7 @@ step_uefi() { bash "$REPO/uefi/build.sh" "$PHONE" "$B/SILICIUM_UEFI.fd"; }
 step_loader() {
 	(cd "$REPO/arch/arm64/boot" && LOADER_CFLAGS=-DPAYLOAD_BASE=0xE0600000ULL LOADER_BASE=0xE8000000 bash ./build.sh)
 	python3 "$REPO/arch/arm64/boot/mkpayload.py" -o "$B/payload.bin" loader.efi="$REPO/arch/arm64/boot/loader.efi" \
-		--menu 0f100000:101:0 --autoboot boot_b --usb
+		--menu 0f100000:101:0 --autoboot boot_b,boot_a --usb
 }
 
 step_boot() {

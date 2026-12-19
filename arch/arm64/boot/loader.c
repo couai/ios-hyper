@@ -60,6 +60,7 @@
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 #include "src/slot.c"             /* the A/B slot flags of one GPT entry; the boot menu's Volume Up */
+#include "src/menu_slot.c"        /* which of the two boot partitions is the boot menu's own */
 #include "src/menu_screen.c"      /* the boot menu's screen: big words drawn into the framebuffer */
 #include "src/autoboot.c"         /* a start with no computer: what the host sends, read from a partition */
 

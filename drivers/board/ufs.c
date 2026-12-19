@@ -242,9 +242,10 @@ static bool ufs_dsu_native;                     /* its reads go through the exte
  *               loader if someone serves it (bootcpu=N, N != 0), else back to the loader at once (loader_return), saying
  *               why -- never a run with no storage.
  *   ufs_klog=1  the UFS log window: the live log (loader_live's head and ring, as the loader would get them) written
- *               every ufs_klog_secs (default 5) into the menu partition boot_b, bytes 88..90 MiB (after the bundle --
- *               at most 88 MiB -- before the loader's note at 92 MiB; boot_b's AVB hash covers its first 3.14 MiB
+ *               every ufs_klog_secs (default 5) into the menu's partition, bytes 88..90 MiB (after the bundle --
+ *               at most 88 MiB -- before the loader's note at 92 MiB; its AVB hash covers its first 3.14 MiB
  *               only), changed blocks only, header last, flushed; so a run on eight cores that hangs leaves its log.
+ *               The menu's: boot_b, or boot_a on a phone whose HyperOS is in slot b -- the one that holds the bundle.
  *               Taken only if those 2 MiB read now are all zero or all this format's. The previous run's is kept for
  *               kern.hakios.ufs_klog_prev and its end said. ufs_klog=2: the same looked at and computed, never written.
  *               Read from HyperOS: dd if=/dev/block/by-name/boot_b bs=1M skip=88 count=2 | strings
@@ -2332,7 +2333,7 @@ ufs_native_map_own(void)
 
 /* ---- (core8 stage 2) the UFS log window (ufs_klog, see ufs_nw above) ---- */
 
-#define UFS_KLOG_PART           "boot_b"
+#define UFS_KLOG_BUNDLE_AT      (8ULL << 20)            /* the loader's AUTOBOOT_OFFSET: "IOSHBOOT" in the menu's partition */
 #define UFS_KLOG_PART_BYTES     (96ULL << 20)
 #define UFS_KLOG_AT             (88ULL << 20)
 #define UFS_KLOG_BYTES          (2ULL << 20)
@@ -2456,14 +2457,50 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, ufs_klog_prev, CTLTYPE_OPAQUE | CTLFLAG_RD |
     "the previous run's UFS log window (ufs_klog): a header block, the head, the ring");
 
 /*
- * The window found and looked at (this kernel's list in, boot_b's unit mapped): its place, and that it is blank or this
+ * The boot menu's partition: the one of boot_b and boot_a that holds the menu's bundle (the other is HyperOS's own and is
+ * never written). BLOCK_MAX_PARTS without one, *why saying which of the two it was.
+ */
+static uint32_t
+ufs_klog_menu_part(const char **why)
+{
+	static const char *const names[] = { "boot_b", "boot_a" };
+	uint32_t found = BLOCK_MAX_PARTS;
+	uint8_t *blk = kalloc_data(4096, Z_WAITOK);
+
+	if (blk == NULL) {
+		*why = "no memory";
+		return BLOCK_MAX_PARTS;
+	}
+	*why = "neither boot_b nor boot_a";
+	for (unsigned i = 0; i < 2 && found == BLOCK_MAX_PARTS; i++) {
+		uint32_t part = ufs_entry(names[i]);
+
+		if (part == BLOCK_MAX_PARTS) {
+			continue;
+		}
+		if (ufs_lun[part] == 0xff || !ufshc_list_in()) {
+			*why = "the unit of the boot partitions is not read by this kernel's own driver";
+		} else if (ufs_part_bytes(part) < UFS_KLOG_BUNDLE_AT + 4096 ||
+		    ufs_read_native(part, UFS_KLOG_BUNDLE_AT, blk, 4096) != 0 || memcmp(blk, "IOSHBOOT", 8) != 0) {
+			*why = "the boot menu is in neither boot_b nor boot_a";
+		} else {
+			found = part;
+			*why = NULL;
+		}
+	}
+	kfree_data(blk, 4096);
+	return found;
+}
+
+/*
+ * The window found and looked at (this kernel's list in, its partition's unit mapped): its place, and that it is blank or this
  * log's. false: no window this run (said).
  */
 static bool
 ufs_klog_prepare(struct ufshc_window *w)
 {
-	uint32_t part = ufs_entry(UFS_KLOG_PART);
-	const char *why = NULL;
+	uint32_t part = BLOCK_MAX_PARTS;
+	const char *why = NULL, *name;
 	uint8_t *buf = NULL;
 	bool ours = false;
 
@@ -2471,13 +2508,11 @@ ufs_klog_prepare(struct ufshc_window *w)
 	    loader_live.log_ring_at == NULL || loader_live.log_wrapped == NULL || loader_live.log_head != UFS_KLOG_HEAD ||
 	    loader_live.log_ring != UFS_KLOG_RING) {
 		why = "the kernel's live log is not as this window keeps it";
-	} else if (part == BLOCK_MAX_PARTS) {
-		why = "no " UFS_KLOG_PART " partition";
+	} else if ((part = ufs_klog_menu_part(&why)) == BLOCK_MAX_PARTS) {
+		/* (why is said) */
 	} else if (ufs_page->part[part].block_size != 4096 || ufs_part_bytes(part) != UFS_KLOG_PART_BYTES ||
 	    (ufs_page->part[part].flags & (BLOCK_PART_UNIT | BLOCK_PART_DSU)) != 0) {
-		why = UFS_KLOG_PART " is not the menu's 96 MiB partition of 4096-byte blocks";
-	} else if (ufs_lun[part] == 0xff || !ufshc_list_in()) {
-		why = "its unit is not read by this kernel's own driver";
+		why = "it is not the menu's 96 MiB partition of 4096-byte blocks";
 	} else if ((buf = kalloc_data(UFS_KLOG_BYTES, Z_WAITOK)) == NULL) {
 		why = "no memory";
 	} else if (ufs_read_native(part, UFS_KLOG_AT, buf, UFS_KLOG_BYTES) != 0) {
@@ -2500,9 +2535,10 @@ ufs_klog_prepare(struct ufshc_window *w)
 	if (buf != NULL) {
 		kfree_data(buf, UFS_KLOG_BYTES);
 	}
+	name = part != BLOCK_MAX_PARTS ? (const char *)ufs_page->part[part].name : "the menu's partition";
 	if (why != NULL) {
-		printf("ufs: klog: no log window this run: %s (bytes %llu..%llu of " UFS_KLOG_PART ")\n", why, UFS_KLOG_AT,
-		    UFS_KLOG_AT + UFS_KLOG_BYTES - 1);
+		printf("ufs: klog: no log window this run: %s (bytes %llu..%llu of %s)\n", why, UFS_KLOG_AT,
+		    UFS_KLOG_AT + UFS_KLOG_BYTES - 1, name);
 		return false;
 	}
 	ufs_klog_part = part;
@@ -2512,8 +2548,8 @@ ufs_klog_prepare(struct ufshc_window *w)
 	w->lun = ufs_klog_lun;
 	w->first = ufs_klog_lba;
 	w->blocks = UFS_KLOG_BYTES / 4096;
-	printf("ufs: klog: the window is bytes %llu..%llu of " UFS_KLOG_PART " (LUN %u, blocks %llu..%llu): %s; %s\n", UFS_KLOG_AT,
-	    UFS_KLOG_AT + UFS_KLOG_BYTES - 1, ufs_klog_lun, ufs_klog_lba, ufs_klog_lba + w->blocks - 1, ours ? "this log's, from a run "
+	printf("ufs: klog: the window is bytes %llu..%llu of %s (LUN %u, blocks %llu..%llu): %s; %s\n", UFS_KLOG_AT,
+	    UFS_KLOG_AT + UFS_KLOG_BYTES - 1, name, ufs_klog_lun, ufs_klog_lba, ufs_klog_lba + w->blocks - 1, ours ? "this log's, from a run "
 	    "before" : "blank", ufs_klog == 1 ? "written every few seconds" : "ufs_klog=2: looked at only, never written");
 	return true;
 }

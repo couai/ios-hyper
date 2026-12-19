@@ -84,7 +84,7 @@ $fetches = 0
 Write-Host "livelog: writing $file (Ctrl+C to stop)"
 while ($true) {
   if (-not (Test-Loader)) {
-    Write-Host "livelog: no loader on USB (fastboot product xnuloader) -- is iOS running from slot b with the cable in since it started?"
+    Write-Host "livelog: no loader on USB (fastboot product xnuloader) -- is iOS running from the boot menu with the cable in since it started?"
     if ($Once) { exit 1 }
     Start-Sleep $Every; continue
   }

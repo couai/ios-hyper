@@ -14,8 +14,8 @@ struct payload_info {
 	const uint8_t *identity;        /* which iPhone Darwin is told it runs on (identity_given.c), when the payload says */
 	uint32_t identity_size;
 	int usb_mode;
-	const char *autoboot;          /* partitions to start from with no host (autoboot.c), "boot_b" */
-	const char *menu;              /* the boot menu of slot b: "TLMM:GPIO:SECONDS" (autoboot.c) */
+	const char *autoboot;          /* partitions to start from with no host (autoboot.c), "boot_b,boot_a" */
+	const char *menu;              /* the phone's boot menu: "TLMM:GPIO:SECONDS" (autoboot.c) */
 };
 
 /*

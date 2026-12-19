@@ -45,6 +45,14 @@ class Pulled:
             die(f'no {rel} in {self.root} (pull-phone.sh copies it)')
         return p
 
+    def slot(self, name):
+        """partition NAME of the slot HyperOS ran from, the only one pull-phone.sh copies: NAME_a.img or NAME_b.img"""
+        there = [f'partitions/{name}_{s}.img' for s in 'ab' if os.path.isfile(self.path(f'partitions/{name}_{s}.img'))]
+        if len(there) != 1:
+            die(f'{"both" if there else "neither"} {name}_a.img and {name}_b.img in {self.root}/partitions: copy the phone '
+                'again (pull-phone.sh) into a new folder')
+        return self.need(there[0])
+
     def find(self, name, under=('vendor', 'odm')):
         """the one file NAME in the pulled trees UNDER (links left out)"""
         hits = []
@@ -178,7 +186,7 @@ def main():
         die('BINARIES=Mu-Silicium\'s Binaries folder (with infiniti/: the OnePlus 15 drivers whose patches are ported)')
     dev = os.path.join(out, 'uefi/Binaries/popsicle')
     env = dict(os.environ, BINARIES=binaries, DEVICE=dev)
-    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'uefi-extract.py'), p.need('partitions/uefi_a.img'), dev],
+    subprocess.run([sys.executable, '-I', os.path.join(HERE, 'uefi-extract.py'), p.slot('uefi'), dev],
                    check=True, env=env)
     for cmd in (['uefi-port-patches.py', '--apply', 'SPMIDxe', 'ButtonsDxe', 'UsbConfigDxe', 'UsbMsdDxe'],
                 ['uefi-patch-pmic.py'], ['uefi-patch-tz.py']):
@@ -188,12 +196,14 @@ def main():
     copy(p.need('sys/firmware/fdt'), os.path.join(out, 'uefi/popsicle.dtb'))
 
     # --- the boot partition's verification block: at the offset its footer (the last 64 bytes, "AVBf") names
-    boot = open(p.need('partitions/boot_a.img'), 'rb').read()
+    # (the result keeps its name, boot_a-vbmeta.bin, for a phone whose HyperOS is in slot b too)
+    path = p.slot('boot')
+    name, boot = os.path.basename(path), open(path, 'rb').read()
     if boot[-64:-60] != b'AVBf':
-        die('boot_a.img has no AVB footer')
+        die(f'{name} has no AVB footer')
     offset = struct.unpack('>Q', boot[-64 + 20:-64 + 28])[0]
     if boot[offset:offset + 4] != b'AVB0':
-        die('boot_a.img: no vbmeta where its footer says')
+        die(f'{name}: no vbmeta where its footer says')
     open(os.path.join(out, 'boot_a-vbmeta.bin'), 'wb').write(boot[offset:offset + 4096])
     print(f'arrange-phone-files: {out}: fw/ ({len(os.listdir(fw))} files), fw-system/, sensors.pack, '
           f'uefi/Binaries/popsicle, uefi/popsicle.dtb, boot_a-vbmeta.bin')

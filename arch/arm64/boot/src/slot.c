@@ -8,7 +8,8 @@
  * control service makes a slot active (all of its entries, the boot LUN); the bootloader, finding the active slot's
  * boot_X unbootable, makes the other one active by itself -- what it did on 12-12 after a recovery that did not start.
  *
- * So this loader, started from slot b, needs to change one entry only: boot_b's. slot_flags("boot_b", set, clear)
+ * So this loader, started from the slot HyperOS is not in (slot b here; menu_slot.c says which), needs to change one entry
+ * only: that slot's boot partition's. slot_flags("boot_b", set, clear)
  * changes those bits in the primary GPT and in the backup, each with its CRCs, and reads both back. Nothing else of
  * the table is touched; an entry that already has the bits is not written.
  */
@@ -222,7 +223,8 @@ volume_up_pressed(void)
 /*
  * The menu's own log, for the next HyperOS start to read (popsicle has no logdump partition): the loader's log
  * buffer written into the menu's partition at 92 MiB (after the bundle, before the end at 96 MiB): "IOSHLOG1",
- * a 32-bit length, the text. Read from HyperOS: dd if=/dev/block/by-name/boot_b bs=1M skip=92 count=1 | strings
+ * a 32-bit length, the text. Read from HyperOS (boot_a when HyperOS is in slot b):
+ *   dd if=/dev/block/by-name/boot_b bs=1M skip=92 count=1 | strings
  */
 #define MENU_NOTE_OFFSET        (92ULL << 20)
 

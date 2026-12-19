@@ -193,9 +193,9 @@ function Test-Phone {
     if ($root -contains '0') { Write-Good (T 'root works (so the bootloader is unlocked)' 'root 正常（说明 bootloader 已解锁）') }
     elseif ($answers[3] -eq '1') { Write-Bad (T 'No root, and the phone says its bootloader is locked.' '没有 root，并且手机显示 bootloader 已锁定。') (T "Unlock the bootloader (Xiaomi's own way; it erases the phone), then root it with KernelSU." '请先按小米官方方式解锁 bootloader（会清除手机数据），再用 KernelSU 获取 root。'); return }
     else { Write-Bad (T 'No root for the computer.' '电脑没有 root 权限。') (T 'In KernelSU (or Magisk), allow root for "Shell", then try again.' '请在 KernelSU（或 Magisk）中允许“Shell”使用 root，然后重试。'); return }
-    $script:SlotA = $answers[1] -eq '_a'
-    if ($script:SlotA) { Write-Good (T 'HyperOS runs from slot a' '澎湃OS 从 a 槽运行') }
-    else { Write-Note (T "HyperOS runs from slot $($answers[1].TrimStart('_')), not a. You can build, but not install until HyperOS is back on slot a (guide, section 0)." "澎湃OS 从 $($answers[1].TrimStart('_')) 槽运行，不是 a 槽。可以构建，但在回到 a 槽之前无法安装（见指南第 0 节）。") }
+    $menu = @{ '_a' = 'b'; '_b' = 'a' }[$answers[1]]
+    if ($menu) { Write-Good (T "HyperOS runs from slot $($answers[1].TrimStart('_')), so the boot menu goes into slot $menu" "澎湃OS 从 $($answers[1].TrimStart('_')) 槽运行，启动菜单将写入 $menu 槽") }
+    else { Write-Bad (T 'HyperOS does not say which slot it runs from.' '澎湃OS 没有说明从哪个槽运行。') (T 'Restart the phone into HyperOS, then try again.' '请将手机重启到澎湃OS，然后重试。'); return }
     $space = (Invoke-Quiet $script:Adb @('shell', 'df -k /data | tail -1')) -join ' '
     if ($space -match '\s\d+\s+\d+\s+(\d+)\s+\d+%') {
         $gb = [math]::Floor([double]$Matches[1] * 1024 / 1e9)
@@ -320,8 +320,8 @@ function Wait-Enter([string]$text) { [void](Read-Host $text) }
 function Install-Phone {
     Write-Title (T 'On to the phone' '安装到手机')
     $state = Get-PhoneState
-    if ($state['slot'] -ne 'a') { throw (T "HyperOS does not run from slot a, so the menu cannot be installed yet (guide, section 0). Nothing was changed on the phone: $Guide" "澎湃OS 没有从 a 槽运行，暂时无法安装菜单（见指南第 0 节）。手机未做任何更改：$Guide") }
-    if ($state['dsu'] -eq 'installed' -and $state['menu'] -eq 'same' -and $state['service'] -eq 'yes' -and $state['active'] -eq 'b') {
+    $slot = $state['menu_slot']
+    if ($state['dsu'] -eq 'installed' -and $state['menu'] -eq 'same' -and $state['service'] -eq 'yes' -and $state['active'] -eq $slot) {
         Write-Good (T 'This build is already on the phone. Nothing to do.' '手机上已经是这个版本，无需操作。')
         return
     }
@@ -356,14 +356,14 @@ function Install-Phone {
         }
     }
 
-    # 2. the menu and iOS's start, on slot b
+    # 2. the menu and iOS's start, on the slot HyperOS is not in
     Write-Host ''
-    Write-Line (T "Step 2 of 3: the boot menu and iOS's start, on the phone's second slot (b). Its contents are backed up first, also to this PC." '第 2 步（共 3 步）：把启动菜单和 iOS 启动文件写入手机的第二槽（b）。会先备份原内容，并复制到这台电脑。')
+    Write-Line (T "Step 2 of 3: the boot menu and iOS's start, on the phone's second slot ($slot). Its contents are backed up first, also to this PC." "第 2 步（共 3 步）：把启动菜单和 iOS 启动文件写入手机的第二槽（$slot）。会先备份原内容，并复制到这台电脑。")
     if ($state['menu'] -eq 'same' -and $state['service'] -eq 'yes') { Write-Good (T 'already there' '已经写入') }
     else {
-        if (-not (Read-Yes (T 'Write slot b now?' '现在写入 b 槽吗？') -Phone)) { throw (T 'Stopped. Start this again to go on.' '已停止。重新运行即可继续。') }
+        if (-not (Read-Yes (T "Write slot $slot now?" "现在写入 $slot 槽吗？") -Phone)) { throw (T 'Stopped. Start this again to go on.' '已停止。重新运行即可继续。') }
         Invoke-Phone 'menu' -Show
-        if ($script:Code -ne 0) { throw (T "Slot b is not finished (the lines above say why). Help: $Issues" "b 槽没有完成（原因见上面的信息）。求助：$Issues") }
+        if ($script:Code -ne 0) { throw (T "Slot $slot is not finished (the lines above say why). Help: $Issues" "$slot 槽没有完成（原因见上面的信息）。求助：$Issues") }
     }
 
     # 3. once from memory, then for good

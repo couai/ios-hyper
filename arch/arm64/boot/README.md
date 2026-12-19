@@ -66,6 +66,7 @@ as when it was one file.
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |
 | `src/commands.c` | The commands taken over USB. |
 | `src/ramfb.c` | QEMU's display in the shape of the phone's screen. |
+| `src/menu_slot.c` | Which of the two boot partitions is the boot menu's own: the slot HyperOS does not run from. |
 
 `workbench/loader_test.c` runs the parts that are plain C (`base.c`, `devicetree.c`, `identity_given.c`, `nvram.c`,
 `payload.c`, `unit.c`) on the host, and `workbench/loader_window_test.c`, `loader_download_test.c`, `loader_dsu_test.c` and

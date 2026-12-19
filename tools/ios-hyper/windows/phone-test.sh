@@ -15,7 +15,7 @@ case $1 in
 	get-state) echo "$state" ;;
 	reboot) echo "reboot ${2:-}" >> "$T/log" ;;
 	push) echo "push $(for a in "${@:2}"; do basename "$a"; done | tr '\n' ' ')" >> "$T/log" ;;
-	pull) echo "pull" >> "$T/log"; mkdir -p "$3"; echo backup > "$3/boot_b.img" ;;
+	pull) echo "pull" >> "$T/log"; mkdir -p "$3"; echo backup > "$3/boot.img" ;;
 	shell) case "$*" in *ro.product.device*) printf '%s\r\n' "$device" ;; *slot_suffix*) printf '%s\r\n' "$slot" ;; esac ;;
 	exec-out)
 		c=${*:2}
@@ -26,7 +26,7 @@ case $1 in
 			*ios-hyper-setup.sh*) echo "${c#su -c }" | cut -c1-70 >> "$T/log"; echo "ios-hyper-setup: said"; echo "rc=$setup" ;;
 			*ios-hyper-switch.sh*) echo "switch" >> "$T/log"; echo "rc=$switch" ;;
 			*"head -c 8 "*) printf 'ANDROID!' ;;
-			*sha256sum*) sha256sum < "$T/$menu" ;;
+			*sha256sum*) [[ $c = *boot_$([ "$slot" = _a ] && echo b || echo a)* ]] && sha256sum < "$T/$menu" ;;
 			*service.d*) echo /data/adb/service.d/ios-hyper.sh ;;
 			*capacity*) echo 80 ;;
 			*"df -k"*) echo "/dev/x 900000000 1 200000000 1% /data" ;;
@@ -58,16 +58,22 @@ phone; expect "state" 0 '' state
 grep -qx menu=other "$T/said" && grep -qx active=a "$T/said" && grep -qx free_gb=204 "$T/said" || { echo "FAIL state's lines"; cat "$T/said"; bad=1; }
 phone menu=out/boot_b-avb.img active=1; expect "state, all there" 0 '' state
 grep -qx menu=same "$T/said" && grep -qx active=b "$T/said" || { echo "FAIL state's lines"; cat "$T/said"; bad=1; }
+grep -qx slot=a "$T/said" && grep -qx menu_slot=b "$T/said" || { echo "FAIL state's slots"; cat "$T/said"; bad=1; }
+phone slot=_b menu=out/boot_b-avb.img; expect "state, HyperOS in slot b" 0 '' state
+grep -qx menu=same "$T/said" && grep -qx slot=b "$T/said" && grep -qx menu_slot=a "$T/said" || { echo "FAIL state's slots"; cat "$T/said"; bad=1; }
 phone; expect "check" 0 "$files.*--check.*;" check
 phone setup=1; expect "check: the phone is refused" 1 "$files.*--check.*;" check
 phone; expect "menu" 0 "$files.sh /data/local/tmp/ios-hyper-setup.sh /data/local/tmp/boot.*;pull;" menu
-[ -s "$BACKUP/boot_b.img" ] || { echo "FAIL no backup"; bad=1; }
+[ -s "$BACKUP/boot.img" ] || { echo "FAIL no backup"; bad=1; }
 phone; expect "menu again: the first backup is kept" 0 "$files.sh [^;]*;" menu
 rm -rf "$BACKUP"
 phone setup=1; expect "menu: the setup stops, no backup pulled" 1 "$files.sh [^;]*;" menu
 phone dsu=normal; expect "menu without iOS's storage" 1 '' menu
-phone slot=_b; expect "menu from slot b" 1 '' menu
-phone slot=_b; expect "system from slot b" 1 '' system 64
+phone slot=_b; expect "menu, HyperOS in slot b" 0 "$files.sh [^;]*;pull;" menu
+grep -q "slot a's backups" "$T/said" || { echo "FAIL which slot's backups"; cat "$T/said"; bad=1; }
+rm -rf "$BACKUP"
+phone slot=; expect "menu: no slot said" 1 '' menu
+phone slot=_b; expect "switch, HyperOS in slot b" 0 'push ios-hyper-switch.sh tmp ;switch;reboot ;' switch
 phone; expect "system: a size that is not offered" 1 '' system 100
 phone; expect "system: iOS's storage is there already" 1 '' system 64
 phone device=pandora; expect "another phone" 1 '' menu

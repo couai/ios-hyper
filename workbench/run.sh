@@ -96,6 +96,10 @@ outdated identity_test || { python3 "$HERE/identity_test.py" 2>&1 | tail -3 || f
 echo "== iOS's system put on the phone and updated in place (tools/ios-hyper/phone/install-system.sh, update-system.py)"
 outdated update_system_test || { python3 "$HERE/update_system_test.py" 2>&1 | tail -3 || failed=1; }
 
+echo "== the boot menu put into the slot HyperOS is not in (tools/ios-hyper/phone/slot-test.sh, windows/phone-test.sh)"
+outdated slot_test || { "$HERE/../tools/ios-hyper/phone/slot-test.sh" 2>&1 | grep -v '^ok ' || true; [ "${PIPESTATUS[0]}" = 0 ] || failed=1; }
+outdated phone_test || { "$HERE/../tools/ios-hyper/windows/phone-test.sh" 2>&1 | grep -v '^ok ' || true; [ "${PIPESTATUS[0]}" = 0 ] || failed=1; }
+
 echo "== the Darwin image tool's helpers (darwin/tools/mkimage26.py)"
 outdated darwin_tools_test || { python3 "$HERE/darwin_tools_test.py" 2>&1 | tail -3 || failed=1; }
 
@@ -162,7 +166,7 @@ scenarios() {
 		timeout 120 $runner "$binary" "$scenario" || failed=1
 	done
 }
-for test in hid_keys_test bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test vbat_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test ufs_native_write_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+for test in hid_keys_test bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test loader_menu_slot_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test vbat_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test ufs_native_write_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
 	outdated "$test" && continue
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c

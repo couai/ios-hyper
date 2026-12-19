@@ -20,6 +20,12 @@ tags yet, so the current work is one section.
   next boot, and AirDrop switched off and on within a moment stayed silent ("No People Found"). Known: channel 44 only;
   devices meet with an AirDrop code the first time; a Mac may show the phone twice; tried with one MacBook, not with an
   iPhone, and what it costs the battery has not been measured. ([drivers.md](Documentation/drivers.md))
+- **HyperOS in slot b too.** The boot menu goes into whichever slot HyperOS does not run from; before, a phone whose HyperOS
+  was in slot b was refused. One image serves both: the menu looks for itself in the two boot partitions (`src/menu_slot.c`),
+  so that it never marks HyperOS's slot, and the setup, the switch, the service and "restart to iOS" ask HyperOS which slot it
+  is in. An empty slot is filled from HyperOS's. "Restart to iOS" took the phone's plain "done" for a refusal and did not
+  restart. Tested on made-up phones (`tools/ios-hyper/phone/slot-test.sh`), not yet on a real one with HyperOS in slot b.
+  ([the guide](Documentation/ios-hyper-guide.md))
 - **All eight cores on the Xiaomi 17 Pro Max.** The loader kept core 0 to serve the storage; now the kernel's own UFS
   driver can do all of it: it reads and writes on a UFSHCI 4.0 controller (`ufs_native=1`, `c8=BITS`), and with
   `cpus=8` and no `bootcpu=` core 0 is iOS's too. Writes go only into the blocks of iOS's data, through windows made from

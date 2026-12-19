@@ -29,8 +29,10 @@ done
 mkdir -p "$OUT/data/vendor/bluetooth"
 su_ 'cat /data/vendor/bluetooth/calibration.bin' > "$OUT/data/vendor/bluetooth/calibration.bin"
 
-# partitions (slot a: HyperOS'), each read whole
-for part in uefi_a boot_a modemst1 modemst2 fsg fsc; do
+# partitions (of the slot HyperOS runs from: the other one may be empty), each read whole
+slot=$(adb shell getprop ro.boot.slot_suffix | tr -d '\r')
+case $slot in _a|_b) ;; *) echo "pull-phone.sh: HyperOS does not say which slot it runs from ('$slot')" >&2; exit 1 ;; esac
+for part in uefi$slot boot$slot modemst1 modemst2 fsg fsc; do
 	echo "  partition $part"
 	su_ "cat /dev/block/by-name/$part" > "$OUT/partitions/$part.img"
 	want=$(su_ "blockdev --getsize64 /dev/block/by-name/$part" | tr -d '\r')

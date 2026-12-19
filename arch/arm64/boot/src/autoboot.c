@@ -163,13 +163,14 @@ autoboot_from(const char *name, struct payload_info *pi)
 }
 
 /*
- * (2026-12-12, slot b) payload entry "menu" = "TLMM:GPIO:SECONDS" (hex, decimal, decimal): this loader is the phone's
- * boot menu in slot b. It shows the choice and waits for the power button (SECONDS 0 = as long as it takes): the
+ * (2026-12-12) payload entry "menu" = "TLMM:GPIO:SECONDS" (hex, decimal, decimal): this loader is the phone's boot menu,
+ * in the slot HyperOS is not in: slot b when HyperOS runs from slot a, as written below, slot a when it runs from slot b
+ * (menu_slot.c finds which, for the same image in both). It shows the choice and waits for the power button (SECONDS 0 = as long as it takes): the
  * volume keys move the selection (iOS, HyperOS). HyperOS, and a bundle that is missing or wrong, make boot_X unbootable (slot.c) and reset: the
  * bootloader then starts slot a by itself, and HyperOS's ios-hyper service script makes slot b active again, so the
  * next start shows the menu. iOS marks boot_X successful first, so that its retries are not used up by iOS's restarts.
  */
-static const char *menu_slot_part;
+static const char *menu_slot_part;       /* the menu's own boot partition (menu_slot.c); NULL: our image is in neither */
 
 /* (ios-hyper 12-13) the run's log into the menu's partition (slot.c menu_keep_log), once iOS is chosen */
 static void
@@ -185,7 +186,15 @@ menu_to_hyperos(const char *why)
 	print("ios-hyper: %s: HyperOS (Volume Up pin %d lows of %d reads)\n", why, (uint64_t)menu_up_lows, (uint64_t)menu_up_reads);
 	flush_log();
 	menu_note(menu_slot_part);
-	if (menu_slot_part == NULL || !slot_flags(menu_slot_part, SLOT_UNBOOTABLE, SLOT_SUCCESSFUL)) {
+	if (menu_slot_part == NULL) {
+		/* (from memory, our image in neither slot: the active slot is HyperOS's, nothing to mark) */
+		print("ios-hyper: no slot of ours to mark: restarting\n");
+		flush_log();
+		BS->stall(2000000);
+		reboot();
+		return;
+	}
+	if (!slot_flags(menu_slot_part, SLOT_UNBOOTABLE, SLOT_SUCCESSFUL)) {
 		/*
 		 * (12-12, owner scared by a menu that sat on the logo for good) no waiting here: restart anyway. The slot
 		 * was not marked successful, so the bootloader counts this as a failed start and, after its retries, starts
@@ -651,29 +660,28 @@ charger_standby(void)
 static int
 autoboot(struct payload_info *pi)
 {
-	char name[40], first[40];
+	char name[40];
 	const char *p = pi->autoboot;
 
-	first[0] = 0;
 	if (pi->menu != NULL) {
+		unsigned there;
+
 		menu_seconds = 0;
 		menu_parse(pi->menu);
-		{
-			unsigned k = 0;
-
-			while (p[k] != 0 && p[k] != ',' && k + 1 < sizeof(first)) {
-				first[k] = p[k];
-				k++;
-			}
-			first[k] = 0;
-			menu_slot_part = first;
-		}
-		print("ios-hyper boot menu (%s): Volume Up pin %s\n", first, menu_tlmm ? "read" : "not given");
-		if (partition_named(first) == NULL) {
-			print("ios-hyper: no partition %s yet: connecting the UEFI's drivers\n", first);
+		print("ios-hyper boot menu (%s): Volume Up pin %s\n", p, menu_tlmm ? "read" : "not given");
+		menu_slot_part = menu_slot_find(p, &there);
+		if (menu_slot_part == NULL) {
+			print("ios-hyper: %d of its partitions there yet, our image in none: connecting the UEFI's drivers\n",
+			    (uint64_t)there);
 			connect_everything();
-			print("ios-hyper: partition %s %s\n", first, partition_named(first) != NULL ? "found" : "STILL MISSING");
+			menu_slot_part = menu_slot_find(p, &there);
 		}
+		if (menu_slot_part != NULL) {
+			print("ios-hyper: the menu's partition: %s\n", menu_slot_part);
+		} else {
+			print("ios-hyper: our image is in NONE of %s (%d there)\n", p, (uint64_t)there);
+		}
+		p = menu_slot_part != NULL ? menu_slot_part : "";        /* iOS's start: from there only */
 
 		{
 			/*
@@ -681,7 +689,7 @@ autoboot(struct payload_info *pi)
 			 * switched off (Xiaomi's boot loader says "normal"). The same start reason without the mark is a restart of
 			 * HyperOS with the cable in (or the cable into a phone HyperOS switched off): the menu.
 			 */
-			int off_mark = menu_off_mark(first, 0);
+			int off_mark = menu_off_mark(menu_slot_part, 0);
 			int by_charger = boot_reason_probe();
 
 			print("ios-hyper: start: the menu %s switch the phone off before\n", off_mark ? "DID" : "did not");
@@ -700,7 +708,7 @@ autoboot(struct payload_info *pi)
 
 		int chosen = 0;
 
-		if (menu_next_ios(first)) {
+		if (menu_next_ios(menu_slot_part)) {
 			print("ios-hyper: Restart to iOS (asked for in HyperOS): no menu\n");
 			menu_screen_boot();
 			chosen = 1;
@@ -745,22 +753,13 @@ autoboot(struct payload_info *pi)
 		print("autoboot: Volume Down held: not started (USB)\n");
 		return 0;
 	}
-	while (*p != 0) {
-		unsigned k = 0;
-
-		while (*p != 0 && *p != ',' && k + 1 < sizeof(name)) {
-			name[k++] = *p++;
-		}
-		name[k] = 0;
-		while (*p == ',') {
-			p++;
-		}
-		if (k > 0 && autoboot_from(name, pi)) {
+	while (menu_slot_next(&p, name, sizeof(name))) {
+		if (autoboot_from(name, pi)) {
 			if (pi->menu != NULL) {
 				/* (successful before the run: iOS's own restarts come back here, not to HyperOS) */
-				slot_flags(first, SLOT_SUCCESSFUL, SLOT_UNBOOTABLE);
+				slot_flags(menu_slot_part, SLOT_SUCCESSFUL, SLOT_UNBOOTABLE);
 				print("ios-hyper: iOS (Volume Up pin %d lows of %d reads)\n", (uint64_t)menu_up_lows, (uint64_t)menu_up_reads);
-				menu_note(first);
+				menu_note(menu_slot_part);
 				log_keep_hook = menu_keep_hook;      /* (the loader's log at the jump, the kernel's if it comes back: 93 MiB) */
 			}
 			return 1;
