@@ -8,9 +8,12 @@
  * an iPhone's always-on processor would have:
  *
  *   ambient light   page 0xff00 usage 4; events of type 12 (IOHIDEventCreateAmbientLightSensorEvent): the level
- *                   (field 0xc0000) and the illuminance (0xc000b) in lux, no colour (0xc0006 = 0) -- what CoreBrightness
- *                   reads (-[CBALSEvent initWithHIDEvent:andService:], iOS 27.0: type 12, 0xc0000 or 0xc000b). From
- *                   hw.sensors.lux (thousandths of a lux), at once on a change of a twentieth or more, else every 2 s.
+ *                   (field 0xc0000) and the illuminance (0xc000b) in lux -- what CoreBrightness reads
+ *                   (-[CBALSEvent initWithHIDEvent:andService:], iOS 27.0: type 12, 0xc0000 or 0xc000b) -- and, since
+ *                   2026-12-19, the light's colour for True Tone: colour space 1 (0xc0006), X Y Z (0xc0007 to 0xc0009,
+ *                   Y in lux) and the temperature (0xc000a). CoreBrightness takes the service for a colour sensor by its
+ *                   properties "crgb" (not 0) and "ALSSensorType" (9). From hw.sensors.light (lux, then kelvin, in
+ *                   thousandths: light_colour.h), at once on a change of a twentieth or more, else every 2 s.
  *   proximity       page 0xff00 usage 8; type 14 (IOHIDEventCreateProximtyEvent, Apple's spelling): near = large body
  *                   contact | receiver (0x41), far = 0. From hw.sensors.proximity, on each change and every 5 s.
  *   compass         page 0xff00 usage 0xa; type 21 (IOHIDEventCreateCompassEvent): x y z in uT on Darwin's axes. From
@@ -27,6 +30,8 @@
 #ifndef HAKIOS_HID_HUB_H
 #define HAKIOS_HID_HUB_H
 
+#include "light_colour.h"
+
 #define HUB_LOOK_MS             40      /* how often the kernel's numbers are looked at (the compass's pace) */
 #define HUB_LIGHT_AGAIN_MS      2000
 #define HUB_PROX_AGAIN_MS       5000
@@ -37,7 +42,10 @@
 #define HID_USAGE_PRESSURE      0x31    /* (HID sensor page 0x20: environmental, atmospheric pressure) */
 #define FIELD_ALS_LEVEL         0xc0000
 #define FIELD_ALS_COLOR_SPACE   0xc0006
+#define FIELD_ALS_X              0xc0007 /* ... 0xc0008 Y, 0xc0009 Z */
+#define FIELD_ALS_KELVIN        0xc000a
 #define FIELD_ALS_ILLUMINANCE   0xc000b
+#define ALS_TYPE_COLOUR         9
 #define PROX_NEAR_MASK          0x41    /* kIOHIDProximityDetectionLargeBodyContact | ...Receiver */
 
 typedef IOHIDEventRef (*hub_als_fn)(CFAllocatorRef, uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t);
@@ -141,6 +149,7 @@ hub_thread(__unused void *arg)
 	int32_t lux_sent = -1, prox_sent = -2;
 	uint64_t light_at = 0, prox_at = 0, pressure_at = 0;
 	uint32_t sequence = 0, wakes_seen;
+	int kelvin = LIGHT_KELVIN_DAY, kelvin_sent = 0, kelvin_said = 0;
 	int first = orientation_kernel_number("hw.sensors.wake_gestures");
 
 	wakes_seen = first > 0 ? (uint32_t)first : 0;
@@ -150,11 +159,18 @@ hub_thread(__unused void *arg)
 		uint64_t now = orientation_now_ms(), stamp = mach_absolute_time();
 		int lux = orientation_kernel_number("hw.sensors.lux"), prox = orientation_kernel_number("hw.sensors.proximity");
 		int pa = orientation_kernel_number("hw.sensors.pressure");
-		char text[96];
+		char text[96], light[160];
+		long long numbers[2];
+		bool coloured = false;
 
+		if (hub_set_double != NULL && hub_kernel_text("hw.sensors.light", light, sizeof(light)) &&
+		    sscanf(light, "%lld %lld", &numbers[0], &numbers[1]) == 2) {
+			coloured = true;
+			kelvin = light_kelvin(numbers[0], numbers[1], kelvin);
+		}
 		if (hub_als.service != NULL && lux >= 0 && hub_wanted(&hub_als) &&
 		    (lux_sent < 0 || now - light_at >= HUB_LIGHT_AGAIN_MS || (lux - lux_sent) * 20 > lux_sent ||
-		    (lux_sent - lux) * 20 > lux_sent)) {
+		    (lux_sent - lux) * 20 > lux_sent || abs(kelvin - kelvin_sent) * 20 > kelvin_sent)) {
 			IOHIDEventRef e = hub_als_create(NULL, stamp, lux / 1000, 0, 0, 0, 0, 0);
 
 			if (e != NULL) {
@@ -163,7 +179,23 @@ hub_thread(__unused void *arg)
 				if (hub_set_double != NULL) {
 					hub_set_double(e, FIELD_ALS_ILLUMINANCE, lux / 1000.0);
 				}
+				if (coloured) {
+					double xyz[3];
+
+					light_xyz(lux / 1000.0, kelvin, xyz);
+					IOHIDEventSetIntegerValue(e, FIELD_ALS_COLOR_SPACE, 1);
+					for (uint32_t i = 0; i < 3; i++) {
+						hub_set_double(e, FIELD_ALS_X + i, xyz[i]);
+					}
+					hub_set_double(e, FIELD_ALS_KELVIN, kelvin);
+					if (abs(kelvin - kelvin_said) * 10 > kelvin_said) {
+						say("hakios: hub: the light's colour: %d K (%d.%d lux), XYZ %.2f %.2f %.2f\n", kelvin, lux / 1000,
+						    lux % 1000 / 100, xyz[0], xyz[1], xyz[2]);
+						kelvin_said = kelvin;
+					}
+				}
 			}
+			kelvin_sent = kelvin;
 			hub_dispatch(&hub_als, e);
 			lux_sent = lux;
 			light_at = now;
@@ -195,14 +227,14 @@ hub_thread(__unused void *arg)
 /* one service, if its event call is there */
 static void
 hub_make(IOHIDEventSystemClientRef client, struct hub_service *h, const char *product, int page, int usage, void *call,
-    const char *call_name)
+    const char *call_name, CFDictionaryRef more)
 {
 	if (call == NULL) {
 		say("hakios: hub: this Darwin's IOKit has no %s: no %s service\n", call_name, h->name);
 		return;
 	}
 	h->said = -2;
-	h->service = make_service_kept(client, product, page, usage, false, &h->kept);
+	h->service = make_service_with(client, product, page, usage, false, &h->kept, more);
 	say("hakios: hub: %s service %p (page %#x, usage %#x)\n", h->name, (void *)h->service, page, usage);
 }
 
@@ -223,14 +255,31 @@ hub_start(IOHIDEventSystemClientRef client, IOHIDServiceClientRef buttons)
 	hub_compass_create = (hub_xyz_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateCompassEvent");
 	hub_pressure_create = (hub_pressure_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateAtmosphericPressureEvent");
 	hub_set_double = (hub_set_double_fn)dlsym(RTLD_DEFAULT, "IOHIDEventSetDoubleValue");
-	hub_make(client, &hub_als, "HakiOS ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_ALS, (void *)hub_als_create,
-	    "IOHIDEventCreateAmbientLightSensorEvent");
+	{
+		char light[160];
+		const int one = 1, type = ALS_TYPE_COLOUR;
+		const void *keys[] = { CFSTR("crgb"), CFSTR("ALSSensorType") };
+		const void *values[] = { CFNumberCreate(NULL, kCFNumberIntType, &one), CFNumberCreate(NULL, kCFNumberIntType, &type) };
+		CFDictionaryRef colour = NULL;
+
+		/* (a colour sensor only where the kernel tells the colour and this IOKit can put it into an event) */
+		if (hub_set_double != NULL && hub_kernel_text("hw.sensors.light", light, sizeof(light))) {
+			colour = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		}
+		hub_make(client, &hub_als, "HakiOS ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_ALS, (void *)hub_als_create,
+		    "IOHIDEventCreateAmbientLightSensorEvent", colour);
+		if (colour != NULL) {
+			CFRelease(colour);
+		}
+		CFRelease(values[0]);
+		CFRelease(values[1]);
+	}
 	hub_make(client, &hub_prox, "HakiOS proximity", HID_PAGE_APPLE_VENDOR, HID_USAGE_PROXIMITY, (void *)hub_prox_create,
-	    "IOHIDEventCreateProximtyEvent");
+	    "IOHIDEventCreateProximtyEvent", NULL);
 	hub_make(client, &hub_compass, "HakiOS compass", HID_PAGE_APPLE_VENDOR, HID_USAGE_COMPASS, (void *)hub_compass_create,
-	    "IOHIDEventCreateCompassEvent");
+	    "IOHIDEventCreateCompassEvent", NULL);
 	hub_make(client, &hub_pressure, "HakiOS barometer", HID_PAGE_SENSOR, HID_USAGE_PRESSURE, (void *)hub_pressure_create,
-	    "IOHIDEventCreateAtmosphericPressureEvent");
+	    "IOHIDEventCreateAtmosphericPressureEvent", NULL);
 	if (pthread_create(&thread, NULL, hub_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}

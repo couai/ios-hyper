@@ -68,6 +68,7 @@ What changed on the phone since the first release, oldest first.
 ## 2026-12-19
 
 - Night Shift works
+- True Tone works
 - Dynamic Island no longer shows in screenshots
 - Boot menu works with HyperOS on either slot
 - Safer memory use on 12 GB phones
@@ -86,7 +87,9 @@ tags yet, so the current work is one section.
   used to drop: the switch changed nothing. It now goes to the display's own colour blocks, behind its mixers, so it costs
   neither the processors nor the GPU anything and screenshots keep their colours. iOS's numbers are for linear light and the
   hardware's for encoded pixels: `drivers/board/colour_core.h` makes one into the other (`workbench/colour_test.c`).
-  `display_colour=0` turns it off. The backlight driver's test, left out since the port's own changes, runs again.
+  `display_colour=0` turns it off.
+  True Tone comes the same way: iOS is told the light's colour, which the sensor hub measures (`light_colour.h`, tested by
+  `workbench/light_colour_test.c`). The backlight driver's test, left out since the port's own changes, runs again.
 
 - **AirDrop on the Xiaomi 17 Pro Max.** Files go both ways between the phone and a Mac, while the phone stays on its Wi-Fi.
   The Wi-Fi chip has two radios: the second one now runs Apple's direct link (AWDL) on channel 44, as a silent access
