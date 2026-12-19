@@ -47,12 +47,11 @@ void board_awdl_tx_flush(void);                         /* after those of a beat
 void *BoardAWDLPublish(const char *name, unsigned unit, const uint8_t mac[6]);  /* the service, or NULL */
 void BoardAWDLSetMAC(void *service, const uint8_t mac[6]);
 void BoardAWDLUnpublish(void *service);
-/* the event ring's memory (64 KiB, mapped read-only as type 1) and its state page (4 KiB, type 2): made once */
-int BoardAWDLRingMemory(void **ring, uint32_t ring_size, volatile uint32_t **state);
 void BoardAWDLWake(uint64_t reference[8]);              /* sendAsyncResult64 */
-void BoardAWDLForget(uint64_t reference[8]);            /* releaseAsyncReference64 */
 
-/* ---- the registry's user client (BoardAWDL.cpp) -> awdl0.c ---- */
+/* ---- the registry's user clients (BoardAWDL.cpp) -> awdl0.c ---- */
+/* a client and its event ring's memory, not to be freed before board_awdl_uc_closed. 0, ENXIO or ENOSPC */
+int board_awdl_uc_open(void *client, void *ring, uint32_t size, volatile uint32_t *state);
 int board_awdl_uc_get(int32_t type, int32_t *val, void *out, uint32_t *length, uint32_t capacity);
 void board_awdl_uc_monitor(void *client, int start);
 void board_awdl_uc_arm(void *client, const uint64_t reference[8]);

@@ -56,6 +56,7 @@
 #include "awdl_apple80211.h"
 #include "awdl_radio.h"
 #include "awdl_link.h"
+#include "awdl_watch.h"
 #include "log.h"
 
 #define SIOCSA80211 0x802869c8UL
@@ -69,7 +70,6 @@ struct apple80211req {
 	user_addr_t req_data __attribute__((aligned(8)));
 };
 
-#define RING_SIZE       (64 * 1024)
 #define MAX_REQUEST     4096
 #define AWDL_MTU        1500    /* the radio's frames: management TX of at most ~1600 bytes */
 
@@ -105,13 +105,9 @@ static char g_name[16] = "awdl0";
 static bool g_creating, g_address_changing;
 static void *g_service;
 
-/* the event ring and wifip2pd's clients */
-static void *g_ring_buf;
-static volatile uint32_t *g_ring_state;
-static struct a80211_ring g_ring;
-static uint64_t g_async[8];
-static bool g_async_armed, g_monitoring;
-static void *g_event_client, *g_async_client;
+/* who watches awdl0's events: wifip2pd and wifid, each with a ring of its own */
+static struct awdl_watch g_watch = { .wake = BoardAWDLWake };
+static void *g_watch_only;      /* not NULL: what is told now is for this one alone (it has just begun) */
 
 /* ---- peers: what is installed in the IPv6 neighbour table, and told to wifip2pd ---- */
 struct peer_id {
@@ -428,24 +424,19 @@ rearm(void)
 	}
 }
 
-/* ---- events to wifip2pd ---- */
+/* ---- events to those who watch ---- */
 
 static void
 post_event(uint32_t event, const void *payload, uint32_t length)
 {
 	static unsigned said;
 
-	if (!g_monitoring || g_ring_buf == NULL) {
-		return;
-	}
-	if (a80211_ring_post(&g_ring, event, g_name, payload, length)) {
-		if (said++ < 2) {
-			SAY("event ring full: event %u dropped (%u so far)\n", event, g_ring.dropped);
+	awdl_watch_post(&g_watch, g_watch_only, event, g_name, payload, length);
+	if (g_watch.dropped != said) {
+		if (said == 0) {
+			SAY("an event ring is full: event %u dropped\n", event);
 		}
-		return;
-	}
-	if (g_async_armed && g_async_client == g_event_client) {
-		BoardAWDLWake(g_async);
+		said = g_watch.dropped;
 	}
 }
 
@@ -1164,7 +1155,7 @@ board_awdl_init(const uint8_t station_mac[6])
 	g_deferred = g_timer != NULL ? thread_call_allocate_with_options(deferred_work, NULL, THREAD_CALL_PRIORITY_HIGH,
 	    THREAD_CALL_OPTIONS_ONCE) : NULL;
 	g_create = g_deferred != NULL ? thread_call_allocate(create_interface, NULL) : NULL;
-	if (g_create == NULL || BoardAWDLRingMemory(&g_ring_buf, RING_SIZE, &g_ring_state) != 0) {
+	if (g_create == NULL) {
 		SAY("not available: no memory for it\n");
 		return;
 	}
@@ -1177,7 +1168,6 @@ board_awdl_init(const uint8_t station_mac[6])
 	awdl_core_init(g_core, &host, &cfg);
 	switch_awdl_core_set_channels(g_core, 0x2, now_tsf());  /* channel 44 alone */
 	switch_awdl_core_radio_ready(g_core, 0);
-	a80211_ring_init(&g_ring, g_ring_buf, RING_SIZE, g_ring_state);
 	g_core_ready = true;
 	g_capable = 1;
 	lck_mtx_unlock(&g_lock);
@@ -1409,7 +1399,7 @@ board_awdl_rx(const uint8_t *frame, size_t length, uint64_t tsf_us, int has_tsf,
 			.rssi = has_rssi ? rssi : (int8_t)-60,
 		};
 
-		if (awdl_core_rx(g_core, frame, length, &meta) && g_monitoring) {
+		if (awdl_core_rx(g_core, frame, length, &meta) && awdl_watch_count(&g_watch)) {
 			size_t size = switch_a80211_awdl_action_rx(event, sizeof(event), frame, length, &meta);
 
 			if (size) {
@@ -1423,7 +1413,7 @@ board_awdl_rx(const uint8_t *frame, size_t length, uint64_t tsf_us, int has_tsf,
 	drain();
 }
 
-/* ---- wifip2pd's user client (BoardAWDL.cpp) ---- */
+/* ---- the user clients (BoardAWDL.cpp) ---- */
 
 int
 board_awdl_uc_get(int32_t type, int32_t *val, void *out, uint32_t *length, uint32_t capacity)
@@ -1439,6 +1429,20 @@ board_awdl_uc_get(int32_t type, int32_t *val, void *out, uint32_t *length, uint3
 	return e;
 }
 
+int
+board_awdl_uc_open(void *client, void *ring, uint32_t size, volatile uint32_t *state)
+{
+	int e;
+
+	if (!g_core_ready) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&g_lock);
+	e = awdl_watch_open(&g_watch, client, ring, size, state) ? ENOSPC : 0;
+	lck_mtx_unlock(&g_lock);
+	return e;
+}
+
 void
 board_awdl_uc_monitor(void *client, int start)
 {
@@ -1446,19 +1450,9 @@ board_awdl_uc_monitor(void *client, int start)
 		return;
 	}
 	lck_mtx_lock(&g_lock);
-	if (start) {
-		if (g_event_client != NULL && g_event_client != client) {
-			SAY("a second event monitor on %s takes the ring over\n", g_name);
-			if (g_async_armed && g_async_client != client) {
-				BoardAWDLForget(g_async);
-				g_async_armed = false;
-				g_async_client = NULL;
-			}
-		}
-		g_event_client = client;
-		a80211_ring_init(&g_ring, g_ring_buf, RING_SIZE, g_ring_state);
-		g_monitoring = true;
-		SAY("wifip2pd watches %s's events\n", g_name);
+	if (awdl_watch_start(&g_watch, client, start != 0) == 0 && start) {
+		SAY("%s's events are watched by %u\n", g_name, awdl_watch_count(&g_watch));
+		g_watch_only = client;
 		post_event(A80211_M_AWDL_SYNC_STATE_CHANGED, NULL, 0);
 		if (switch_a80211_awdl_active(&g_facade)) {
 			for (unsigned i = 0; i < AWDL_MAX_PEERS; i++) {
@@ -1470,18 +1464,7 @@ board_awdl_uc_monitor(void *client, int start)
 				}
 			}
 		}
-	} else {
-		if (g_event_client == client) {
-			g_monitoring = false;
-			g_event_client = NULL;
-		}
-		if (g_async_client == client) {
-			if (g_async_armed) {
-				BoardAWDLForget(g_async);
-			}
-			g_async_armed = false;
-			g_async_client = NULL;
-		}
+		g_watch_only = NULL;
 	}
 	lck_mtx_unlock(&g_lock);
 }
@@ -1493,21 +1476,17 @@ board_awdl_uc_arm(void *client, const uint64_t reference[8])
 		return;
 	}
 	lck_mtx_lock(&g_lock);
-	if (g_async_armed) {
-		BoardAWDLForget(g_async);
-	}
-	memcpy(g_async, reference, sizeof(g_async));
-	g_async_armed = true;
-	g_async_client = client;
-	if (g_event_client == client && g_monitoring && g_ring.state != NULL &&
-	    __atomic_load_n(&g_ring.state[0], __ATOMIC_ACQUIRE) != __atomic_load_n(&g_ring.state[1], __ATOMIC_ACQUIRE)) {
-		BoardAWDLWake(g_async);
-	}
+	awdl_watch_arm(&g_watch, client, reference);
 	lck_mtx_unlock(&g_lock);
 }
 
 void
 board_awdl_uc_closed(void *client)
 {
-	board_awdl_uc_monitor(client, 0);
+	if (!g_core_ready) {
+		return;
+	}
+	lck_mtx_lock(&g_lock);
+	awdl_watch_close(&g_watch, client);
+	lck_mtx_unlock(&g_lock);
 }

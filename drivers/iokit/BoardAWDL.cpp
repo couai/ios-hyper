@@ -10,7 +10,7 @@
  *   selector 1  "use the user client when possible": no (the requests stay ioctls on awdl0);
  *   selector 5  "events through the user client": yes;   selector 7  "DriverKit": no;
  *   selector 3/4 start/stop watching the event ring;      selector 2  the wake-up (an async reference);
- *   memory type 1: the 64 KiB event ring, read-only;      type 2: its read/write offsets, read-write.
+ *   memory type 1: the 64 KiB event ring, read-only;      type 2: its read/write offsets, read-write; each client's own.
  * Every state is awdl0.c's, under its lock; this file holds none of its own while it calls there.
  */
 #include <IOKit/IOBSD.h>
@@ -29,7 +29,7 @@
 #define AWDL_CLIENT_PROCESS     "wifip2pd,wifid"
 #define AWDL_CLIENT_ENTITLEMENT "com.apple.wifi_awdl.event_monitor"
 
-static IOBufferMemoryDescriptor *gRingMemory, *gStateMemory;
+#define RING_SIZE               (64 * 1024)
 
 extern "C" void loader_log_line(const char *line);     /* (osfmk/arm64/loader_return.c: the log seen while the phone runs) */
 
@@ -51,6 +51,8 @@ class BoardAWDLUserClient : public IOUserClient
 	OSDeclareDefaultStructors(BoardAWDLUserClient);
 
 public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose() APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
@@ -63,9 +65,45 @@ public:
 
 private:
 	IOReturn passthrough(IOExternalMethodArguments *a);
+
+	IOBufferMemoryDescriptor *fRing, *fState;       /* (NULL: OSObject's memory comes zeroed) */
 };
 
 OSDefineMetaClassAndStructors(BoardAWDLUserClient, IOUserClient);
+
+bool
+BoardAWDLUserClient::start(IOService *provider)
+{
+	const IOOptionBits options = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryKernelUserShared;
+	int e;
+
+	if (!IOUserClient::start(provider)) {
+		return false;
+	}
+	fRing = IOBufferMemoryDescriptor::withOptions(options, RING_SIZE, PAGE_SIZE);
+	fState = IOBufferMemoryDescriptor::withOptions(options, PAGE_SIZE, PAGE_SIZE);
+	if (fRing == NULL || fState == NULL) {
+		stop(provider);
+		return false;
+	}
+	bzero(fState->getBytesNoCopy(), PAGE_SIZE);
+	e = board_awdl_uc_open(this, fRing->getBytesNoCopy(), RING_SIZE, (volatile uint32_t *)fState->getBytesNoCopy());
+	if (e) {
+		say("BoardAWDL: no place for another client (%d)\n", e);
+		stop(provider);
+		return false;
+	}
+	return true;
+}
+
+void
+BoardAWDLUserClient::free()
+{
+	board_awdl_uc_closed(this);     /* (nothing writes to its ring from here on) */
+	OSSafeReleaseNULL(fRing);
+	OSSafeReleaseNULL(fState);
+	IOUserClient::free();
+}
 
 IOReturn
 BoardAWDLUserClient::clientClose()
@@ -78,7 +116,7 @@ BoardAWDLUserClient::clientClose()
 IOReturn
 BoardAWDLUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-	IOBufferMemoryDescriptor *md = type == 1 ? gRingMemory : type == 2 ? gStateMemory : NULL;
+	IOBufferMemoryDescriptor *md = type == 1 ? fRing : type == 2 ? fState : NULL;
 
 	if (md == NULL) {
 		return kIOReturnBadArgument;
@@ -214,36 +252,10 @@ public:
 
 OSDefineMetaClassAndStructors(BoardAWDLInterface, IOService);
 
-extern "C" int
-BoardAWDLRingMemory(void **ring, uint32_t ring_size, volatile uint32_t **state)
-{
-	const IOOptionBits options = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryKernelUserShared;
-
-	if (gRingMemory == NULL) {
-		gRingMemory = IOBufferMemoryDescriptor::withOptions(options, ring_size, PAGE_SIZE);
-	}
-	if (gStateMemory == NULL) {
-		gStateMemory = IOBufferMemoryDescriptor::withOptions(options, PAGE_SIZE, PAGE_SIZE);
-	}
-	if (gRingMemory == NULL || gStateMemory == NULL) {
-		return -1;
-	}
-	bzero(gStateMemory->getBytesNoCopy(), PAGE_SIZE);
-	*ring = gRingMemory->getBytesNoCopy();
-	*state = (volatile uint32_t *)gStateMemory->getBytesNoCopy();
-	return 0;
-}
-
 extern "C" void
 BoardAWDLWake(uint64_t reference[8])
 {
 	BoardAWDLUserClient::wake(reference);
-}
-
-extern "C" void
-BoardAWDLForget(uint64_t reference[8])
-{
-	(void)reference;        /* (the reference holds no right of its own here: the port goes with the client) */
 }
 
 extern "C" void *
