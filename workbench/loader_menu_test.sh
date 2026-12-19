@@ -8,7 +8,7 @@
 #
 #   workbench/loader_menu_test.sh LOADER.EFI
 #
-# Left out (exit 0, saying so) where qemu-system-aarch64, an aarch64 UEFI firmware or sfdisk is not installed.
+# Left out (exit 0, saying so) where qemu-system-aarch64 or an aarch64 UEFI firmware is not installed.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LOADER=${1:?usage: loader_menu_test.sh LOADER.EFI}
@@ -16,14 +16,13 @@ HAKIOS=$(cd "$HERE/.." && pwd)
 export HAKIOS
 # shellcheck source=../build.config.qemu
 source "$HAKIOS/${QEMU_BUILD_CONFIG:-build.config.qemu}"
-PATH=$PATH:/usr/sbin:/sbin
 FIRMWARE=
 # shellcheck disable=SC2086  # (a list of places, one a word)
 for code in $QEMU_FIRMWARE $QEMU_FIRMWARE_PLACES; do
 	[ -f "$code" ] && FIRMWARE=$code && break
 done
-if ! command -v "$QEMU" > /dev/null || [ -z "$FIRMWARE" ] || ! command -v sfdisk > /dev/null; then
-	echo "loader_menu_test: no $QEMU, aarch64 UEFI firmware or sfdisk here: left out"
+if ! command -v "$QEMU" > /dev/null || [ -z "$FIRMWARE" ]; then
+	echo "loader_menu_test: no $QEMU or aarch64 UEFI firmware here: left out"
 	exit 0
 fi
 W=$(mktemp -d)
@@ -32,7 +31,7 @@ failed=0
 
 cat > "$W/disk.py" <<'PY'
 """disk.py make DISK HYPEROS CASE | state DISK | kernel FILE"""
-import hashlib, os, struct, subprocess, sys, zlib
+import hashlib, os, struct, sys, uuid, zlib
 sys.path.insert(0, os.path.join(os.environ['HAKIOS'], 'tools/ios-hyper'))
 MB, BS = 1 << 20, 4096
 AT = {'boot_a': 1 * MB, 'boot_b': 97 * MB}
@@ -66,14 +65,27 @@ def tables(d):
 def name(e):
     return e[56:128].decode('utf-16le').rstrip('\0')
 
+def gpt(size):
+    """a disk of 4096-byte blocks with the two partitions: the protective MBR, the GPT and its backup at the end"""
+    d, last, count = bytearray(size), size // BS - 1, 128
+    d[446:462] = struct.pack('<B3sB3sII', 0, b'\0\2\0', 0xee, b'\xff\xff\xff', 1, last)
+    d[510:512] = b'\x55\xaa'
+    kind = uuid.UUID('20117f86-e985-4357-b9ee-374bc1d8487d').bytes_le
+    table = b''.join(struct.pack('<16s16sQQQ72s', kind, uuid.uuid4().bytes_le, a // BS, (a + 96 * MB) // BS - 1, 0,
+                                 n.encode('utf-16le')) for n, a in AT.items()).ljust(count * 128, b'\0')
+    blocks, disk = len(table) // BS, uuid.uuid4().bytes_le
+    for mine, other, ents in ((1, last, 2), (last, 1, last - blocks)):
+        h = bytearray(struct.pack('<8sIIIIQQQQ16sQIII', b'EFI PART', 0x10000, 92, 0, 0, mine, other, 2 + blocks, last - blocks - 1,
+                                  disk, ents, count, 128, zlib.crc32(table)))
+        struct.pack_into('<I', h, 16, zlib.crc32(h))
+        d[mine * BS:mine * BS + 92] = h
+        d[ents * BS:ents * BS + len(table)] = table
+    return d
+
 def make(path, hyperos, case):
     import mkrecovery
     menu = 'boot_b' if hyperos == 'boot_a' else 'boot_a'
-    with open(path, 'wb') as f:
-        f.truncate(200 * MB)
-    subprocess.run(['sfdisk', '-q', '--sector-size', str(BS), path], check=True, text=True, input=
-                   'label: gpt\n' + ''.join(f'start={a // BS}, size={96 * MB // BS}, name={n}\n' for n, a in AT.items()))
-    d = bytearray(open(path, 'rb').read())
+    d = gpt(200 * MB)
     # priority 3, retries 7; the active bit is the started slot's: the menu's, or HyperOS's for a menu from memory
     for lba, h, ents, n, size, table in list(tables(d)):
         for i in range(n):

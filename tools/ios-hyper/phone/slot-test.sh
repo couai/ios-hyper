@@ -36,10 +36,12 @@ image() { # FILE NAMES
 image "$T/new.img" boot_b,boot_a
 image "$T/old.img" boot_b
 
+# a slot as the boot control service counts them
+number() { if [ "$1" = a ]; then echo 0; else echo 1; fi; }
 phone() { # HYPEROS MENU
 	H=$1 M=$2
 	rm -rf "$T/phone"; mkdir -p "$BN" "$T/phone/data/local/tmp" "$T/phone/data/adb/service.d"
-	echo "slot=_$H" > "$T/props"; echo $([ "$H" = a ] && echo 0 || echo 1) > "$T/active"; : > "$T/log"
+	echo "slot=_$H" > "$T/props"; number "$H" > "$T/active"; : > "$T/log"
 	for p in $CORE; do head -c 9000 /dev/urandom > "$BN/${p}_a"; cp "$BN/${p}_a" "$BN/${p}_b"; done
 	for p in $COPIED; do head -c 70000 /dev/urandom > "$BN/${p}_$H"; head -c 70000 /dev/zero > "$BN/${p}_$M"; done
 	{ printf 'ANDROID!'; head -c 9000000 /dev/urandom; } > "$BN/boot_$H"; truncate -s 96M "$BN/boot_$H" "$BN/boot_$M"
@@ -58,7 +60,7 @@ refused() { # NAME WORDS SCRIPT...
 }
 untouched() { [ "$(sums)" = "$(cat "$T/before")" ]; }
 copied() { local p; for p in $COPIED; do cmp -s "$BN/${p}_a" "$BN/${p}_b" || return 1; done; }
-active() { [ "$(cat "$T/active")" = "$([ "$1" = a ] && echo 0 || echo 1)" ]; }
+active() { [ "$(cat "$T/active")" = "$(number "$1")" ]; }
 service_ran() { # the service works in the background: its log line, or a moment without one
 	sh "$HERE/ios-hyper-service.sh" > "$T/said" 2>&1
 	for _ in $(seq 40); do [ ! -s "$T/phone/data/adb/ios-hyper.log" ] || return 0; /bin/sleep 0.05; done
@@ -80,16 +82,16 @@ for way in "a b" "b a"; do
 	check "still HyperOS's slot that starts" active "$H"
 	check "slot $M's backup is the empty one" eval '[ "$(stat -c %s "$T/phone/data/local/tmp/ios-hyper-backup/modem_$M.img")" = 70000 ] && [ "$(tr -d "\0" < "$T/phone/data/local/tmp/ios-hyper-backup/modem_$M.img" | wc -c)" = 0 ]'
 	run ios-hyper-switch.sh --no-reboot; check "switch: slot $M starts" eval '[ $? = 0 ] && active $M'
-	echo $([ "$H" = a ] && echo 0 || echo 1) > "$T/active"
+	number "$H" > "$T/active"
 	check "the service makes the menu's slot active again" eval 'service_ran && active $M'
-	echo $([ "$H" = a ] && echo 0 || echo 1) > "$T/active"; rm "$T/phone/data/adb/ios-hyper.log"
+	number "$H" > "$T/active"; rm "$T/phone/data/adb/ios-hyper.log"
 	run restart-to-ios.sh
 	check "restart-to-ios: the wish in boot_$M, slot $M starts, a restart" eval \
 		'[ "$(dd if="$BN/boot_$M" bs=1M skip=95 count=1 2> /dev/null | head -c 11)" = IOSHNEXTios ] && active $M && grep -q reboot "$T/log"'
 	check "HyperOS's slot is still as it was" untouched
 	# a HyperOS update puts a HyperOS where the menu was: the service leaves the slots alone
 	cp "$BN/boot_$H" "$BN/boot_$M"; rm -f "$T/phone/data/adb/ios-hyper.log"
-	echo $([ "$H" = a ] && echo 0 || echo 1) > "$T/active"
+	number "$H" > "$T/active"
 	check "the service leaves another HyperOS alone" eval '! service_ran && active $H'
 	head -c 9000 /dev/urandom > "$BN/tz_$M"
 	refused "other core firmware in slot $M" "slot $M's tz differs from slot $H's" ios-hyper-setup.sh "$T/new.img"
