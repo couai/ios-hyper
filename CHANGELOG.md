@@ -13,9 +13,13 @@ tags yet, so the current work is one section.
   point that sends and a monitor that hears, and iOS's own wifip2pd drives it through an `awdl0` of ours. The link's engine
   is OneiOS's, from ios-on-switch-lmao ([NOTICE.md](NOTICE.md)). Bluetooth's announcements, which the controller had refused,
   are sent. Off unless the boot line has `awdl=1` (`BOOT_ARGS_EXTRA=awdl=1` for the build recipe); if the second radio
-  does not come up, Wi-Fi is started again without it. Known: about 50 KB/s; channel 44 only; devices meet with an AirDrop
-  code the first time; a Mac may show the phone twice; tried with one MacBook, not with an iPhone, and what it costs
-  Wi-Fi's speed and the battery has not been measured. ([drivers.md](Documentation/drivers.md))
+  does not come up, Wi-Fi is started again without it. It sends up to eight
+  frames at once and picks 6, 24 or 54 Mb/s by what the neighbour acknowledges (`awdl_send.h`, tested by
+  `workbench/awdl_send_test.c`): a 542 KB photo to a MacBook went at 85 KB/s, where the first version made 47 to 51.
+  Two faults of that first version are gone: with `awdl=1` Wi-Fi could lose its block-ack, and most of its speed, until the
+  next boot, and AirDrop switched off and on within a moment stayed silent ("No People Found"). Known: channel 44 only;
+  devices meet with an AirDrop code the first time; a Mac may show the phone twice; tried with one MacBook, not with an
+  iPhone, and what it costs the battery has not been measured. ([drivers.md](Documentation/drivers.md))
 - **All eight cores on the Xiaomi 17 Pro Max.** The loader kept core 0 to serve the storage; now the kernel's own UFS
   driver can do all of it: it reads and writes on a UFSHCI 4.0 controller (`ufs_native=1`, `c8=BITS`), and with
   `cpus=8` and no `bootcpu=` core 0 is iOS's too. Writes go only into the blocks of iOS's data, through windows made from
