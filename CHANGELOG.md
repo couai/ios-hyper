@@ -8,6 +8,12 @@ tags yet, so the current work is one section.
 
 ### For whoever brings up a phone
 
+- **Night Shift on the Xiaomi 17 Pro Max.** iOS gives the display a colour matrix for Night Shift, which the display driver
+  used to drop: the switch changed nothing. It now goes to the display's own colour blocks, behind its mixers, so it costs
+  neither the processors nor the GPU anything and screenshots keep their colours. iOS's numbers are for linear light and the
+  hardware's for encoded pixels: `drivers/board/colour_core.h` makes one into the other (`workbench/colour_test.c`).
+  `display_colour=0` turns it off. The backlight driver's test, left out since the port's own changes, runs again.
+
 - **AirDrop on the Xiaomi 17 Pro Max.** Files go both ways between the phone and a Mac, while the phone stays on its Wi-Fi.
   The Wi-Fi chip has two radios: the second one now runs Apple's direct link (AWDL) on channel 44, as a silent access
   point that sends and a monitor that hears, and iOS's own wifip2pd drives it through an `awdl0` of ours. The link's engine

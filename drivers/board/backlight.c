@@ -72,6 +72,7 @@
 
 #include "kernel.h"
 #include "backlight_core.h"
+#include "colour_core.h"
 #include "board.h"
 #include "log.h"
 
@@ -720,6 +721,10 @@ static struct {
 	uint32_t shown, latched, kicked, remaps, unlatched;
 } dd;
 
+/* (2026-12-19) the display's registers written by one at a time: a frame (the presenter) or the colour (the window server) */
+static LCK_MTX_DECLARE(dd_lock, &bl_lock_group);
+#define DD_FLUSH_DSPP           (1u << 29)      /* CTL_FLUSH: what CTL_DSPP_n_FLUSH names, too */
+
 static volatile uint64_t *
 dd_table(unsigned n)
 {
@@ -903,7 +908,8 @@ dd_flush_wait(void)
 {
 	vm_offset_t ctl = dd.mdp + DD_CTL0;
 
-	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17);
+	/* (a colour the hardware has not taken yet stays asked for) */
+	wr(ctl + 0x18, 1u << 0 | 1u << 1 | 1u << 17 | (rd(ctl + 0x18) & DD_FLUSH_DSPP));
 	for (int us = 0; us < 25000; us += 100) {
 		if ((rd(ctl + 0x18) & 3) == 0) {
 			dd.latched++;
@@ -952,8 +958,8 @@ hakios_dd_seam_key(void)
  * A frame of WIDTH x HEIGHT 32-bit pixels (BGRA, rows STRIDE bytes apart) on the whole panel, scaled by the display.
  * True once the display reads it; false = nothing changed (copy it, as before).
  */
-bool
-hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
+static bool
+dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 {
 	static uint32_t on = ~0u;
 	uint64_t iova;
@@ -1076,9 +1082,20 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 	return true;
 }
 
+bool
+hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
+{
+	bool shown;
+
+	lck_mtx_lock(&dd_lock);
+	shown = dd_show(pixels, width, height, stride);
+	lck_mtx_unlock(&dd_lock);
+	return shown;
+}
+
 /* the pipes back on UEFI's framebuffer, as it left them (the display driver draws into it again) */
-void
-hakios_dd_off(void)
+static void
+dd_off(void)
 {
 	if (!dd.ready || !dd.showing) {
 		return;
@@ -1105,6 +1122,109 @@ hakios_dd_off(void)
 	(void)dd_flush_wait();
 	dd.showing = false;
 	say("dd: back on the framebuffer after %u frames\n", dd.shown);
+}
+
+void
+hakios_dd_off(void)
+{
+	lck_mtx_lock(&dd_lock);
+	dd_off();
+	lck_mtx_unlock(&dd_lock);
+}
+
+/*
+ * ---- Night Shift and True Tone (popsicle, 2026-12-19) ------------------------------------------------------------------
+ * iOS gives the display a colour matrix (MiniIOMobileFramebuffer.cpp, IOMobileFramebufferSetMatrix). The display multiplies
+ * every pixel by it on its way to the panel, after the two mixers: the PCC of DSPP 0 and 1 (Linux dpu_13_0_kaanapali.h,
+ * dpu_hw_dspp.c, dpu_hw_ctl.c), so it costs the processors and the GPU nothing, and screenshots do not have it. The numbers
+ * are board/colour_core.h's. Nothing is written until iOS asks for a colour that changes something.
+ *
+ * display_colour=0: iOS's colour matrix is not shown, as before 12-19 (Night Shift and True Tone change nothing).
+ */
+#define DD_DSPP(n)              (0x105000u + 0x8000u * (n))
+#define DD_PCC                  0x1700u         /* in the DSPP: 0 = off, 1 = on; the nine numbers from +0x10, row by row */
+#define DD_CTL_DSPP_FLUSH(n)    (0x13cu + 4 * (n))
+#define DD_DSPP_PCC             (1u << 4)
+
+bool hakios_display_colour(const int64_t matrix[9]);
+bool
+hakios_display_colour(const int64_t matrix[9])
+{
+	static uint32_t on = ~0u;
+	static bool shown, stuck;
+	static uint32_t set[9], asked, changed;
+	static uint64_t last;
+	static vm_offset_t mdp;
+	uint32_t pcc[9];
+	bool neutral;
+
+	lck_mtx_lock(&dd_lock);
+	if (on == ~0u) {
+		on = 1;
+		(void)PE_parse_boot_argn("display_colour", &on, sizeof(on));
+		if (profile.board == NULL || strcmp(profile.board, "popsicle") != 0) {
+			on = 0;
+		}
+	}
+	asked++;
+	if (!colour_matrix(matrix, pcc, &neutral)) {
+		if (asked <= 8) {
+			say("colour: not a matrix for this display:");
+			for (unsigned i = 0; i < 9; i++) {
+				say(" %llx", (unsigned long long)matrix[i]);
+			}
+			say("\n");
+		}
+		goto no;
+	}
+	if (!on || stuck || (neutral && !shown)) {
+		goto no;
+	}
+	if (neutral == !shown && (neutral || memcmp(pcc, set, sizeof(set)) == 0)) {
+		lck_mtx_unlock(&dd_lock);
+		return true;
+	}
+	if (!dsi_reachable(true) || (mdp == 0 && (mdp = ml_io_map(POPSICLE_MDP, POPSICLE_MDP_SIZE)) == 0)) {
+		goto no;
+	}
+	/* (the one before never taken, a tenth of a second and more after it: no more of them this run, the pictures go first) */
+	if (changed != 0 && (rd(mdp + DD_CTL0 + 0x18) & DD_FLUSH_DSPP) != 0 && now_us() - last > 100000) {
+		stuck = true;
+		say("colour: the display did not take change %u (flush %#x): left alone from here on\n", changed,
+		    rd(mdp + DD_CTL0 + 0x18));
+		goto no;
+	}
+	if (changed == 0) {
+		say("colour: the mixers' colour blocks as they were: %#x and %#x (0: off), first numbers %#x and %#x\n",
+		    rd(mdp + DD_DSPP(0) + DD_PCC), rd(mdp + DD_DSPP(1) + DD_PCC), rd(mdp + DD_DSPP(0) + DD_PCC + 0x10),
+		    rd(mdp + DD_DSPP(1) + DD_PCC + 0x10));
+	}
+	for (unsigned half = 0; half < 2; half++) {
+		vm_offset_t block = mdp + DD_DSPP(half) + DD_PCC;
+
+		for (unsigned i = 0; i < 9 && !neutral; i++) {
+			wr(block + 0x10 + 4 * i, pcc[i]);
+		}
+		wr(block, neutral ? 0 : 1);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	/* taken at the start of the next frame the display sends the panel (it sends them by itself), not waited for */
+	wr(mdp + DD_CTL0 + DD_CTL_DSPP_FLUSH(0), DD_DSPP_PCC);
+	wr(mdp + DD_CTL0 + DD_CTL_DSPP_FLUSH(1), DD_DSPP_PCC);
+	wr(mdp + DD_CTL0 + 0x18, DD_FLUSH_DSPP | 1u << 17);
+	last = now_us();
+	shown = !neutral;
+	memcpy(set, pcc, sizeof(set));
+	changed++;
+	if (changed <= 4 || (changed & 63) == 0 || neutral) {
+		say("colour: change %u (asked %u times): %s; of 32768: red %u %u %u, green %u %u %u, blue %u %u %u\n", changed, asked,
+		    neutral ? "off" : "on", pcc[0], pcc[1], pcc[2], pcc[3], pcc[4], pcc[5], pcc[6], pcc[7], pcc[8]);
+	}
+	lck_mtx_unlock(&dd_lock);
+	return true;
+no:
+	lck_mtx_unlock(&dd_lock);
+	return false;
 }
 
 static bool

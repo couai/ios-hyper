@@ -21,7 +21,6 @@ touch_goodix_wiring_test
 touch_goodix_poll_test
 touch_reports_test
 geni_spi_test
-backlight_driver_test
 thermal_driver_test
 buttons_driver_test
 adreno_driver_test

@@ -46,6 +46,14 @@ struct clock_model {
 	uint32_t gdsc_offset, ahb_offset;
 } c;
 
+/* the display's own registers (the colour blocks behind the mixers, and CTL 0's flush): popsicle's, for `colour' */
+#define MDP_BASE        0x09801000u
+static struct {
+	uint32_t reg[0x1a0000 / 4], taken[2][0x90 / 4];
+	unsigned writes, frames;        /* frames: how often a flush was taken */
+	bool deaf;                      /* takes no flush */
+} mdp;
+
 static void
 model_error(const char *what)
 {
@@ -151,6 +159,9 @@ hakios_test_rd(vm_offset_t a)
 	if (a == GCC_BASE + 0x27004) {
 		return c.gcc_disp_ahb;
 	}
+	if (a >= MDP_BASE && a < MDP_BASE + sizeof(mdp.reg)) {
+		return mdp.reg[(a - MDP_BASE) / 4];
+	}
 	if (a == DISPCC_BASE + c.gdsc_offset) {
 		return c.gdsc;
 	}
@@ -219,6 +230,17 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 		c.gcc_disp_ahb = v;
 		return;
 	}
+	if (a >= MDP_BASE && a < MDP_BASE + sizeof(mdp.reg)) {
+		uint32_t at = (uint32_t)(a - MDP_BASE), in = (at - 0x105000) % 0x8000;
+
+		mdp.writes++;
+		if (!(at >= 0x105000 && at < 0x115000 && (in == 0x1700 || (in >= 0x1710 && in < 0x1734))) && at != 0x1f018 &&
+		    at != 0x1f13c && at != 0x1f140) {
+			model_error("write to a display register that is not the colour's");
+		}
+		mdp.reg[at / 4] = v;
+		return;
+	}
 	if (a == DISPCC_BASE + c.ahb_offset) {
 		c.ahb = v & 1 ? v & ~0x80000000u : v | 0x80000000u;     /* on when asked */
 		return;
@@ -232,11 +254,32 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 	return phys;            /* (an address of the model's: hakios_test_rd/wr tell them apart) */
 }
 
+vm_offset_t
+ml_io_map_wcomb(vm_offset_t phys, vm_size_t size)
+{
+	return ml_io_map(phys, size);
+}
+
+/* (frames the display reads itself: not modelled here) */
+uint64_t
+kvtophys(vm_offset_t va __unused)
+{
+	return 0;
+}
+
 /* ---- the driver, and the board table it reads (arch/arm64/boot/dts/, through tools/boards.py) -------------- */
 
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
+#ifndef __aarch64__     /* the host has no "dsb" nor "dc cvac": __asm__ volatile (...) is nothing in the driver here */
+#define __asm__         (void)0
+#define volatile(...)
+#endif
 #include "board/backlight.c"
+#ifndef __aarch64__
+#undef __asm__
+#undef volatile
+#endif
 
 /* ---- the scenarios ------------------------------------------------------------------------------ */
 
@@ -807,8 +850,9 @@ automatic_brightness(void)
 	WAIT_FOR(get("shown") == 260, 15000);
 	CHECK(get("shown") == 260, "dark, the user's preference kept: %u", get("shown"));
 	set("auto", 0);
-	WAIT_FOR(get("shown") == 730 && get("offset") == 0, 2000);
-	CHECK(get("shown") == 730 && get("offset") == 0, "by hand again: %u", get("shown"));
+	usleep(300000);
+	CHECK(get("shown") == 260 && get("level") == 260 && get("offset") == 0, "by hand again, from where it was: %u, level %u",
+	    get("shown"), get("level"));
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
@@ -902,6 +946,97 @@ soft_quiesce(void)
 	CHECK(m.sent_n == 0 && m.accesses == 0 && !logged("at the run's end"), "%u sent, %u accesses", m.sent_n, m.accesses);
 }
 
+/* the display begins its next frame: what the flush named is in use from here on */
+static void
+mdp_frame(void)
+{
+	if (mdp.deaf || !(mdp.reg[0x1f018 / 4] & 1u << 29)) {
+		return;
+	}
+	for (unsigned half = 0; half < 2; half++) {
+		if (mdp.reg[(0x1f13c + 4 * half) / 4] & 1u << 4) {
+			memcpy(mdp.taken[half], &mdp.reg[(0x106700 + 0x8000 * half) / 4], sizeof(mdp.taken[half]));
+		}
+		mdp.reg[(0x1f13c + 4 * half) / 4] = 0;
+	}
+	mdp.reg[0x1f018 / 4] = 0;
+	mdp.frames++;
+}
+
+static const int64_t colour_none[9] = { COLOUR_ONE, 0, 0, 0, COLOUR_ONE, 0, 0, 0, COLOUR_ONE };
+static const int64_t colour_warm[9] = { COLOUR_ONE, 0, 0, 0, COLOUR_ONE * 3 / 4, 0, 0, 0, COLOUR_ONE * 2 / 5 };
+static const int64_t colour_warmer[9] = { COLOUR_ONE, 0, 0, 0, COLOUR_ONE / 2, 0, 0, 0, COLOUR_ONE / 4 };
+
+static void
+colour_phone(const char *args)
+{
+	phone("phone-cmd", false);
+	boot_args = args;
+	hakios_backlight_init();
+	settle();
+	profile.board = "popsicle";
+}
+
+/* Night Shift: nothing written until a colour is asked for, both halves of the panel alike, and off again */
+static void
+colour(void)
+{
+	colour_phone("backlight=2 bl_level=500");
+	CHECK(!hakios_display_colour(colour_none) && mdp.writes == 0, "no colour: %u writes", mdp.writes);
+	CHECK(hakios_display_colour(colour_warm), "warm: %s", log_text);
+	mdp_frame();
+	CHECK(mdp.frames == 1 && mdp.taken[0][0] == 1 && mdp.taken[1][0] == 1, "on: %u %u", mdp.taken[0][0], mdp.taken[1][0]);
+	CHECK(memcmp(mdp.taken[0], mdp.taken[1], sizeof(mdp.taken[0])) == 0, "both halves the same colour");
+	CHECK(mdp.taken[0][4] == 0x8000 && mdp.taken[0][8] < 0x8000 && mdp.taken[0][12] < mdp.taken[0][8] && mdp.taken[0][12] != 0,
+	    "red, green, blue: %x %x %x", mdp.taken[0][4], mdp.taken[0][8], mdp.taken[0][12]);
+	CHECK(mdp.taken[0][5] == 0 && mdp.taken[0][7] == 0, "no red out of green, no green out of red");
+	{
+		unsigned before = mdp.writes;
+
+		CHECK(hakios_display_colour(colour_warm) && mdp.writes == before, "the same again: not written again");
+		CHECK(!hakios_display_colour((const int64_t[9]){ 0 }) && mdp.writes == before, "a black screen: refused");
+	}
+	CHECK(hakios_display_colour(colour_warmer), "warmer");
+	mdp_frame();
+	CHECK(mdp.frames == 2 && mdp.taken[0][12] < 0x5000, "less blue: %x", mdp.taken[0][12]);
+	CHECK(hakios_display_colour(colour_none), "off");
+	mdp_frame();
+	CHECK(mdp.frames == 3 && mdp.taken[0][0] == 0 && mdp.taken[1][0] == 0, "off: %u %u", mdp.taken[0][0], mdp.taken[1][0]);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* a display that does not take the change is left alone after it; and nothing at all where the colour is not for */
+static void
+colour_not_taken(void)
+{
+	unsigned before;
+
+	colour_phone("backlight=2 bl_level=500");
+	mdp.deaf = true;
+	CHECK(hakios_display_colour(colour_warm), "asked");
+	before = mdp.writes;
+	usleep(150000);
+	CHECK(!hakios_display_colour(colour_warmer) && mdp.writes == before && logged("left alone from here on"), "%s", log_text);
+	mdp.deaf = false;
+	CHECK(!hakios_display_colour(colour_warmer) && mdp.writes == before, "left alone for good");
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+static void
+colour_turned_off(void)
+{
+	colour_phone("backlight=2 bl_level=500 display_colour=0");
+	CHECK(!hakios_display_colour(colour_warm) && mdp.writes == 0, "display_colour=0: %u writes", mdp.writes);
+}
+
+static void
+colour_other_board(void)
+{
+	colour_phone("backlight=2 bl_level=500");
+	profile.board = "phone-cmd";
+	CHECK(!hakios_display_colour(colour_warm) && mdp.writes == 0, "another board: %u writes", mdp.writes);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -919,6 +1054,8 @@ main(int argc, char **argv)
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
+		{ "colour", colour }, { "colour_not_taken", colour_not_taken }, { "colour_turned_off", colour_turned_off },
+		{ "colour_other_board", colour_other_board },
 	};
 
 	if (argc < 2) {

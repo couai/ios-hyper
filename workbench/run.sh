@@ -134,6 +134,7 @@ echo "== qmi (drivers/board/qmi.c under the sanitizers)"
 
 run apn_test "$HERE/apn_test.c"
 run backlight_test -I"$SRC" "$HERE/backlight_test.c"
+run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
 run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c"
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
