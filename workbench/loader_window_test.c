@@ -143,7 +143,7 @@ phone_8gb(void)
 	range(EfiConventionalMemory, 0xc0000000ULL, 0x27fe00000ULL);
 	range(4, 0x27fe00000ULL, 0x280000000ULL);               /* boot services' data at the top */
 	CHECK(choose() == 1, "a window is found");
-	CHECK(win_base == 0xf4000000ULL && win_size == 0x27e000000ULL - 0xf4000000ULL, "from the payload's end to the last whole 32 MB: %#llx + %#llx",
+	CHECK(win_base == 0xf4000000ULL && win_size == 0x240000000ULL - 0xf4000000ULL, "from the payload's end to the memory's last GB: %#llx + %#llx",
 	    (unsigned long long)win_base, (unsigned long long)win_size);
 	sound();
 	CHECK(claim_count == 2 && claims[1].how == AllocateMaxAddress && claims[1].at == 0xffffffffULL && claims[1].pages == LOW_DMA_SIZE >> 12,
@@ -151,6 +151,41 @@ phone_8gb(void)
 	CHECK(low_dma == 0x90000000ULL, "and kept: %#llx", (unsigned long long)low_dma);
 	/* asked again (the next run of a kernel): the same window, the firmware is not asked */
 	CHECK(choose() == 1 && maps_asked == 1 && claim_count == 2, "the window is chosen once");
+}
+
+/* popsicle with 16 GB, its memory as the phone says it: the 12 GB the kernel takes, which end where the last GB begins */
+static void
+popsicle_16gb(void)
+{
+	range(EfiConventionalMemory, 0xa6980000ULL, 0xc3dd0000ULL);
+	range(EfiConventionalMemory, 0x880000000ULL, 0x8af6fd000ULL);
+	range(EfiConventionalMemory, 0x8c0000000ULL, 0xc00000000ULL);
+	CHECK(choose() == 1 && win_base == 0x8c0000000ULL && win_size == 12 * GB, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	sound();
+}
+
+/* the same with 12 GB: less than the kernel would take, and still not the last GB; the firmware's own at the end or not */
+static void
+popsicle_12gb(void)
+{
+	range(EfiConventionalMemory, 0x880000000ULL, 0x8af6fd000ULL);
+	range(EfiConventionalMemory, 0x8c0000000ULL, 0xaffe00000ULL);
+	range(4, 0xaffe00000ULL, 0xb00000000ULL);
+	CHECK(choose() == 1 && win_base == 0x8c0000000ULL && win_size == 8 * GB, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	sound();
+}
+
+/* the largest block is not at the memory's end: all of it, the last GB is elsewhere */
+static void
+last_gb_elsewhere(void)
+{
+	range(EfiConventionalMemory, 0x100000000ULL, 0x300000000ULL);
+	range(EfiConventionalMemory, 0x400000000ULL, 0x480000000ULL);
+	CHECK(choose() == 1 && win_base == 0x100000000ULL && win_size == 8 * GB, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	sound();
 }
 
 /* the payload nearer the range's end: the window is what precedes it */
@@ -232,7 +267,7 @@ ends_are_cut(void)
 static void
 more_than_the_kernel_takes(void)
 {
-	range(EfiConventionalMemory, 0x100000000ULL, 0x400000000ULL);  /* 12 GB */
+	range(EfiConventionalMemory, 0x100000000ULL, 0x500000000ULL);  /* 16 GB */
 	CHECK(choose() == 1 && win_base == 0x100000000ULL && win_size == MAX_MEM_SIZE, "%#llx + %#llx", (unsigned long long)win_base,
 	    (unsigned long long)win_size);
 	sound();
@@ -365,6 +400,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "result_line", result_line }, { "format_lines", format_lines },
+		{ "popsicle_16gb", popsicle_16gb }, { "popsicle_12gb", popsicle_12gb }, { "last_gb_elsewhere", last_gb_elsewhere },
 		{ "phone_8gb", phone_8gb }, { "payload_near_the_end", payload_near_the_end }, { "ends_are_cut", ends_are_cut },
 		{ "more_than_the_kernel_takes", more_than_the_kernel_takes }, { "largest_free_range", largest_free_range },
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },

@@ -20,6 +20,11 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
  * NOT 13 GB: tried 2026-11-27 (boot B4), the GPU's GMU then did not answer ("phase 4 (3D core power) FAILED", no glass):
  * the top GB 0xBC0000000..0xC00000000 is no good for the GPU's memory. */
 #define MAX_MEM_SIZE        0x300000000ULL
+/* 2026-12-19: that top GB, whatever the phone's memory: on one with 12 GB the block is smaller than MAX_MEM_SIZE, and the
+ * window would reach to the end of the memory. The last GB is left out of a block larger than TOP_SPARE_FROM (QEMU's and
+ * other small ones keep all of theirs). */
+#define TOP_SPARE           0x40000000ULL
+#define TOP_SPARE_FROM      0x100000000ULL
 /*
  * A root image too big for the payload area is placed here, at a fixed
  * offset inside the kernel's memory window, once; it then survives any

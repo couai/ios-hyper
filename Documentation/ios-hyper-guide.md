@@ -12,6 +12,9 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
 - **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, any HyperOS version (the build takes what depends
   on it from your own phone in step 3), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in
   HyperOS: as much as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
+- **Memory.** Nothing to set: at each start the boot menu gives iOS the largest free block of the phone's memory, at most
+  12 GB, without the memory's last GB. A phone with 16 GB gives iOS 12 GB. One with 12 GB should give about 8 GB (an
+  estimate: nobody has reported one yet).
 - **Two slots.** The phone has a slot a and a slot b, and HyperOS runs from one of them (`adb shell getprop
   ro.boot.slot_suffix` prints `_a` or `_b`). The boot menu goes into the other one, whichever that is, also when it is
   empty: the setup in step 6 fills it. HyperOS in slot a is what this has been used with; **HyperOS in slot b is new

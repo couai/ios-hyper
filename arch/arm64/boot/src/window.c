@@ -62,7 +62,7 @@ choose_window(const struct payload_info *pi)
 	static uint8_t map_buf[65536];
 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
 	uint32_t desc_ver;
-	uint64_t best_base = 0, best_size = 0;
+	uint64_t best_base = 0, best_size = 0, top = 0;
 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
 
 	if (win_size != 0) {
@@ -78,6 +78,9 @@ choose_window(const struct payload_info *pi)
 			continue;
 		}
 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
+		if (hi > top) {
+			top = hi;
+		}
 		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
 		if (lo < pay_hi && hi > pay_lo) {
 			/* (the larger of what is left below it and above it; either may be nothing, and neither sum wraps) */
@@ -97,6 +100,15 @@ choose_window(const struct payload_info *pi)
 		}
 	}
 	print("largest free block %x size %x\n", best_base, best_size);
+	/* the memory's last GB is not the kernel's (conventions.h): its start, the firmware's own few MB at the end not counted */
+	if (best_size > TOP_SPARE_FROM) {
+		uint64_t last = ((top + TOP_SPARE - 1) & ~(TOP_SPARE - 1)) - TOP_SPARE;
+
+		if (best_base + best_size > last) {
+			best_size = last - best_base;
+			print("without the memory's last GB (from %x): size %x\n", last, best_size);
+		}
+	}
 	if (pi->forced_base != 0 && (pi->forced_base & (BASE_ALIGN - 1)) != 0) {
 		/* (the kernel maps its memory in blocks of that size from its base: a base between two is none it can take) */
 		print("physbase %x is not a multiple of %x: not taken\n", pi->forced_base, (uint64_t)BASE_ALIGN);
