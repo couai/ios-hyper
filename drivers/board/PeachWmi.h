@@ -10,7 +10,7 @@
 #define PEACH_WMI_PEERS 8u
 #define PEACH_WMI_MGMT_BYTES 1024u
 /* (HakiOS) what one management TX carries: AWDL's data frames go that way too, a full one is 1540 bytes */
-#define PEACH_WMI_MGMT_TX_BYTES 2048u
+#define PEACH_WMI_MGMT_TX_BYTES 3328u
 #define PEACH_WMI_EXTRA_TX 16u          /* (HakiOS) frames of AirDrop's vdev the firmware may hold at once */
 #define PEACH_WMI_MGMT_FRAMES 4u
 enum { PeachWmiNoFrame = 1, PeachWmiScanFailed = -22 };

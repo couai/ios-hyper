@@ -466,6 +466,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `awdl` | awdl=1: AirDrop's interface awdl0 can be asked for, on the Wi-Fi chip's second radio |
+| `awdl_join` | awdl_join=0: each of AirDrop's packets goes out in a frame of its own (default 1: several in one) |
 
 ### `bsd/dev/board/bt_uart.c`
 

@@ -137,7 +137,7 @@ run backlight_test -I"$SRC" "$HERE/backlight_test.c"
 run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
 run haptic_feel_test -I"$SRC/board" "$HERE/haptic_feel_test.c" -lm
 run light_colour_test -I"$HERE/../userland/userland/src" "$HERE/light_colour_test.c" -lm
-run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c"
+run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c" "$SRC/board/awdl_wire.c"
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 # the data volume's store (init/var_store.c), against libmini's header as on the phone, over a sparse file for the partition

@@ -848,13 +848,23 @@ static uint8_t pk_awdl_mac[6];          /* the access point's address, on the ai
 static unsigned pk_awdl_sent[5], pk_awdl_heard, pk_awdl_ours;
 static unsigned pk_awdl_big, pk_awdl_big_ok;    /* data over 1024 bytes that the firmware answered, and of them acknowledged */
 /* the frames with the firmware (state 1), and those it had no room for or that go again (2) */
-static struct pk_awdl_air { unsigned state, slot, try, rate, takes; uint64_t at; bool given_up; struct pk_awdl_frame f; } *pk_awdl_air;
+static struct pk_awdl_air {
+	unsigned state, slot, try, rate, takes;
+	uint64_t at, until;
+	bool given_up;
+	unsigned length, packets;               /* the frame, and the engine's packets in it (awdl_join) */
+	int32_t tokens[AWDL_JOIN_MOST];         /* theirs; the first -1: not data */
+	uint8_t bytes[AWDL_JOIN_ROOM];
+} *pk_awdl_air;
+static struct awdl_joining pk_awdl_join;
+static unsigned pk_awdl_packets, pk_awdl_frames, pk_awdl_full;  /* since the last speed line: acknowledged, and times the firmware had no room */
 static struct awdl_rate pk_awdl_rate;
 static unsigned pk_awdl_depth = 8;      /* frames with the firmware at once; 1 after it restarted under AWDL (the plain way) */
 static unsigned pk_awdl_again, pk_awdl_late, pk_awdl_lost, pk_awdl_silent, pk_awdl_most;
 static unsigned pk_awdl_bytes;          /* data acknowledged since the last speed line */
 static unsigned pk_awdl_busy;           /* us with frames at the firmware since then: the rest, there was nothing to send */
-_Static_assert(sizeof(((struct pk_awdl_frame *)0)->bytes) <= PEACH_WMI_MGMT_TX_BYTES, "every AWDL frame fits a management TX");
+_Static_assert(AWDL_JOIN_ROOM <= PEACH_WMI_MGMT_TX_BYTES && sizeof(((struct pk_awdl_frame *)0)->bytes) <= AWDL_JOIN_ROOM,
+    "every AWDL frame fits a management TX");
 
 int
 pk_awdl_enable(int on, const uint8_t mac[6])
@@ -909,15 +919,24 @@ pk_awdl_fail(int error, const char *why)
 	board_awdl_state(0, error ? error : EIO, NULL, 0);
 }
 
+/* the engine hears what became of a frame's packets */
+static void
+wifi_awdl_told(const struct pk_awdl_air *a, int outcome)
+{
+	for (unsigned i = 0; a->tokens[0] >= 0 && i < a->packets; i++) {
+		board_awdl_tx_done((uint16_t)a->tokens[i], outcome);
+	}
+}
+
 /* one frame to the firmware: 0, PeachCeFull (it stays, state 2) or an error */
 static int
 wifi_awdl_give(struct pk_awdl_air *a, uint64_t t)
 {
 	int err;
 
-	a->rate = a->f.token >= 0 ? awdl_rate_for(&pk_awdl_rate, a->try) : 0;
-	a->takes = awdl_send_us(a->rate, a->f.length);
-	err = peach_wmi_extra_queue(&wifi_wmi, a->f.bytes, a->f.length, 1, BOARD_AWDL_FREQ, awdl_rate_mbps[a->rate], &a->slot);
+	a->rate = a->tokens[0] >= 0 ? awdl_rate_for(&pk_awdl_rate, a->try) : 0;
+	a->takes = awdl_send_us(a->rate, a->length);
+	err = peach_wmi_extra_queue(&wifi_wmi, a->bytes, a->length, 1, BOARD_AWDL_FREQ, awdl_rate_mbps[a->rate], &a->slot);
 	a->state = err ? 2 : 1;
 	a->at = t;
 	a->given_up = false;
@@ -939,44 +958,47 @@ wifi_awdl_answers(uint64_t t)
 			if (t - a->at > 1000000 && !a->given_up) {      /* (the slot stays the firmware's until it answers) */
 				a->given_up = true;
 				if (pk_awdl_silent++ < 4) {
-					pk_note("awdl: a frame of %u bytes is not answered for a second", a->f.length);
+					pk_note("awdl: a frame of %u bytes is not answered for a second", a->length);
 				}
-				if (a->f.token >= 0) {
-					board_awdl_tx_done((uint16_t)a->f.token, BOARD_AWDL_TX_FAILED);
+				if (a->tokens[0] >= 0) {
+					wifi_awdl_told(a, BOARD_AWDL_TX_FAILED);
 				}
 			}
 			continue;
 		}
 		a->state = 0;
 		pk_awdl_sent[status < 4 ? status : 4]++;
-		if (a->f.token < 0 || a->given_up) {
+		if (a->tokens[0] < 0 || a->given_up) {
 			continue;
 		}
-		if (a->f.length > 1024) {
+		if (a->length > 1024) {
 			pk_awdl_big++;
 			pk_awdl_big_ok += status == 0;
 		}
-		if (status == 0 || t + AWDL_SEND_EDGE <= a->f.until) {
+		if (status == 0 || t + AWDL_SEND_EDGE <= a->until) {
 			awdl_rate_result(&pk_awdl_rate, a->rate, status == 0, t);
+			awdl_join_result(&pk_awdl_join, a->packets, a->length, status == 0);
 		}
-		switch (awdl_send_verdict(status == 0, a->try, t, a->takes, a->f.until)) {
+		switch (awdl_send_verdict(status == 0, a->try, t, a->takes, a->until)) {
 		case AWDL_SEND_ACKED:
-			pk_awdl_bytes += a->f.length;
-			board_awdl_tx_done((uint16_t)a->f.token, BOARD_AWDL_TX_ACKED);
+			pk_awdl_bytes += a->length;
+			pk_awdl_packets += a->packets;
+			pk_awdl_frames++;
+			wifi_awdl_told(a, BOARD_AWDL_TX_ACKED);
 			break;
 		case AWDL_SEND_AGAIN:
 			pk_awdl_again++;
 			a->try++;
-			a->f.bytes[1] |= 0x08;          /* (a retry: the receiver drops it if it had the first) */
+			a->bytes[1] |= 0x08;          /* (a retry: the receiver drops it if it had the first) */
 			a->state = 2;
 			break;
 		case AWDL_SEND_NEXT_WINDOW:
 			pk_awdl_late++;
-			board_awdl_tx_done((uint16_t)a->f.token, BOARD_AWDL_TX_EXPIRED);
+			wifi_awdl_told(a, BOARD_AWDL_TX_EXPIRED);
 			break;
 		case AWDL_SEND_LOST:
 			pk_awdl_lost++;
-			board_awdl_tx_done((uint16_t)a->f.token, status == 3 ? BOARD_AWDL_TX_UNACKED : BOARD_AWDL_TX_FAILED);
+			wifi_awdl_told(a, status == 3 ? BOARD_AWDL_TX_UNACKED : BOARD_AWDL_TX_FAILED);
 			break;
 		}
 	}
@@ -986,12 +1008,53 @@ wifi_awdl_answers(uint64_t t)
 static bool
 wifi_awdl_late(const struct pk_awdl_air *a, uint64_t t, unsigned ahead)
 {
-	if (a->f.token < 0 ||
-	    awdl_send_in_time(t, ahead, awdl_send_us(awdl_rate_for(&pk_awdl_rate, a->try), a->f.length), a->f.until)) {
+	if (a->tokens[0] < 0 ||
+	    awdl_send_in_time(t, ahead, awdl_send_us(awdl_rate_for(&pk_awdl_rate, a->try), a->length), a->until)) {
 		return false;
 	}
 	pk_awdl_late++;
-	board_awdl_tx_done((uint16_t)a->f.token, BOARD_AWDL_TX_EXPIRED);
+	wifi_awdl_told(a, BOARD_AWDL_TX_EXPIRED);
+	return true;
+}
+
+/* the next frame the engine gave, and into it what waits behind it for the same neighbour, as far as it still arrives in time */
+static bool
+wifi_awdl_next(struct pk_awdl_air *a, uint64_t t, unsigned ahead)
+{
+	const unsigned rate = awdl_rate_for(&pk_awdl_rate, 1);
+	const size_t room = rate == 0 && pk_awdl_join.room > AWDL_JOIN_PLAIN ? AWDL_JOIN_PLAIN : pk_awdl_join.room;
+	struct pk_awdl_frame *q;
+
+	lck_mtx_lock(&pk_awdl_lock);
+	if (pk_awdl_count == 0) {
+		lck_mtx_unlock(&pk_awdl_lock);
+		return false;
+	}
+	q = &pk_awdl_q[pk_awdl_head];
+	a->until = q->until;
+	a->length = q->length;
+	a->tokens[0] = q->token;
+	a->packets = 1;
+	a->try = 1;
+	memcpy(a->bytes, q->bytes, q->length);
+	pk_awdl_head = (pk_awdl_head + 1) % PK_AWDL_Q;
+	pk_awdl_count--;
+	while (a->tokens[0] >= 0 && pk_awdl_count != 0) {
+		size_t all;
+
+		q = &pk_awdl_q[pk_awdl_head];
+		if (q->token < 0 || !awdl_may_join(a->bytes, a->length, a->packets, q->bytes, q->length) ||
+		    (all = awdl_joined_length(a->length, a->packets, q->length)) > room ||
+		    !awdl_send_in_time(t, ahead, awdl_send_us(rate, (unsigned)all), MIN(a->until, q->until))) {
+			break;
+		}
+		a->length = (unsigned)awdl_join(a->bytes, a->length, a->packets, q->bytes, q->length);
+		a->until = MIN(a->until, q->until);
+		a->tokens[a->packets++] = q->token;
+		pk_awdl_head = (pk_awdl_head + 1) % PK_AWDL_Q;
+		pk_awdl_count--;
+	}
+	lck_mtx_unlock(&pk_awdl_lock);
 	return true;
 }
 
@@ -1012,25 +1075,9 @@ wifi_awdl_send(uint64_t t)
 		struct pk_awdl_air *a = &pk_awdl_air[i];
 
 		while (a->state == 0) {
-			bool have = false;
-
-			lck_mtx_lock(&pk_awdl_lock);
-			if (pk_awdl_count != 0) {
-				struct pk_awdl_frame *q = &pk_awdl_q[pk_awdl_head];
-
-				a->f.until = q->until;
-				a->f.length = q->length;
-				a->f.token = q->token;
-				memcpy(a->f.bytes, q->bytes, q->length);
-				pk_awdl_head = (pk_awdl_head + 1) % PK_AWDL_Q;
-				pk_awdl_count--;
-				have = true;
-			}
-			lck_mtx_unlock(&pk_awdl_lock);
-			if (!have) {
+			if (!wifi_awdl_next(a, t, ahead)) {
 				return 0;
 			}
-			a->try = 1;
 			a->state = wifi_awdl_late(a, t, ahead) ? 0 : 2;
 		}
 		if (a->state != 2) {
@@ -1041,12 +1088,13 @@ wifi_awdl_send(uint64_t t)
 			continue;
 		}
 		if ((err = wifi_awdl_give(a, t)) == PeachCeFull) {
+			pk_awdl_full++;
 			return 0;
 		}
 		if (err) {
 			a->state = 0;
-			if (a->f.token >= 0) {
-				board_awdl_tx_done((uint16_t)a->f.token, BOARD_AWDL_TX_FAILED);
+			if (a->tokens[0] >= 0) {
+				wifi_awdl_told(a, BOARD_AWDL_TX_FAILED);
 			}
 			if (wifi_wmi.error) {
 				return wifi_wmi.error;
@@ -1059,6 +1107,21 @@ wifi_awdl_send(uint64_t t)
 		}
 	}
 	return 0;
+}
+
+/* frames wait for the firmware, or for its word: the Wi-Fi thread looks again soon */
+static bool
+wifi_awdl_waits(void)
+{
+	if (pk_awdl_stage != 9) {
+		return false;
+	}
+	for (unsigned i = 0; i < PEACH_WMI_EXTRA_TX; i++) {
+		if (pk_awdl_air[i].state != 0 && !pk_awdl_air[i].given_up) {
+			return true;
+		}
+	}
+	return pk_awdl_count != 0;
 }
 
 static int
@@ -1088,6 +1151,7 @@ wifi_awdl(void)
 			board_awdl_state(0, 0, NULL, 0);
 			if (pk_awdl_crashed) {
 				pk_awdl_depth = 1;      /* (perhaps for what we sent: one at a time from now on, at its own rate) */
+				pk_awdl_join.room = 0;
 			}
 		}
 		pk_awdl_crashed = false;
@@ -1230,11 +1294,12 @@ wifi_awdl(void)
 		unsigned rate = awdl_rate_mbps[pk_awdl_rate.now];
 
 		if (pk_awdl_bytes >= 40000 && speed_at != 0) {
-			pk_note("awdl: sending %llu KB/s (busy %u of %llu ms, %u Mb/s, %u at once; since the start: again %u, next window %u, lost %u)",
+			pk_note("awdl: sending %llu KB/s (busy %u of %llu ms, %u Mb/s, %u at once, %u packets in %u frames, no room %u; since the start: again %u, next window %u, lost %u)",
 			    pk_awdl_bytes * 1000ull / (t - speed_at), pk_awdl_busy / 1000, (t - speed_at) / 1000, rate ? rate : 6, pk_awdl_most,
+			    pk_awdl_packets, pk_awdl_frames, pk_awdl_full,
 			    pk_awdl_again, pk_awdl_late, pk_awdl_lost);
 		}
-		pk_awdl_bytes = pk_awdl_busy = 0;
+		pk_awdl_bytes = pk_awdl_busy = pk_awdl_packets = pk_awdl_frames = pk_awdl_full = 0;
 		speed_at = t;
 	}
 	if (t - said_at >= 30000000ull) {
@@ -2280,6 +2345,7 @@ hakios_pk_start(void)
 		if (pk_awdl_q == NULL) {
 			pk_awdl_air = kalloc_data(sizeof(*pk_awdl_air) * PEACH_WMI_EXTRA_TX, Z_WAITOK | Z_ZERO);
 			awdl_rate_start(&pk_awdl_rate, AWDL_RATES - 1);
+			pk_awdl_join.room = pk_arg("awdl_join", 1) ? AWDL_JOIN_ROOM : 0;
 			if (pk_awdl_air != NULL) {
 				pk_awdl_q = kalloc_data(sizeof(*pk_awdl_q) * PK_AWDL_Q, Z_WAITOK | Z_ZERO);
 			}
@@ -2479,7 +2545,7 @@ hakios_pk_start(void)
 			}
 		}
 		if (!err) {
-			wifi_sleep(NULL, wifi_tx.bound ? 1000 : 5000);
+			wifi_sleep(NULL, wifi_awdl_waits() ? 200 : wifi_tx.bound ? 1000 : 5000);
 		}
 	}
 	pk_note("failure: station/RSN/action %u/%u/%u, WMI event %#x", wifi_station.phase, wifi_rsn.phase, wifi_rsn.tx_action,
