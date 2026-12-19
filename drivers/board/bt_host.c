@@ -888,7 +888,7 @@ say_le(const uint8_t *p, unsigned n, const char *how)
  * through one of these). Only with awdl=1.
  */
 static struct { uint16_t op; uint8_t sub; unsigned count; } vendor_seen[64];
-static unsigned vendor_kinds;
+static unsigned vendor_kinds, said_scan;
 
 static void
 say_vendor(const uint8_t *p, unsigned n)
@@ -899,6 +899,20 @@ say_vendor(const uint8_t *p, unsigned n)
 
 	if ((op >> 10) != 0x3f || !(quirks & BT_Q_ADV_ADDR)) {
 		return;
+	}
+	/* 0xfe2c: how bluetoothd scans (sub 3 has an advertisement's pattern): whole, the first of them */
+	if (op == 0xfe2c && said_scan < 160) {
+		static const char digits[] = "0123456789abcdef";
+		char hex[2 * 64 + 1];
+		unsigned k, all = n > 4 ? n - 4 : 0;
+
+		for (k = 0; k < all && k < 64; k++) {
+			hex[2 * k] = digits[p[4 + k] >> 4];
+			hex[2 * k + 1] = digits[p[4 + k] & 15];
+		}
+		hex[2 * k] = 0;
+		said_scan++;
+		say("bt: vendor scan: %u bytes %s%s\n", all, hex, all > 64 ? " .." : "");
 	}
 	for (i = 0; i < vendor_kinds; i++) {
 		if (vendor_seen[i].op == op && vendor_seen[i].sub == sub) {
