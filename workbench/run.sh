@@ -80,6 +80,8 @@ if command -v clang > /dev/null && command -v lld-link > /dev/null; then
 		echo "loader.efi: $(stat -c %s "$WORK/loader.efi") bytes, ok"
 		echo "== the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh)"
 		"$HERE/loader_boot_test.sh" "$WORK/loader.efi" || failed=1
+		echo "== its boot menu, HyperOS in slot a and in slot b (workbench/loader_menu_test.sh)"
+		"$HERE/loader_menu_test.sh" "$WORK/loader.efi" || failed=1
 	else
 		failed=1
 	fi
