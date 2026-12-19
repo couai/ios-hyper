@@ -16,7 +16,13 @@
  *    the iPhone12,1's IPSW does not have (it has its own two, lock@2x-896h.ca and lock@2x-812h.ca): an iPhone 11's is named
  *    instead, the same drawing with the same states, fitted to the size asked for
  * Settings, as the tweak's: /var/mobile/Library/Preferences/com.ioshyper.island.plist (xPos, yPos, scale, red, green, blue,
- * alpha, lineDisabled, curtainHidden, pillWidth, pillHeight, pillY, pillHidden), read when SpringBoard starts.
+ * alpha, lineDisabled, curtainHidden, pillWidth, pillHeight, pillY, pillHidden, shownInCaptures), read when SpringBoard
+ * starts.
+ *
+ * Screenshots and screen recordings (2026-12-19): neither window is in them. Core Animation leaves a layer, with all that is
+ * under it, out of the pictures its disableUpdateMask names; 0x12 is what Apple's own frameworks set on what must not be
+ * captured (the calls of -setDisableUpdateMask: in 24A437's shared cache). What is behind the island is seen there instead.
+ * shownInCaptures = true leaves both as they were.
  * Off with island=0 (no island identity). Lines on /dev/console: "hakios-island: ...".
  */
 #import <UIKit/UIKit.h>
@@ -71,6 +77,7 @@ static CGFloat island_red = 0, island_green = 0, island_blue = 0, island_alpha =
 static BOOL island_line_hidden = YES, island_curtain_hidden = NO;
 static CGFloat pill_width = 125.5, pill_height = 37.5, pill_y = 10.5;
 static BOOL pill_hidden = NO, pill_fixed = NO;
+static BOOL island_in_captures = NO;
 static UIView *pill_view;
 static UIWindow *pill_window;
 
@@ -95,6 +102,7 @@ load_settings(void)
 	if (p[@"pillHeight"] != nil && [p[@"pillHeight"] floatValue] > 0) { pill_height = [p[@"pillHeight"] floatValue]; pill_fixed = YES; }
 	if (p[@"pillY"] != nil) { pill_y = [p[@"pillY"] floatValue]; pill_fixed = YES; }
 	if (p[@"pillHidden"] != nil) pill_hidden = [p[@"pillHidden"] boolValue];
+	if (p[@"shownInCaptures"] != nil) island_in_captures = [p[@"shownInCaptures"] boolValue];
 	say("settings from com.ioshyper.island.plist");
 }
 
@@ -110,6 +118,29 @@ in_island_window(UIView *view)
 	Class window_class = objc_getClass("SBSystemApertureWindow");
 
 	return view.window != nil && window_class != Nil && [view.window isKindOfClass:window_class];
+}
+
+/* ---- not in screenshots and recordings (above) --------------------------------------------------------------------- */
+
+#define NOT_CAPTURED            0x12u
+
+static void
+leave_out_of_captures(UIWindow *window, const char *what)
+{
+	SEL get = sel_registerName("disableUpdateMask"), set = sel_registerName("setDisableUpdateMask:");
+	CALayer *layer = window.layer;
+	unsigned mask;
+
+	if (island_in_captures || layer == nil || ![layer respondsToSelector:get] || ![layer respondsToSelector:set]) {
+		return;
+	}
+	mask = ((unsigned (*)(id, SEL))objc_msgSend)(layer, get);
+	if ((mask & NOT_CAPTURED) == NOT_CAPTURED) {
+		return;
+	}
+	((void (*)(id, SEL, unsigned))objc_msgSend)(layer, set, mask | NOT_CAPTURED);
+	say("%s: left out of captures (mask 0x%x, now 0x%x)", what, mask,
+	    ((unsigned (*)(id, SEL))objc_msgSend)(layer, get));
 }
 
 /* ---- SBSystemApertureWindow: level and place ----------------------------------------------------------------------- */
@@ -129,6 +160,7 @@ my_window_layout(UIWindow *self, SEL cmd)
 {
 	self.transform = CGAffineTransformMakeScale(island_scale, island_scale);
 	((void (*)(id, SEL))orig_window_layout)(self, cmd);
+	leave_out_of_captures(self, "the island's window");
 	if (pill_window != nil && pill_window.windowLevel != self.windowLevel - 1) {
 		pill_window.windowLevel = self.windowLevel - 1;
 	}
@@ -515,6 +547,7 @@ make_pill(UIApplication *app)
 	pill.userInteractionEnabled = NO;
 	[vc.view addSubview:pill];
 	pill_view = pill;
+	leave_out_of_captures(pill_window, "the pill's window");
 	pill_window.hidden = NO;
 	say("pill %.1f x %.1f at y %.1f (screen width %.0f)", pill_width, pill_height, pill_y, W);
 }

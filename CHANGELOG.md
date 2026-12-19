@@ -26,6 +26,8 @@ tags yet, so the current work is one section.
   is in. An empty slot is filled from HyperOS's. "Restart to iOS" took the phone's plain "done" for a refusal and did not
   restart. Tested on made-up phones (`tools/ios-hyper/phone/slot-test.sh`), not yet on a real one with HyperOS in slot b.
   ([the guide](Documentation/ios-hyper-guide.md))
+- **The Dynamic Island is not in screenshots and screen recordings.** What is behind it is seen there instead. To have it in them
+  again: `shownInCaptures` = true in `com.ioshyper.island.plist`.
 - **A phone with 12 GB of memory gets a window that leaves out the last GB.** iOS gets the largest free block the phone's own
   firmware reports, at most 12 GB. With 16 GB that never reached the memory's last GB, which the GPU cannot use (tried once:
   no graphics); with 12 GB it would have. The loader now always leaves it out. Nothing changes with 16 GB; not yet tried on a
