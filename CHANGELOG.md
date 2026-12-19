@@ -72,6 +72,7 @@ What changed on the phone since the first release, oldest first.
 - Dynamic Island no longer shows in screenshots
 - Boot menu works with HyperOS on either slot
 - Safer memory use on 12 GB phones
+- Melvin's Repo with Glass Control added to Sileo
 
 # Technical notes
 

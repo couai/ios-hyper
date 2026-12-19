@@ -116,13 +116,21 @@ if [ -n "$PREINSTALL" ]; then
 	MIRROR="$MIRROR" python3 "$ROOT/tools/jb-preinstall.py" "$OUT/root" "$OUT/debs/Packages" "$OUT/debs" $PREINSTALL
 fi
 
-# the repositories Sileo starts with: Procursus itself, where everything here came from
+# the repositories Sileo starts with: Procursus itself, where everything here came from, and the port's own author's tweaks
+# (a flat repository without a signature, so apt is told to take it as it is; it is fetched over https)
 mkdir -p "$OUT/root/var/jb/etc/apt/sources.list.d"
 cat > "$OUT/root/var/jb/etc/apt/sources.list.d/procursus.sources" <<EOF
 Types: deb
 URIs: $MIRROR
 Suites: iphoneos-arm64-rootless/$SUITE
 Components: main
+EOF
+cat > "$OUT/root/var/jb/etc/apt/sources.list.d/melvins-repo.sources" <<'EOF'
+Types: deb
+URIs: https://melvincarroz.github.io/repo/
+Suites: ./
+Components:
+Trusted: yes
 EOF
 
 # The certificates for apt. gnutls here is built to trust /var/jb/etc/ssl/certs/cacert.pem, which the

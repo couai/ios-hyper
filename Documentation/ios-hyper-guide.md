@@ -213,7 +213,9 @@ button while the cable is in shows this dark screen first; press **Power** once 
   choose in Settings > General > Language & Region. For other languages put their codes in `ios-hyper.conf`, for example
   `LANGUAGES="en zh ja ko"`, or `LANGUAGES=all` for every language (about 3 GB more). Then build the system again
   (`STEP=system ./ios-hyper-build.sh`) and put it on the phone as in section 9: your apps, photos and settings stay.
-- **Tweaks:** Sileo is installed; tweaks for iOS 27 (rootless, arm64e) work.
+- **Tweaks:** Sileo is installed; tweaks for iOS 27 (rootless, arm64e) work. [Melvin's Repo](https://melvincarroz.github.io/repo/)
+  (Glass Control: customize or disable Liquid Glass) is among its sources; on an iOS installed before 2026-12-20 add it
+  yourself: open that page on the phone and tap *Add to Sileo*.
 - **From HyperOS straight to iOS:** `su -c sh /data/adb/ios-hyper/restart-to-ios.sh` (in a terminal app on the phone, or
   through adb) restarts into iOS once, without the menu.
 
