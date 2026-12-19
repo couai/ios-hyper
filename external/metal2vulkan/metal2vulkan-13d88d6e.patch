@@ -2705,7 +2705,7 @@ index 89564c133..34fdda2b2 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 57df5c8b4..5f25d9eea 100644
+index 57df5c8b4..4e5ddc2c5 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -25,6 +25,7 @@ use crate::ring::{Placed, Reserved, Writes};
@@ -2885,7 +2885,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// Runs `f` on what is being recorded. Err: [`Refusal::Committed`];
      /// [`Refusal::EncoderOpen`].
      fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
-@@ -899,9 +947,6 @@ impl CommandBuffer {
+@@ -899,13 +947,28 @@ impl CommandBuffer {
          if state.status == CommandBufferStatus::NotEnqueued {
              work.enqueue(&self.inner);
              state.status = CommandBufferStatus::Enqueued;
@@ -2895,7 +2895,29 @@ index 57df5c8b4..5f25d9eea 100644
          }
          Ok(())
      }
-@@ -958,12 +1003,11 @@ impl CommandBuffer {
+ 
++    /// No Metal counterpart: the command buffer will not be committed. Where it was
++    /// [enqueued](Self::enqueue) its place in the queue goes back, which its queue's later command
++    /// buffers would wait behind for ever, as the queue keeps an enqueued command buffer whose
++    /// last handle dropped. For a consumer that fails a command buffer by itself (a command it
++    /// refuses), with an encoder of it open or not. Nothing for one not enqueued or committed.
++    pub fn leave_queue(&self) {
++        {
++            let mut state = self.state();
++            if state.status != CommandBufferStatus::Enqueued || state.sealed {
++                return;
++            }
++            state.status = CommandBufferStatus::NotEnqueued;
++        }
++        if let Some(core) = self.inner.queue.core() {
++            core.work.leave(&self.inner);
++        }
++    }
++
+     /// No Metal counterpart: whether a command recorded so far may read memory through something
+     /// other than its bound slots: a dispatch or a draw of a state whose functions may read
+     /// through an argument buffer, an address, a resource ID or an indirect command buffer, or an
+@@ -958,12 +1021,11 @@ impl CommandBuffer {
      /// through no binding or declaration that names its bytes, and write none of it. The command
      /// buffer keeps the block until it retires, as `use_heap` keeps a heap's. On a device whose
      /// Shared memory is not host-coherent, each submission that carries the command buffer flushes
@@ -2913,7 +2935,7 @@ index 57df5c8b4..5f25d9eea 100644
      ///
      /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`]; [`Error::NoSuchBlock`].
      pub fn declare_read_block(&self, heap: BlockId) -> Result<(), Error> {
-@@ -1043,13 +1087,16 @@ impl CommandBuffer {
+@@ -1043,13 +1105,16 @@ impl CommandBuffer {
          (building.device.core().counters).add(&mut building.tally);
          let Building {
              device,
@@ -2931,7 +2953,7 @@ index 57df5c8b4..5f25d9eea 100644
          state.stamps = stamps;
          // Its drawables are presented: the presentation engine's once it has run.
          for (drawable, _) in &presents {
-@@ -1071,9 +1118,6 @@ impl CommandBuffer {
+@@ -1071,9 +1136,6 @@ impl CommandBuffer {
              committed: state.times.kernel_start,
          };
          state.status = CommandBufferStatus::Committed;
@@ -2941,7 +2963,7 @@ index 57df5c8b4..5f25d9eea 100644
          let ended = state.ended;
          // One that runs: written into its queue's record for the fault report, under the work
          // lock the report reads under.
-@@ -1139,7 +1183,13 @@ impl CommandBuffer {
+@@ -1139,7 +1201,13 @@ impl CommandBuffer {
              if own && state.status != CommandBufferStatus::Scheduled {
                  return Err(Error::Refused(Refusal::WaitOnOwnThread));
              }
@@ -2956,7 +2978,7 @@ index 57df5c8b4..5f25d9eea 100644
          }
          Ok(())
      }
-@@ -1171,11 +1221,99 @@ impl CommandBuffer {
+@@ -1171,11 +1239,99 @@ impl CommandBuffer {
          self.send();
          let mut state = self.state();
          while !state.finished {
@@ -3057,7 +3079,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// Whether this thread is the completion thread of the command buffer's device.
      fn on_completion_thread(&self) -> bool {
          (self.inner.queue.core()).is_some_and(|core| crate::device::on_completion_thread(&core))
-@@ -1227,18 +1365,11 @@ impl CommandBuffer {
+@@ -1227,18 +1383,11 @@ impl CommandBuffer {
          self.inner.queue.is(queue)
      }
  
@@ -3078,7 +3100,7 @@ index 57df5c8b4..5f25d9eea 100644
      }
  
      /// `status`.
-@@ -1345,6 +1476,14 @@ impl CommandBuffer {
+@@ -1345,6 +1494,14 @@ impl CommandBuffer {
          })
      }
  
@@ -3093,7 +3115,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// For the device tests: whether it holds Shared memory's coherence state as it records
      /// (`crate::coherence`), which only a device whose Shared type is not host-coherent builds.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1433,16 +1572,16 @@ impl Building {
+@@ -1433,16 +1590,16 @@ impl Building {
      /// is not host-coherent; no command is recorded after it but its end's (`crate::coherence`).
      fn reach(&mut self) {
          let core = self.device.core();
@@ -3113,7 +3135,7 @@ index 57df5c8b4..5f25d9eea 100644
              );
              held.reach = reach.map(Arc::new);
              if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
-@@ -1460,6 +1599,15 @@ impl Building {
+@@ -1460,6 +1617,15 @@ impl Building {
      /// layout in its last segment's end barrier, a command buffer begun for them where the
      /// segment has none, and the segment signals their semaphores.
      fn finish(&mut self) -> Result<(), Error> {
@@ -3129,7 +3151,7 @@ index 57df5c8b4..5f25d9eea 100644
          if self.nothing_for_gpu() {
              return Ok(());
          }
-@@ -1484,6 +1632,10 @@ impl Building {
+@@ -1484,6 +1650,10 @@ impl Building {
          self.gpu.is_empty() && self.presents.is_empty()
      }
  
@@ -3140,7 +3162,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// Begins the last segment's command buffer. The command buffer's first takes its pair of
      /// timestamp queries from the device's pools and begins with the start timestamp, or, where
      /// it gets none, counts it untimed.
-@@ -1512,6 +1664,7 @@ impl Building {
+@@ -1512,6 +1682,7 @@ impl Building {
          let command = recorder.next(&core.device)?;
          if !self.started {
              self.started = true;
@@ -3148,7 +3170,7 @@ index 57df5c8b4..5f25d9eea 100644
              self.stamps = core.stamps.take(&core.device, &core.counters);
              match self.stamps {
                  Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
-@@ -1519,16 +1672,70 @@ impl Building {
+@@ -1519,16 +1690,70 @@ impl Building {
              }
          }
          self.last().command = Some(command);
@@ -3223,7 +3245,7 @@ index 57df5c8b4..5f25d9eea 100644
      }
  
      /// Ends the last segment's commands, if it has any, `moves` in its end barrier and `end`, the
-@@ -1562,6 +1769,7 @@ impl Building {
+@@ -1562,6 +1787,7 @@ impl Building {
                  // Its end barrier pays what is owed and starts the hazard sets again.
                  self.owed = None;
                  self.owed_all = false;
@@ -3231,7 +3253,7 @@ index 57df5c8b4..5f25d9eea 100644
                  self.args_unordered = false;
                  if let Some(recorder) = &mut self.gpu.recorder {
                      recorder.hazards.clear();
-@@ -1660,6 +1868,8 @@ impl Building {
+@@ -1660,6 +1886,8 @@ impl Building {
      }
  
      fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
@@ -3240,7 +3262,7 @@ index 57df5c8b4..5f25d9eea 100644
          let last = self.last();
          if last.command.is_some() || !last.signals.is_empty() {
              self.split()?;
-@@ -1713,11 +1923,39 @@ impl Building {
+@@ -1713,11 +1941,39 @@ impl Building {
          let command = self.current()?;
          self.owed = None;
          self.owed_all = false;
@@ -3280,7 +3302,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// Makes the current segment the next command's, a new one where the last signals, and
      /// begins its command buffer where it has none, what is owed left owed: called before a
      /// command marks what it does in its segment ([`managed_reach`], [`wrote_managed`],
-@@ -1751,11 +1989,14 @@ impl Building {
+@@ -1751,11 +2007,14 @@ impl Building {
      /// caller starts the hazard sets again where it has not.
      pub(crate) fn barrier(&mut self, command: vk::CommandBuffer, reach: Reach, cause: Metric) {
          // One owed after a render pass or a release reaches every later command, whatever the
@@ -3297,7 +3319,7 @@ index 57df5c8b4..5f25d9eea 100644
          record::barrier(&self.device.core().device, command, reach);
          self.tally.count(cause);
          self.owed = None;
-@@ -1776,6 +2017,9 @@ impl Building {
+@@ -1776,6 +2035,9 @@ impl Building {
          uses: &[(&Arc<Placement>, Access)],
          rendering: bool,
      ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
@@ -3307,7 +3329,7 @@ index 57df5c8b4..5f25d9eea 100644
          if !rendering && !self.last().signals.is_empty() {
              self.split()?;
          }
-@@ -1806,12 +2050,21 @@ impl Building {
+@@ -1806,12 +2068,21 @@ impl Building {
          &mut self,
          uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
      ) -> Result<(), Error> {
@@ -3333,7 +3355,7 @@ index 57df5c8b4..5f25d9eea 100644
      }
  
      /// Records `moves` ([`aliases`](Self::aliases)) before the next command, outside a rendering.
-@@ -1857,6 +2110,24 @@ impl Building {
+@@ -1857,6 +2128,24 @@ impl Building {
          self.gpu.coherence.as_deref_mut()
      }
  
@@ -3358,7 +3380,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its
      /// argument read.
      pub(crate) fn wrote(&mut self) {
-@@ -1889,12 +2160,22 @@ impl Building {
+@@ -1889,12 +2178,22 @@ impl Building {
      /// A render pass ended with no attachment to move home: the barrier that orders it before
      /// later commands is owed, recorded first by the segment's next command, reaching every later
      /// command, or paid by the segment's end barrier where none follows. A command buffer that
@@ -3382,7 +3404,7 @@ index 57df5c8b4..5f25d9eea 100644
      /// Whether the next command opens a command buffer of the segments: the last segment has
      /// none begun, or a signal ends it first. Every command before it is then in a command buffer
      /// that ended on the queue, whose end barrier orders it before every later command
-@@ -1935,7 +2216,7 @@ impl Building {
+@@ -1935,7 +2234,7 @@ impl Building {
          // SAFETY: by the caller; the layout and set 1 are the device's, set 1 of that layout and
          // update-after-bind.
          unsafe {
@@ -3391,7 +3413,7 @@ index 57df5c8b4..5f25d9eea 100644
                  core.device.cmd_bind_descriptor_sets(
                      command,
                      vk::PipelineBindPoint::COMPUTE,
-@@ -1977,7 +2258,12 @@ impl Building {
+@@ -1977,7 +2276,12 @@ impl Building {
          point: vk::PipelineBindPoint,
      ) -> Result<bool, Error> {
          let at = usize::from(point == vk::PipelineBindPoint::GRAPHICS);
@@ -3405,7 +3427,7 @@ index 57df5c8b4..5f25d9eea 100644
              return Ok(false);
          }
          // SAFETY: the device is the set's.
-@@ -1994,6 +2280,7 @@ impl Building {
+@@ -1994,6 +2298,7 @@ impl Building {
              (core.device).cmd_bind_descriptor_sets(command, point, layout, 2, &[set], &[]);
          }
          self.planes[at] = true;
@@ -3413,7 +3435,7 @@ index 57df5c8b4..5f25d9eea 100644
          Ok(true)
      }
  
-@@ -2033,19 +2320,37 @@ impl Building {
+@@ -2033,19 +2338,37 @@ impl Building {
          Ok(())
      }
  
@@ -3454,7 +3476,7 @@ index 57df5c8b4..5f25d9eea 100644
          let needed = self.drawn != Some(pipeline);
          self.drawn = Some(pipeline);
          if needed && !strides {
-@@ -2349,6 +2654,7 @@ impl Building {
+@@ -2349,6 +2672,7 @@ impl Building {
      /// A command recorded may write through something other than its bound slots.
      pub(crate) fn note_writes_unbound(&mut self) {
          self.writes_unbound = true;
@@ -3462,7 +3484,7 @@ index 57df5c8b4..5f25d9eea 100644
      }
  
      /// A command recorded may write Shared memory of `block`; nothing for `None`
-@@ -2553,6 +2859,9 @@ impl Building {
+@@ -2553,6 +2877,9 @@ impl Building {
          if copies.is_empty() {
              return Ok(());
          }
@@ -3472,7 +3494,7 @@ index 57df5c8b4..5f25d9eea 100644
          let command = self.ordered_command()?;
          let core = Arc::clone(self.device.core());
          // SAFETY: the command buffer records outside any render pass and keeps each texture,
-@@ -2626,11 +2935,97 @@ impl Building {
+@@ -2626,11 +2953,97 @@ impl Building {
          }
      }
  
@@ -3574,7 +3596,7 @@ index 57df5c8b4..5f25d9eea 100644
          let Some(buffer) = texture.managed_over() else {
              return;
          };
-@@ -2718,7 +3113,9 @@ impl CbInner {
+@@ -2718,7 +3131,9 @@ impl CbInner {
          let before = self.queue.last_scheduled.fetch_max(now, Relaxed);
          state.times.kernel_start = state.times.kernel_start.max(before);
          state.times.kernel_end = now;
@@ -3585,7 +3607,7 @@ index 57df5c8b4..5f25d9eea 100644
      }
  
      /// Ended while enqueued and not committed: the commit ends it with `error`.
-@@ -2760,8 +3157,11 @@ pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
+@@ -2760,8 +3175,11 @@ pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
      impl Drop for Running {
          fn drop(&mut self) {
              IN_SCHEDULED_HANDLER.set(false);
@@ -3599,7 +3621,7 @@ index 57df5c8b4..5f25d9eea 100644
          }
      }
      let running = Running(Arc::clone(&inner));
-@@ -2821,7 +3221,7 @@ pub(crate) fn retire(
+@@ -2821,7 +3239,7 @@ pub(crate) fn retire(
      }
      // What was released while it was in flight may go (`crate::memory::Wait`).
      core.pool.ended(gpu.unbound.is_some());
@@ -3608,7 +3630,7 @@ index 57df5c8b4..5f25d9eea 100644
          let mut state = lock(&inner.state);
          // One whose timestamps were read has the times they place, as Metal reports the run of a
          // command buffer that ended with an error after the GPU ran it as well as one that
-@@ -2851,16 +3251,22 @@ pub(crate) fn retire(
+@@ -2851,16 +3269,22 @@ pub(crate) fn retire(
          // not for a GPU end of its own.
          let stages = (gpu_times.filter(|_| !gpu.copy_in_only))
              .map(|(start, end)| (state.times.kernel_end, start, end));
@@ -3633,7 +3655,7 @@ index 57df5c8b4..5f25d9eea 100644
          recorder,
          segments,
          blocks,
-@@ -2879,7 +3285,11 @@ pub(crate) fn retire(
+@@ -2879,7 +3303,11 @@ pub(crate) fn retire(
          coherence: _,
          invalid_resource: _,
          unbound: _,
@@ -3645,7 +3667,7 @@ index 57df5c8b4..5f25d9eea 100644
      drop((
          segments,
          blocks,
-@@ -2946,7 +3356,9 @@ pub(crate) fn retire(
+@@ -2946,7 +3374,9 @@ pub(crate) fn retire(
  fn finish(inner: &CbInner) {
      let mut state = lock(&inner.state);
      state.finished = true;
@@ -3656,7 +3678,7 @@ index 57df5c8b4..5f25d9eea 100644
  }
  
  /// The writes `segments` recorded of textures over a Managed buffer's device copy in an image of
-@@ -2981,6 +3393,7 @@ impl Drop for CbInner {
+@@ -2981,6 +3411,7 @@ impl Drop for CbInner {
              }
              let core = device.core();
              let Gpu {
@@ -3664,7 +3686,7 @@ index 57df5c8b4..5f25d9eea 100644
                  recorder,
                  segments,
                  mut kept,
-@@ -2994,6 +3407,9 @@ impl Drop for CbInner {
+@@ -2994,6 +3425,9 @@ impl Drop for CbInner {
              if let Some(recorder) = recorder {
                  core.recorders.give_back(core, recorder);
              }
@@ -10639,7 +10661,7 @@ index bcf41c04c..da5f194f5 100644
      if areas.len() == HELD {
          areas.remove(0);
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 1823064e8..abf3e0230 100644
+index 1823064e8..1b515a20c 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -1915,7 +1915,7 @@ impl Work {
@@ -10651,7 +10673,33 @@ index 1823064e8..abf3e0230 100644
              self.private_changed(block.memory.id, (offset, end));
          }
          Ok(())
-@@ -2507,7 +2507,7 @@ impl WorkState {
+@@ -2081,6 +2081,25 @@ impl Work {
+         self.wake();
+     }
+ 
++    /// Gives back the place of `cb`, enqueued and never to be committed, so that its queue's later
++    /// command buffers no longer wait behind it. Nothing where it has none, or is committed.
++    pub(crate) fn leave(&self, cb: &Arc<CbInner>) {
++        let mut state = self.lock();
++        let Some(fifo) = (state.fifos.iter_mut()).find(|fifo| fifo.queue.is(&cb.queue)) else {
++            return;
++        };
++        let place = (fifo.entries.iter())
++            .position(|entry| Arc::ptr_eq(&entry.cb, cb) && entry.pending.is_none());
++        // `cb` is the caller's too, so the entry's reference is not the last one, whose drop
++        // would take locks under this one.
++        if let Some(at) = place {
++            fifo.entries.remove(at);
++            state.dirty = true;
++            drop(state);
++            self.wake();
++        }
++    }
++
+     /// Closes the device to commits and uploads, and tells the submit thread to end.
+     pub(crate) fn stop(&self) {
+         let mut state = self.lock();
+@@ -2507,7 +2526,7 @@ impl WorkState {
              return;
          };
          let empty = pending.gpu.is_empty() && !captured.waits_for(pending.seq);
@@ -10660,7 +10708,7 @@ index 1823064e8..abf3e0230 100644
              fifo.send_through = fifo.send_through.max(entry.place);
              return;
          }
-@@ -2780,7 +2780,8 @@ impl WorkState {
+@@ -2780,7 +2799,8 @@ impl WorkState {
          else {
              return Step::Staged;
          };
@@ -10670,7 +10718,7 @@ index 1823064e8..abf3e0230 100644
              let scheduled = std::mem::take(&mut pending.handlers.scheduled);
              cb.scheduled(now, !scheduled.is_empty());
              if !scheduled.is_empty() {
-@@ -2794,7 +2795,9 @@ impl WorkState {
+@@ -2794,7 +2814,9 @@ impl WorkState {
          // A command buffer held for room behind it joins it or, not taken, sends it first: with
          // room the two would have been staged together.
          let held_behind = (fifo.entries.front()).is_some_and(|entry| entry.held.is_some());
@@ -10681,7 +10729,7 @@ index 1823064e8..abf3e0230 100644
              return Step::Goes(index);
          }
          if held_behind || !fifo.goes(stop) {
-@@ -3621,7 +3624,8 @@ fn submit(
+@@ -3621,7 +3643,8 @@ fn submit(
          .collect();
      // An upload begun for textures gone before their move records nothing; one is kept, or begun,
      // for the copies into textures over a buffer in an image of their own.
@@ -10691,7 +10739,7 @@ index 1823064e8..abf3e0230 100644
      // The first failed call, which loses the device, and, where it is a `vkQueueSubmit2`, its own
      // time and whether a free ran beside it, for the loss's timing (`LossTiming::call_nanos`).
      let mut ok: Result<(), DeviceLoss> = lost.map_or(Ok(()), Err);
-@@ -3650,6 +3654,12 @@ fn submit(
+@@ -3650,6 +3673,12 @@ fn submit(
          (false, None) => {}
      }
      let mut uploads = kept;
@@ -10704,7 +10752,7 @@ index 1823064e8..abf3e0230 100644
      order_fills(core, &uploads);
      // The command buffers withdrawn from the submission ([`withdraw`]).
      let mut withdrawn: Vec<u64> = Vec::new();
-@@ -3951,6 +3961,8 @@ fn submit(
+@@ -3951,6 +3980,8 @@ fn submit(
              None => core.recorders.give_back(core, recorder),
          }
      }
@@ -10713,7 +10761,7 @@ index 1823064e8..abf3e0230 100644
      if ok.is_ok() {
          // The host's writes to the Shared memory its command buffers and copy-ins reach are the
          // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
-@@ -3998,12 +4010,13 @@ fn submit(
+@@ -3998,12 +4029,13 @@ fn submit(
          // buffers and each copy-in ahead of the one that takes it: counted before the calls, as
          // each call is.
          (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
@@ -10728,7 +10776,7 @@ index 1823064e8..abf3e0230 100644
              Err((_, result, timing)) if !short_of_memory(result) => ok = Err(lost(result, timing)),
              Err((from, _, _)) => {
                  core.counters.count(Metric::SubmitRetries);
-@@ -4023,7 +4036,7 @@ fn submit(
+@@ -4023,7 +4055,7 @@ fn submit(
                  (core.pool).free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
                  queue = lock(&core.queue);
                  match calls(core, &queue, &parts, from) {
@@ -10737,7 +10785,7 @@ index 1823064e8..abf3e0230 100644
                      Err((_, result, timing)) if !short_of_memory(result) => {
                          ok = Err(lost(result, timing))
                      }
-@@ -4038,14 +4051,21 @@ fn submit(
+@@ -4038,14 +4070,21 @@ fn submit(
                          uploads.extend(settles);
                          queue = lock(&core.queue);
                          if ok.is_ok() {
@@ -10761,7 +10809,7 @@ index 1823064e8..abf3e0230 100644
          drop(queue);
      }
      // A command buffer withdrawn from the submission sent none of its commands, so its pair of
-@@ -4067,7 +4087,7 @@ fn submit(
+@@ -4067,7 +4106,7 @@ fn submit(
                      *error = Some(CommandBufferError::OutOfMemory);
                      core.counters.count(Metric::CommandBuffersOutOfMemory);
                  }
@@ -10770,7 +10818,7 @@ index 1823064e8..abf3e0230 100644
                      let scheduled = std::mem::take(&mut pending.handlers.scheduled);
                      cb.scheduled(now, !scheduled.is_empty());
                      if !scheduled.is_empty() {
-@@ -4084,7 +4104,12 @@ fn submit(
+@@ -4084,7 +4123,12 @@ fn submit(
      }
      core.done.submitted(
          core,
@@ -10784,7 +10832,7 @@ index 1823064e8..abf3e0230 100644
          uploads,
          copy_ins,
          finished,
-@@ -4119,11 +4144,13 @@ fn calls(
+@@ -4119,11 +4163,13 @@ fn calls(
      queue: &vk::Queue,
      parts: &[(u64, Vec<Staged>)],
      from: usize,
@@ -10801,7 +10849,7 @@ index 1823064e8..abf3e0230 100644
  }
  
  /// Whether a failed Vulkan call answered out of host or device memory: a `vkQueueSubmit2` that so
-@@ -4144,7 +4171,12 @@ pub(crate) fn short_of_memory(result: vk::Result) -> bool {
+@@ -4144,7 +4190,12 @@ pub(crate) fn short_of_memory(result: vk::Result) -> bool {
  /// began beside as it returns. A failed call answers its result with its own time in the driver
  /// and whether it met a free, for a loss's timing (`LossTiming::call_nanos`), from the reads
  /// already made for the counts.
@@ -10815,7 +10863,7 @@ index 1823064e8..abf3e0230 100644
      let merged = infos(part);
      let infos: Vec<vk::SubmitInfo2<'_>> = merged
          .iter()
-@@ -4180,13 +4212,24 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
+@@ -4180,13 +4231,24 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
      };
      #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
      let failed = false;
@@ -10842,7 +10890,7 @@ index 1823064e8..abf3e0230 100644
      };
      let nanos = times::host_time().saturating_sub(began);
      core.counters.submit_call(nanos);
-@@ -4198,7 +4241,9 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
+@@ -4198,7 +4260,9 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
          core.counters.submit_call_during_free(nanos);
      }
      let met_free = Some(met_free);

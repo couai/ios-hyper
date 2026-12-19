@@ -8,11 +8,13 @@
 #   AdrenoMetal   https://github.com/UniXNU/AdrenoMetal at bfb49d4 (MIT), with adrenometal-bfb49d4.patch: upstream HakiOS's
 #                 iOS 16 SDK changes (tools/m2v/adrenometal-ios16.patch) and ours (Turnip surface naming, rotated
 #                 surfaces, video surfaces, grey+alpha images, GPU wait limits, Core Image's kernels from source, no
-#                 archive lookup where no archive holds anything: the first-use stutter)
+#                 archive lookup where no archive holds anything: the first-use stutter, colour render targets that
+#                 shaders may read, as on Apple's GPUs: the wallpaper settings' Home Screen preview)
 #   metal2vulkan  https://github.com/steelbrain/metal2vulkan at 13d88d6e (GPL-2.0-or-later / LGPL-3.0-or-later), with
 #                 metal2vulkan-13d88d6e.patch (same licence): iDroid's series (https://github.com/tiann/iDroid,
 #                 gpu/patches/metal2vulkan at 10075dd, by its authors), UniXNU/metal2vulkan's runtime work and ours
-#                 (GPU wait limits, a pipeline cache file per process, linked pipelines kept). Tests are left out.
+#                 (GPU wait limits, a pipeline cache file per process, linked pipelines kept, a refused command buffer's
+#                 place in its queue given back). Tests are left out.
 #   Rust crates   from crates.io, at the versions of Cargo.lock
 #   Vulkan headers  Mesa's include/ (external/turnip/build.sh fetches Mesa)
 # ios16-compat.h: upstream HakiOS's (tools/m2v): what AdrenoMetal takes from the iPadOS 17 SDK that 16.5's has not.

@@ -74,6 +74,10 @@ What changed on the phone since the first release, oldest first.
 - Safer memory use on 12 GB phones
 - Melvin's Repo with Glass Control added to Sileo
 
+## 2026-12-20
+
+- Home Screen preview shows in Wallpaper settings
+
 # Technical notes
 
 What changed in HakiOS, for people who use it, build it or port it to a phone. Changes are grouped by

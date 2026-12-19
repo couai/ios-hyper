@@ -1841,7 +1841,7 @@ index 7e574d3..c302589 100644
  uint64_t nmb_command_buffer_status(const NmbCommandBuffer *);
  size_t nmb_command_buffer_error(const NmbCommandBuffer *, char *out, size_t size);
 diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
-index c1090f9..a790511 100644
+index c1090f9..0d835ab 100644
 --- a/bridge/NativeMetalObjects.rs
 +++ b/bridge/NativeMetalObjects.rs
 @@ -267,21 +267,110 @@ pub extern "C" fn nmb_runtime_build() -> *const c_char {
@@ -2051,7 +2051,17 @@ index c1090f9..a790511 100644
          let state = crate::pipelines::render(device, &descriptor)?;
          Ok(boxed(NmbRenderPipeline(state)))
      })
-@@ -2623,6 +2768,44 @@ pub extern "C" fn nmb_command_buffer_native_presentation(command_buffer: *const
+@@ -2553,6 +2698,9 @@ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbComman
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_release(command_buffer: *mut NmbCommandBuffer) {
++    // One enqueued and refused before its commit gives its place back: the queue's later command
++    // buffers would wait behind it for ever.
++    if let Ok(buffer) = get(command_buffer) { buffer.0.leave_queue(); }
+     release(command_buffer)
+ }
+ 
+@@ -2623,6 +2771,44 @@ pub extern "C" fn nmb_command_buffer_native_presentation(command_buffer: *const
      })
  }
  
@@ -2096,7 +2106,7 @@ index c1090f9..a790511 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn nmb_command_buffer_enqueue(command_buffer: *mut NmbCommandBuffer) -> bool {
      guard(false, || {
-@@ -3831,7 +4014,7 @@ pub extern "C" fn nmb_device_runtime_metrics(device: *const NmbDevice, out: *mut
+@@ -3831,7 +4017,7 @@ pub extern "C" fn nmb_device_runtime_metrics(device: *const NmbDevice, out: *mut
              m.cache_bytes_written, m.cache_writes_dropped, m.over_copies_imported, m.over_copy_bytes_imported,
              m.allocations_freed, m.consumer_allocations, m.consumer_allocation_nanos,
              m.texture_allocations.bytes, m.texture_block_allocations.bytes,
@@ -2222,6 +2232,79 @@ index 946a277..0644e18 100644
                  Err(rt::Error::Limit(rt::Limit::ImportAlignment { alignment, .. }))
                      if alignment > min_align && alignment.is_power_of_two() =>
                  {
+diff --git a/bridge/NativeMetalTexture.rs b/bridge/NativeMetalTexture.rs
+index 9e47a6d..9b61e09 100644
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -85,7 +85,7 @@ impl TextureDescriptor {
+         d.mipmap_level_count = narrow(self.mipmap_level_count)?;
+         d.sample_count = narrow(self.sample_count)?;
+         d.array_length = narrow(self.array_length)?;
+-        d.usage = self.usage;
++        d.usage = runtime_usage(self);
+         d.swizzle = self.swizzle;
+         // Upstream runtime v2 refuses StorageMode::Memoryless (Gap::MemorylessTexture).
+         // Back memoryless descriptors with pooled Private storage while preserving Memoryless
+@@ -444,6 +444,28 @@ fn allocation_size(device: &rt::Device, descriptor: &TextureDescriptor) -> u64 {
+     }).bytes.saturating_mul(descriptor.sample_count)).fold(0, u64::saturating_add)
+ }
+ 
++/// The usage the runtime makes the texture with. A colour texture made as a render target alone is
++/// made for shader reads too: plain Metal reads such a texture's texels in a shader (only its
++/// validation layer objects), and CoreAnimation does -- a CARenderer whose target an app made with
++/// `MTLTextureUsageRenderTarget` alone reads that target (PosterBoard's home screen preview) --
++/// where the runtime refuses the draw (`Refusal::TextureUsageAtSlot`). `Texture::usage` still
++/// answers the program's own. Left as they are: memoryless and multisample attachments and depth
++/// and stencil targets, which nothing was seen to read so, and the two-plane format, whose reads
++/// ask more of the device.
++fn runtime_usage(d: &TextureDescriptor) -> TextureUsage {
++    let target_only = d.usage.contains(TextureUsage::RENDER_TARGET) && !d.usage.contains(TextureUsage::SHADER_READ);
++    if target_only
++        && d.sample_count == 1
++        && d.resource_options.storage_mode() != StorageMode::Memoryless
++        && !matches!(d.pixel_format, PixelFormat::RGB10A82PXR10 | PixelFormat::RGB10A82PXR10SRGB)
++        && !metal2vulkan::metal::format::is_depth_stencil(d.pixel_format)
++    {
++        d.usage | TextureUsage::SHADER_READ
++    } else {
++        d.usage
++    }
++}
++
+ /// Matches `metal2vulkan-runtime` texture reachability (`reached(pf, effective_usage)`):
+ /// empty usage (`MTLTextureUsageUnknown`) expands to `SHADER_READ | SHADER_WRITE | RENDER_TARGET | PIXEL_FORMAT_VIEW`,
+ /// and depth/stencil render-target-only textures take no descriptor-set index.
+@@ -499,6 +521,30 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_colour_render_target_is_made_for_shader_reads_too() {
++        let made = |pf, usage, samples, memoryless: bool| {
++            let mut d = TextureDescriptor::texture_2d(pf, 64, 64, false);
++            d.usage = usage;
++            d.sample_count = samples;
++            d.resource_options = if memoryless { ResourceOptions::from_raw(3 << 4).unwrap() } else { ResourceOptions::private() };
++            let runtime = d.runtime().unwrap().usage;
++            assert_eq!(d.usage, usage, "the program's own usage is kept");
++            runtime
++        };
++        let (target, read) = (TextureUsage::RENDER_TARGET, TextureUsage::SHADER_READ);
++        for pf in [PixelFormat::BGRA8Unorm, PixelFormat::RGBA16Float] {
++            assert_eq!(made(pf, target, 1, false), target | read, "{pf:?}");
++            assert_eq!(made(pf, target | read, 1, false), target | read, "{pf:?}");
++            assert_eq!(made(pf, target, 4, false), target, "{pf:?}");
++            assert_eq!(made(pf, target, 1, true), target, "{pf:?}");
++            assert_eq!(made(pf, TextureUsage::SHADER_WRITE, 1, false), TextureUsage::SHADER_WRITE, "{pf:?}");
++            assert!(made(pf, TextureUsage::empty(), 1, false).is_empty(), "{pf:?}");
++        }
++        assert_eq!(made(PixelFormat::Depth32Float, target, 1, false), target);
++        assert_eq!(made(PixelFormat::RGB10A82PXR10, target, 1, false), target);
++    }
++
+     #[test]
+     fn colour_render_target_and_shader_usages_require_texture_index() {
+         for pf in [PixelFormat::BGRA8Unorm, PixelFormat::RGBA16Float, PixelFormat::RG16Float] {
 diff --git a/ios16-compat-bfb49d4.h b/ios16-compat-bfb49d4.h
 new file mode 100644
 index 0000000..95eea7b
