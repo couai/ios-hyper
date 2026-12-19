@@ -1,5 +1,79 @@
 # Changelog
 
+What changed on the phone since the first release, oldest first.
+
+## 2026-12-13
+
+- First public release: iOS 27
+- Faster start, without a black screen
+- Boot menu keeps logs after a crash
+
+## 2026-12-14
+
+- iOS available in Chinese
+- Shut Down really switches the phone off
+- Charging screen while the phone is off
+- Charging status is correct
+- Less power used when idle
+- Graphics wake up faster
+- Line down the screen's middle nearly gone
+- Fixed apps stuck waiting for location
+- Fixed endless Apple logo on some phones
+- Fixed iOS not found on fuller phones
+- Chinese carrier names show correctly
+
+## 2026-12-15
+
+- iOS system updates keep your data
+- Works with HyperOS 4
+- Better support for China Mobile SIMs
+- Airplane mode and mobile data switches work
+- About shows modem, SIM and IMEI
+- Fewer short freezes while saving data
+- Boot menu opens faster with Power button
+
+## 2026-12-16
+
+- Windows installer sets up iOS for you
+- Bluetooth keyboards are supported
+- 5G is used when the network offers it
+- Mobile data reconnects by itself
+- Carrier's own internet settings used when needed
+- Cleaner status bar without SIM or signal
+- Fixed stutter when closing apps
+- Fixed frozen video in some apps
+- Tracking Notifications settings open
+
+## 2026-12-17
+
+- Hidden and Recently Deleted photos open
+- Your own photos can be wallpapers
+- Mobile data works on China Unicom
+- Tweaks load in all installed apps
+- Tweaks for background services work
+- Choicy keeps its settings
+
+## 2026-12-18
+
+- AirDrop with a Mac (experimental, off by default)
+- AirDrop sends files faster
+- iOS can use all eight processor cores
+- New graphics engine, no more first-use stutter
+- Smoother scrolling and animations
+- Low Power Mode works
+- Storage sleeps when idle, saving battery
+- Video plays in more apps
+- Fixed Douyin restarting the phone
+
+## 2026-12-19
+
+- Night Shift works
+- Dynamic Island no longer shows in screenshots
+- Boot menu works with HyperOS on either slot
+- Safer memory use on 12 GB phones
+
+# Technical notes
+
 What changed in HakiOS, for people who use it, build it or port it to a phone. Changes are grouped by
 what a reader does with the project, not by commit: `git log` has the detail. There are no release
 tags yet, so the current work is one section.

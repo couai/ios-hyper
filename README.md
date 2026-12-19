@@ -42,6 +42,8 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 
 ## What works
 
+What changed since the first release, by date: [CHANGELOG.md](CHANGELOG.md).
+
 Each item has been checked on the developer's phone.
 
 | Area | |
