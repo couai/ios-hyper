@@ -624,6 +624,9 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+# Settings > General > iPhone Storage: what its daemon asks APFS for, answered from the file system (src:
+# components/storage/storage_sizes.c)
+echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf

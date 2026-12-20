@@ -168,6 +168,8 @@ if [ -f "$FFP/lib/libavcodec.a" ]; then
 		-o "$O/libhakios-videodec.dylib" "$RN/../components/video/src/videodec.c" "$RN/../components/video/src/vtparavirt.c" \
 		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
 fi
+# Settings > General > iPhone Storage: the sizes of applications and volumes, which the daemon asks APFS for (components/storage/storage_sizes.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-storage.dylib -o "$O/libhakios-storage.dylib" "$RN/../components/storage/storage_sizes.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # (12-08) wifid: Wallet's Wi-Fi passes answered as none without passd, which never answers here and held auto-join (components/wifi/inject_wifid.c)

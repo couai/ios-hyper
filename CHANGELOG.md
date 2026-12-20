@@ -79,6 +79,9 @@ What changed on the phone since the first release, oldest first.
 - Home Screen preview shows in Wallpaper settings
 - GitHub row added at the bottom of Settings
 - Tweaks row matches the other Settings rows
+- iPhone Storage in Settings loads and shows sizes
+- GPS position no longer repeated every second
+- Refused graphics setups are no longer retried
 
 # Technical notes
 
