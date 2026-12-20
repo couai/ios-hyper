@@ -182,20 +182,36 @@ int peach_rsn_start(PeachRsn *r)
     r->phase = PeachRsnM1; r->deadline = now(r) + 10000000;
     return 0;
 }
+/*
+ * The key slot of a frame to many. Linux names the header's field "the key ID octet from the IV", whose number is its top two
+ * bits; on the phone it is the number itself (2026-12-20: 01 with the AP's group key 1, in every frame the log showed). Read as the
+ * octet it named key 0, which is never installed: every such frame was refused, and no broadcast reached iOS on a WPA2
+ * network. Where the number names no key we have, the frame counts as the group key's: the chip has decrypted it
+ * (receive_security checks that first), so with a key of ours.
+ */
+static unsigned group_slot(PeachRsn *r, const PeachRxInfo *info)
+{
+    unsigned slot = (info->key_word & 3) + 1;
+    r->group_word = info->key_word;
+    if (r->station->wmi->keys[slot].installed) { r->group_named++; return slot; }
+    r->group_guessed++;
+    return r->group_index + 1;
+}
+static int refuse(PeachRsn *r, unsigned why) { r->refused[why]++; return 0; }
 static int receive_security(PeachRsn *r, const PeachRxInfo *info)
 {
     PeachStation *s = r->station;
     const PeachHttPeer *p = peach_htt_peer(s->htt, 0, s->bssid);
     if (memcmp(s->bssid, r->ap_bssid, 6) ||
-        !p || p->generation != s->peer_generation || p->peer != info->peer ||
-        memcmp(info->transmitter, s->bssid, 6)) return 0;
+        !p || p->generation != s->peer_generation || p->peer != info->peer) return refuse(r, PeachRsnNoPeer);
+    if (memcmp(info->transmitter, s->bssid, 6)) return refuse(r, PeachRsnOtherSender);
     if (!info->encrypted) return 1; /* only EAPOL is allowed clear below */
-    unsigned slot = info->multicast ? info->key_index + 1 : 0;
     if (info->tid > 16 || info->cipher != 6 || !info->decrypted ||
         (!info->multicast && info->key_index) || !info->pn || info->pn >= 0x1000000000000ull)
-        return 0;
+        return refuse(r, PeachRsnCipher);
+    unsigned slot = info->multicast ? group_slot(r, info) : 0;
     const PeachWmiKey *key = &s->wmi->keys[slot];
-    if (!key->installed) return 0;
+    if (!key->installed) { r->refused_slot = slot; return refuse(r, PeachRsnNoKey); }
     if (r->pn_generation[slot] != key->generation) {
         for (unsigned tid = 0; tid <= 16; tid++) { r->pn[slot][tid] = key->rsc; r->amsdu_open[slot][tid] = 0; }
         r->pn_generation[slot] = key->generation;
@@ -203,11 +219,16 @@ static int receive_security(PeachRsn *r, const PeachRxInfo *info)
     /* (HakiOS 2026-12-08) a later MSDU of an A-MSDU carries its MPDU's PN: taken only right after that MPDU's first
      * MSDU was taken here (a replayed MPDU's first MSDU fails the PN rule below, and its later ones then fail this) */
     if (info->amsdu >= 2) {
-        if (!r->amsdu_open[slot][info->tid] || info->pn != r->pn[slot][info->tid]) return 0;
+        if (!r->amsdu_open[slot][info->tid] || info->pn != r->pn[slot][info->tid])
+            return refuse(r, PeachRsnAmsduOrder);
         if (info->amsdu == 3) r->amsdu_open[slot][info->tid] = 0;
         return 1;
     }
-    if (info->pn <= r->pn[slot][info->tid]) return 0;
+    if (info->pn <= r->pn[slot][info->tid]) {
+        r->refused_slot = slot; r->refused_tid = info->tid;
+        r->refused_pn = info->pn; r->refused_want = r->pn[slot][info->tid];
+        return refuse(r, PeachRsnOldPn);
+    }
     r->pn[slot][info->tid] = info->pn; r->amsdu_open[slot][info->tid] = info->amsdu == 1; return 1;
 }
 int peach_rsn_receive(PeachRsn *r, const void *packet, size_t bytes, const PeachRxInfo *info)
@@ -215,10 +236,10 @@ int peach_rsn_receive(PeachRsn *r, const void *packet, size_t bytes, const Peach
     const unsigned char *p = packet;
     if (!r || !r->station || r->error || !p || !info || bytes < 14 ||
         !receive_security(r, info)) return 0;
-    if ((!(p[0] & 1) && memcmp(p, r->station->wmi->mac, 6)) ||
-        !!(p[0] & 1) != info->multicast) return 0;
+    if (!(p[0] & 1) && memcmp(p, r->station->wmi->mac, 6)) return refuse(r, PeachRsnOtherAddress);
+    if (!!(p[0] & 1) != info->multicast) return refuse(r, PeachRsnGroupBit);
     if (p[12] != 0x88 || p[13] != 0x8e)
-        return r->phase == PeachRsnConnected && info->encrypted;
+        return r->phase == PeachRsnConnected && info->encrypted ? 1 : refuse(r, PeachRsnNotReady);
     if (bytes < 18 || memcmp(p, r->station->wmi->mac, 6) ||
         memcmp(p + 6, r->station->bssid, 6) || !p[14] || p[14] > 3 || p[15] != 3)
         return 0;

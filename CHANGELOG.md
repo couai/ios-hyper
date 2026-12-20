@@ -84,6 +84,7 @@ What changed on the phone since the first release, oldest first.
 - Refused graphics setups are no longer retried
 - Wi-Fi no longer drops some received data
 - Vibration follows how strong and sharp taps are
+- Wi-Fi: network broadcasts now reach iOS
 - App Store: the Arcade tab loads
 
 # Technical notes

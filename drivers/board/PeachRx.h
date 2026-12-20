@@ -20,6 +20,7 @@ typedef struct {
     unsigned char transmitter[6];
     /* (HakiOS 2026-12-08) A-MSDU member: 0 a whole MPDU, 1 the first MSDU of several, 2 a middle one, 3 the last */
     unsigned amsdu;
+    uint32_t key_word;      /* the header's word key_index is from */
 } PeachRxInfo;
 typedef int (*PeachReceive)(void *, const void *, size_t, const PeachRxInfo *);
 

@@ -621,6 +621,58 @@ static const PeachWlfwOps wifi_wlfw_ops = { NULL, wifi_allocate_dma, pk_file_rea
 
 /* ---- the data path's callbacks ---- */
 
+/* (2026-12-20) what iOS was given since the start: frames to us, frames to many, and DHCP answers among them (IPv4, UDP,
+ * from port 67) */
+static uint64_t wifi_taken_one, wifi_taken_many, wifi_taken_dhcp;
+
+static void
+wifi_take(const void *packet, size_t bytes)
+{
+	const unsigned char *p = packet;
+
+	if (p[0] & 1) {
+		wifi_taken_many++;
+	} else {
+		wifi_taken_one++;
+	}
+	if (bytes >= 42 && p[12] == 8 && p[13] == 0 && p[14] == 0x45 && p[23] == 17 && p[34] == 0 && p[35] == 67) {
+		wifi_taken_dhcp++;
+	}
+	peach_net_receive(packet, bytes);
+}
+
+/* numbers: PeachRsn.h's reasons */
+static void
+wifi_rx_taken_note(void)
+{
+	static uint64_t said;
+	uint64_t now = wifi_taken_one + wifi_taken_many;
+	char line[200];
+	int n = 0;
+
+	line[0] = 0;
+	for (unsigned w = 0; w < PeachRsnReasons && n < (int)sizeof(line) - 20; w++) {
+		now += wifi_rsn.refused[w];
+		if (wifi_rsn.refused[w]) {
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " %u:%u", w, wifi_rsn.refused[w]);
+		}
+	}
+	if (now == said) {
+		return;
+	}
+	said = now;
+	pk_note("RX to iOS: %llu to us, %llu to many, %llu DHCP answers; refused by WPA2%s", wifi_taken_one, wifi_taken_many,
+	    wifi_taken_dhcp, n ? line : " none");
+	if (wifi_rsn.group_named + wifi_rsn.group_guessed) {
+		pk_note("RX group-key: the AP's is %u; named by the chip %u, taken as the AP's %u, last word %08x", wifi_rsn.group_index,
+		    wifi_rsn.group_named, wifi_rsn.group_guessed, wifi_rsn.group_word);
+	}
+	if (wifi_rsn.refused[PeachRsnOldPn]) {
+		pk_note("RX refused last for its packet number: key %u, TID %u, number %llu, had to be above %llu",
+		    wifi_rsn.refused_slot, wifi_rsn.refused_tid, wifi_rsn.refused_pn, wifi_rsn.refused_want);
+	}
+}
+
 static int
 wifi_packet_receive(void *c, const void *packet, size_t bytes, const PeachRxInfo *info)
 {
@@ -631,14 +683,14 @@ wifi_packet_receive(void *c, const void *packet, size_t bytes, const PeachRxInfo
 	}
 	if (wifi_station.security == PeachStationWpa2Psk) {
 		if (peach_rsn_receive(&wifi_rsn, packet, bytes, info)) {
-			peach_net_receive(packet, bytes);
+			wifi_take(packet, bytes);
 		}
 	} else if (wifi_station.phase == PeachStationOpenAssociated && wifi_tx.authorized && !info->encrypted &&
 	    !memcmp(info->transmitter, wifi_station.bssid, 6)) {
 		const PeachHttPeer *p = peach_htt_peer(&wifi_htt, 0, wifi_station.bssid);
 
 		if (p && p->generation == wifi_station.peer_generation && p->peer == info->peer) {
-			peach_net_receive(packet, bytes);
+			wifi_take(packet, bytes);
 		}
 	}
 	return 0;
@@ -2353,6 +2405,7 @@ hakios_pk_start(void)
 					    exc_hw / exc->dwords, exc->rp, wifi_rx.released);
 				}
 				wifi_rx_returned_note();
+				wifi_rx_taken_note();
 				quiet_rx = wifi_rx.received;
 				quiet_tx = wifi_tx.submitted;
 				pk_note("speed [10 s]: %u polls, most RX in one poll %u, RX handling %llu ms, TX refused (queue full) %u, "

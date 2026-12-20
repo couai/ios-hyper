@@ -8,8 +8,18 @@
 enum { PeachRsnIdle, PeachRsnPrepared, PeachRsnM1, PeachRsnM3, PeachRsnKeys,
        PeachRsnConnected, PeachRsnFailed };
 
+/* (2026-12-20) why peach_rsn_receive refused a frame; pk.c wifi_rx_taken_note prints the counts by number */
+enum { PeachRsnNoPeer, PeachRsnOtherSender, PeachRsnCipher, PeachRsnNoKey, PeachRsnAmsduOrder, PeachRsnOldPn,
+       PeachRsnOtherAddress, PeachRsnGroupBit, PeachRsnNotReady, PeachRsnReasons };
+
 typedef struct {
     PeachStation *station;
+    unsigned refused[PeachRsnReasons];
+    /* (2026-12-20) frames to many: key named by the chip, or taken as the group's (PeachRsn.c group_slot); the last's word */
+    unsigned group_named, group_guessed;
+    uint32_t group_word;
+    unsigned refused_slot, refused_tid;     /* the last one's key slot and TID, */
+    uint64_t refused_pn, refused_want;      /* ... its packet number and the one it had to be above */
     unsigned phase, head, count, tx_action, tx_sent, tx_tries;
     unsigned group_index, pair_changed, have_replay, have_response, response_group;
     uint64_t deadline, tx_deadline, replay, m1_replay, response_replay, group_rsc;

@@ -377,7 +377,7 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
     info.tid = flags & 128 ? (u32(m + 4) >> 15) & 15 : 16;
     info.encrypted = !!(flags & 0x40000);
     info.cipher = (u32(m + 4) >> 2) & 15;
-    info.key_index = (u32(m + 0x30) >> 6) & 3;
+    info.key_word = u32(m + 0x30); info.key_index = (info.key_word >> 6) & 3;
     info.multicast = !!(u32(p + 4 + 0x78) & 4);
     info.decrypted = (flags & 0x200) && !((u32(p + 4 + 0x7c) >> 10) & 7);
     info.pn = u32(m + 0x10) | (uint64_t)u32(m + 0x14) << 32;
