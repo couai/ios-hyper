@@ -786,6 +786,9 @@ fi
 # keeps it without Shuffle (the owner's wish)
 mkdir -p "$T/share/tweaks-icon"
 cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
+# (2026-12-20) and the picture of the GitHub row below it
+mkdir -p "$T/share/port-icon"
+cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
 # (2026-12-17) the package manager's prefix: the programs its tweaks name listed for init's next boot, its packages' launch
 # daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
 # with notweaks=1)

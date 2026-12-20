@@ -77,6 +77,8 @@ What changed on the phone since the first release, oldest first.
 ## 2026-12-20
 
 - Home Screen preview shows in Wallpaper settings
+- GitHub row added at the bottom of Settings
+- Tweaks row matches the other Settings rows
 
 # Technical notes
 

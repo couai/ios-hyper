@@ -37,9 +37,12 @@
  *   selection. SwiftUI touches the stack again only when its own content changes (NavigationStackCoordinator compares
  *   structural seeds; will/didShow only act when the stack is SHORTER than its content); if it then pushes a pane of its
  *   own above Tweaks (a settings link opened meanwhile), ours are taken out first so that its count stays right.
- * - The row uses Shuffle's own "Tweaks" icon (shuffle.bundle/tweak.png) and the section look of Apple's rows: corner radius,
- *   inset and height read from the list's own section backgrounds/cells (UIKit's _UITableInsetGroupedStyleDefaultCornerRadius
- *   gives 26 pt with Solarium on a phone: the fallback), plus a chevron.
+ * - The row uses Shuffle's own "Tweaks" icon (shuffle.bundle/tweak.png), the corner radius UIKit gives its inset grouped lists
+ *   (_UITableInsetGroupedStyleDefaultCornerRadius: 26 pt with Solarium on a phone) and a chevron.
+ *
+ * 2026-12-20: a second row in the same card, GitHub: where this port comes from. The card is as wide, its rows are as high and it
+ * is as far from the list as Apple's: that is read from the list's layout now. Before, a rounded view was looked for to copy,
+ * none was ever found on iOS 27, and fixed numbers were used (16 pt from the sides, 24 pt apart): a little too wide and too far.
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -55,13 +58,19 @@
 #define ICON_FILE @"/hakios/share/tweaks-icon/tweak@3x.png"   // the same picture built in (root26-darwin.sh, 11-26): without Shuffle too
 #define SIDEBAR  @"com.apple.settings.sidebar.collectionView"   // string in Preferences.app (SettingsApp)
 #define SIDEBAR_HOST "SettingsSidebarListItemIdentifier"           // in the class name of the list's SwiftUI host view
-#define ROW_TAG  0x7EA5
+#define CARD_TAG 0x7EA5                                          // holds both rows
 #define CHEVRON_TAG 0x7EA6
+#define PORT_ICON @"/hakios/share/port-icon/github@3x.png"       // (darwin/userland/port-icon)
+#define PORT_URL  @"https://github.com/melvincarroz"
+// a row of Apple's, measured in a screenshot of iOS 27.0's Settings (points)
+#define ICON_X 18
+#define TITLE_X 60                                               // the line between two rows starts here too
+#define LINE_END 20                                              // from the right
+#define CHEVRON_END 30                                           // its picture's left side, from the right
 #define INSET_TRIES 6                                            // contentInset given up after this many SwiftUI resets
-#define LOOK_TRIES 40                                            // layouts spent looking for Apple's section look
 #define ICON_PT 28                                               // Settings asks IconServices for 28x28 pt icons (log)
 #define SUI_NAV  "_TtC7SwiftUI25UIKitNavigationController"        // Settings' stack; its push hands over to Settings' adaptor
-#define FALLBACK_RADIUS 26                                       // _UITableInsetGroupedStyleDefaultCornerRadius, Solarium
+#define ROW_RADIUS 26                                            // _UITableInsetGroupedStyleDefaultCornerRadius, Solarium
 
 static void say(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void
@@ -431,6 +440,7 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 
 @interface HKTweaksTarget : NSObject
 + (void)open:(UIControl *)sender;
++ (void)openPort:(UIControl *)sender;
 + (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
 + (void)close:(id)sender;
 @end
@@ -483,6 +493,11 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 	[HKTweaksTarget present:list over:host sender:sender];
 }
 
++ (void)openPort:(UIControl *)sender
+{
+	[UIApplication.sharedApplication openURL:[NSURL URLWithString:PORT_URL] options:@{} completionHandler:nil];
+}
+
 // the fallback (no stack above the root list, SwiftUI's class unknown, push refused or undone): a sheet with a plain stack
 + (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender
 {
@@ -511,6 +526,22 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 @end
 
 static UIImage *
+icon_sized(UIImage *img)
+{
+	CGSize sz = CGSizeMake(ICON_PT, ICON_PT);
+	return [[[[UIGraphicsImageRenderer alloc] initWithSize:sz] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+		[img drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static UIImage *
+port_icon(void)
+{
+	UIImage *img = [UIImage imageWithContentsOfFile:PORT_ICON];
+	return img != nil ? icon_sized(img) : [UIImage systemImageNamed:@"link"];
+}
+
+static UIImage *
 row_icon(void)
 {
 	static UIImage *icon;
@@ -524,10 +555,7 @@ row_icon(void)
 			from = @"shuffle.bundle";
 		}
 		if (img != nil) {
-			CGSize sz = CGSizeMake(ICON_PT, ICON_PT);
-			icon = [[[[UIGraphicsImageRenderer alloc] initWithSize:sz] imageWithActions:^(UIGraphicsImageRendererContext *c) {
-				[img drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
-			}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+			icon = icon_sized(img);
 			say(@"row icon: Shuffle's Tweaks icon (%@, %.0fx%.0f, scale %.0f)", from, img.size.width,
 			    img.size.height, img.scale);
 		} else {
@@ -538,46 +566,98 @@ row_icon(void)
 	return icon;
 }
 
-static void
-style_row(UIButton *b, CGFloat radius, UIColor *bg)
+// the arrow of Apple's rows (no SF Symbol at any size or weight is the same)
+static UIImage *
+chevron(void)
 {
+	UIImage *img = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(8, 13)]
+	    imageWithActions:^(UIGraphicsImageRendererContext *c) {
+		UIBezierPath *p = [UIBezierPath bezierPath];
+		[p moveToPoint:CGPointMake(1.5, 1.5)];
+		[p addLineToPoint:CGPointMake(6.5, 6.5)];
+		[p addLineToPoint:CGPointMake(1.5, 11.5)];
+		p.lineWidth = 1.875;
+		p.lineCapStyle = kCGLineCapRound;
+		p.lineJoinStyle = kCGLineJoinRound;
+		[p stroke];
+	}];
+	return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate].imageFlippedForRightToLeftLayoutDirection;
+}
+
+static UIButton *
+make_row(NSString *title, UIImage *icon, SEL action)
+{
+	UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
 	UIButtonConfiguration *c = [UIButtonConfiguration grayButtonConfiguration];
-	c.title = @"Tweaks";
-	c.image = row_icon();
-	c.imagePadding = 14;
+	c.title = title;
+	c.image = icon;
+	c.imagePadding = TITLE_X - ICON_X - ICON_PT;
 	c.baseForegroundColor = UIColor.labelColor;
 	c.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *in) {
 		NSMutableDictionary *o = [in mutableCopy];
 		o[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
 		return o;
 	};
-	c.background.backgroundColor = bg ?: UIColor.secondarySystemGroupedBackgroundColor;
-	c.background.cornerRadius = radius;
-	c.cornerStyle = UIButtonConfigurationCornerStyleFixed;       // = background.cornerRadius (the section's)
-	c.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 40);
+	c.background.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+	c.background.cornerRadius = 0;                               // (the card has the corners)
+	c.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+	c.contentInsets = NSDirectionalEdgeInsetsMake(10, ICON_X, 10, 40);
 	b.configuration = c;
-}
-
-static UIButton *
-make_row(void)
-{
-	UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-	style_row(b, FALLBACK_RADIUS, nil);
 	b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-	b.tag = ROW_TAG;
-	UIImageSymbolConfiguration *sc = [UIImageSymbolConfiguration
-	    configurationWithFont:[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold] scale:UIImageSymbolScaleSmall];
-	UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.forward" withConfiguration:sc]];
+	UIImageView *chev = [[UIImageView alloc] initWithImage:chevron()];
 	chev.tintColor = UIColor.tertiaryLabelColor;
 	chev.userInteractionEnabled = NO;
 	chev.tag = CHEVRON_TAG;
 	[b addSubview:chev];
-	[b addTarget:[HKTweaksTarget class] action:@selector(open:) forControlEvents:UIControlEventTouchUpInside];
+	[b addTarget:[HKTweaksTarget class] action:action forControlEvents:UIControlEventTouchUpInside];
 	return b;
 }
 
+// one section of the list, as Apple's: rounded, its rows below each other with a line between them
+@interface HKRowsCard : UIView
+@property (nonatomic, strong) NSArray<UIButton *> *rows;
+@property (nonatomic, strong) UIView *line;
+@end
+
+@implementation HKRowsCard
+- (void)layoutSubviews
+{
+	[super layoutSubviews];
+	BOOL rtl = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+	CGFloat w = self.bounds.size.width, h = self.bounds.size.height / self.rows.count, y = 0;
+	for (UIButton *row in self.rows) {
+		UIView *chev = [row viewWithTag:CHEVRON_TAG];
+		CGSize cs = chev.intrinsicContentSize;
+		row.frame = CGRectMake(0, y, w, h);
+		chev.frame = CGRectMake(rtl ? CHEVRON_END - cs.width : w - CHEVRON_END, (h - cs.height) / 2, cs.width, cs.height);
+		y += h;
+	}
+	self.line.frame = CGRectMake(rtl ? LINE_END : TITLE_X, h - 1, w - TITLE_X - LINE_END, 1);
+}
+@end
+
+static HKRowsCard *
+make_card(void)
+{
+	HKRowsCard *card = [HKRowsCard new];
+	card.tag = CARD_TAG;
+	card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+	card.layer.cornerRadius = ROW_RADIUS;
+	card.layer.cornerCurve = @"continuous";                      // (kCACornerCurveContinuous, without QuartzCore)
+	card.clipsToBounds = YES;
+	card.rows = @[ make_row(@"Tweaks", row_icon(), @selector(open:)), make_row(@"GitHub", port_icon(), @selector(openPort:)) ];
+	for (UIButton *row in card.rows) {
+		[card addSubview:row];
+	}
+	card.line = [UIView new];
+	card.line.backgroundColor = UIColor.separatorColor;
+	card.line.userInteractionEnabled = NO;
+	[card addSubview:card.line];
+	return card;
+}
+
 // Settings' root list? Answer kept per view once it has a host (the host is its superview = nextResponder).
-static char kSidebarKey, kInsetKey, kLookKey, kLookTriesKey;
+static char kSidebarKey, kInsetKey, kBottomKey;
 static BOOL
 is_sidebar(UICollectionView *cv)
 {
@@ -600,117 +680,98 @@ is_sidebar(UICollectionView *cv)
 	return yes;
 }
 
-// Apple's section look in this very list: the widest rounded view near the top of the view tree (a section background
-// or a cell's background), its radius / x / width / colour, and a row height from the visible cells
-static NSDictionary *
-section_look(UICollectionView *cv)
+// Apple's rows in this very list, from its layout: where the last one ends, how wide and high it is, and the smallest space
+// between two sections (one with a text under it is further from the next)
+struct rows_look {
+	CGFloat x, width, height, end, gap;
+};
+
+static BOOL
+rows_look(UICollectionView *cv, struct rows_look *l)
 {
-	CGFloat width = cv.bounds.size.width, best = 0;
-	UIView *found = nil;
-	NSMutableArray *todo = [NSMutableArray array];
-	for (UIView *v in cv.subviews) {
-		if (v.tag != ROW_TAG) {
-			[todo addObject:v];
+	CGFloat before = 0;
+	BOOL any = NO;
+
+	*l = (struct rows_look){ 0 };
+	for (NSInteger s = 0; s < cv.numberOfSections; s++) {
+		NSInteger n = [cv numberOfItemsInSection:s];
+		if (n == 0) {
+			continue;
 		}
-	}
-	for (NSUInteger i = 0, level = 0, end = todo.count; i < todo.count; i++) {
-		if (i == end) {                                  // views 0, 1 and 2 levels below the collection view
-			if (++level > 2) {
-				break;
-			}
-			end = todo.count;
+		CGRect first = [cv layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:0 inSection:s]].frame;
+		CGRect last = [cv layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:n - 1 inSection:s]].frame;
+		if (last.size.width < 1 || last.size.height < 1) {
+			continue;
 		}
-		UIView *v = todo[i];
-		CGFloat r = v.layer.cornerRadius;
-		if (!v.hidden && r >= 6 && r <= 60 && r > best && v.bounds.size.width >= width * 0.6) {
-			best = r;
-			found = v;
+		CGFloat gap = first.origin.y - before;
+		if (any && gap >= 4 && (l->gap == 0 || gap < l->gap)) {
+			l->gap = gap;
 		}
-		if (level < 2) {
-			[todo addObjectsFromArray:v.subviews];
-		}
+		before = CGRectGetMaxY(last);
+		any = YES;
+		l->x = last.origin.x;
+		l->width = last.size.width;
+		l->height = last.size.height;
+		l->end = before;
 	}
-	CGFloat h = 0;
-	for (UICollectionViewCell *cell in cv.visibleCells) {
-		CGFloat ch = cell.bounds.size.height;
-		if (ch >= 40 && ch <= 90 && (h == 0 || ch < h)) {
-			h = ch;
-		}
-	}
-	if (found == nil || h == 0) {
-		return nil;
-	}
-	CGRect f = [found convertRect:found.bounds toView:cv];
-	UIColor *bg = found.backgroundColor;
-	if (bg != nil && CGColorGetAlpha([bg resolvedColorWithTraitCollection:cv.traitCollection].CGColor) < 0.5) {
-		bg = nil;                                        // a clear cell layer: the row keeps the grouped colour
-	}
-	return @{ @"r" : @(best), @"x" : @(f.origin.x), @"w" : @(f.size.width), @"h" : @(h),
-	          @"class" : NSStringFromClass([found class]), @"bg" : bg ?: [NSNull null] };
+	return any && l->x >= 4 && l->gap <= 60 && l->height >= 36 && l->height <= 100 && l->width >= cv.bounds.size.width / 2;
 }
 
-// the row under the last section; idempotent (runs from UIKit's and from SwiftUI's own layoutSubviews)
+// the rows under the last section; idempotent (runs from UIKit's and from SwiftUI's own layoutSubviews)
 static void
-place_row(UICollectionView *self)
+place_rows(UICollectionView *self)
 {
 	if (!is_sidebar(self)) {
 		return;
 	}
-	UIButton *row = [self viewWithTag:ROW_TAG];
-	if (row == nil) {
-		row = make_row();
-		[self addSubview:row];
-		say(@"sidebar collection view found: %@ in %@; Tweaks row added", NSStringFromClass([self class]),
+	HKRowsCard *card = [self viewWithTag:CARD_TAG];
+	if (card == nil) {
+		card = make_card();
+		[self addSubview:card];
+		say(@"sidebar collection view found: %@ in %@; Tweaks and GitHub added", NSStringFromClass([self class]),
 		    NSStringFromClass([self.superview class]));
 	}
-	NSDictionary *look = objc_getAssociatedObject(self, &kLookKey);
-	if (look == nil) {
-		NSUInteger tries = [objc_getAssociatedObject(self, &kLookTriesKey) unsignedIntegerValue];
-		if (tries < LOOK_TRIES) {
-			objc_setAssociatedObject(self, &kLookTriesKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-			look = section_look(self);
-			if (look != nil) {
-				id bg = look[@"bg"];
-				style_row(row, [look[@"r"] doubleValue], bg == [NSNull null] ? nil : bg);
-				say(@"row look from %@: corner radius %.1f, x %.1f, width %.1f, height %.1f", look[@"class"],
-				    [look[@"r"] doubleValue], [look[@"x"] doubleValue], [look[@"w"] doubleValue], [look[@"h"] doubleValue]);
-			} else if (tries + 1 == LOOK_TRIES) {
-				look = @{};
-				say(@"row look: no rounded section view found in %u layouts -- radius %d (UIKit's inset-grouped default)",
-				    LOOK_TRIES, FALLBACK_RADIUS);
-			}
-			if (look != nil) {
-				objc_setAssociatedObject(self, &kLookKey, look, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-			}
-		}
+	struct rows_look l;
+	BOOL read = rows_look(self, &l);
+	if (!read) {                                             // the list is not there yet, or not as it was
+		UIEdgeInsets m = self.layoutMargins;
+		l = (struct rows_look){ .x = m.left, .width = self.bounds.size.width - m.left - m.right, .height = 52,
+		    .end = self.contentSize.height };
 	}
-	CGFloat h = look[@"h"] != nil ? [look[@"h"] doubleValue] : 52, gap = 24, side = 16;
+	if (l.gap == 0) {
+		l.gap = 20;
+	}
+	static CGFloat said;
+	if (read && said != l.x + l.gap * 1000) {
+		said = l.x + l.gap * 1000;
+		say(@"rows: x %.1f, width %.1f of %.1f, height %.1f, %.1f apart, last ends at %.1f of %.1f", l.x, l.width,
+		    self.bounds.size.width, l.height, l.gap, l.end, self.contentSize.height);
+	}
+
+	CGRect f = CGRectMake(l.x, l.end + l.gap, l.width, l.height * card.rows.count);
+	if (!CGRectEqualToRect(card.frame, f)) {
+		card.frame = f;
+	}
+
+	NSNumber *bottom = objc_getAssociatedObject(self, &kBottomKey);       // the list's own, before ours
 	UIEdgeInsets in = self.contentInset;
-	if (in.bottom < h + 2 * gap) {                       // room under the last section (SwiftUI may reset it)
+	if (bottom == nil) {
+		bottom = @(in.bottom);
+		objc_setAssociatedObject(self, &kBottomKey, bottom, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	CGFloat need = ceil(CGRectGetMaxY(f) + l.gap - self.contentSize.height) + bottom.doubleValue;
+	if (read && in.bottom < need) {                          // room for the rows (SwiftUI may reset it)
 		NSUInteger tries = [objc_getAssociatedObject(self, &kInsetKey) unsignedIntegerValue];
 		if (tries < INSET_TRIES) {                       // never fight SwiftUI in a loop (watchdog)
 			objc_setAssociatedObject(self, &kInsetKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-			in.bottom += h + 2 * gap;
+			in.bottom = need;
 			self.contentInset = in;
 			if (tries + 1 == INSET_TRIES) {
-				say(@"contentInset reset by SwiftUI %u times: left alone now", INSET_TRIES);
+				say(@"contentInset set %u times: left alone now", INSET_TRIES);
 			}
 		}
 	}
-	CGRect f;
-	if (look[@"x"] != nil) {
-		f = CGRectMake([look[@"x"] doubleValue], self.contentSize.height + gap, [look[@"w"] doubleValue], h);
-	} else {
-		f = CGRectMake(side + self.safeAreaInsets.left, self.contentSize.height + gap,
-		    self.bounds.size.width - 2 * side - self.safeAreaInsets.left - self.safeAreaInsets.right, h);
-	}
-	if (!CGRectEqualToRect(row.frame, f)) {
-		row.frame = f;
-		UIView *chev = [row viewWithTag:CHEVRON_TAG];
-		CGSize cs = chev.intrinsicContentSize;
-		chev.frame = CGRectMake(f.size.width - 16 - cs.width, (f.size.height - cs.height) / 2, cs.width, cs.height);
-	}
-	[self bringSubviewToFront:row];
+	[self bringSubviewToFront:card];
 }
 
 static IMP orig_layout;
@@ -718,7 +779,7 @@ static void
 my_layout(UICollectionView *self, SEL _cmd)
 {
 	((void (*)(id, SEL))orig_layout)(self, _cmd);
-	place_row(self);
+	place_rows(self);
 }
 
 // SwiftUI.UpdateCoalescingCollectionView overrides layoutSubviews (class-dump of iOS 27's SwiftUI): hooked too, so the row
@@ -729,7 +790,7 @@ static void
 my_layout_sui(UICollectionView *self, SEL _cmd)
 {
 	((void (*)(id, SEL))orig_layout_sui)(self, _cmd);
-	place_row(self);
+	place_rows(self);
 }
 
 // first runs: log every collection view's identifier once, in case SwiftUI does not hand the id to UIKit
