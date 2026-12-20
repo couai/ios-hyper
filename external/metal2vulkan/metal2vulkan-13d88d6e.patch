@@ -7666,7 +7666,7 @@ index 531df738d..589764c7a 100644
              false => idle.cold.push(recorder),
          }
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index c6a1e3b43..724eac30d 100644
+index c6a1e3b43..2a0ae0feb 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -127,8 +127,8 @@ use metal2vulkan::metal::{
@@ -7768,7 +7768,192 @@ index c6a1e3b43..724eac30d 100644
          let agree = !of_bare.inputs
              && of_bare.buffers == own.buffers
              && of_bare.textures == own.textures
-@@ -1460,11 +1488,20 @@ impl crate::Device {
+@@ -953,13 +981,13 @@ impl Bare {
+ /// The cell of one of a content's `VkPipeline`s: a main one ([`Cells::primary`],
+ /// [`Cells::named`]), made by a state's [`RenderPipelineState::finish_pipeline`] call or by the
+ /// first draw that needs it, or another ([`Cells::later`]), made by the first draw that takes it;
+-/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a make
+-/// that failed keeps nothing, and the next call or draw, a draw that waited for it included,
+-/// makes it again.
++/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a transient
++/// failure keeps nothing so the next call or draw tries again, while a permanent Vulkan creation
++/// refusal is kept so draws do not re-submit a pipeline the driver refuses.
+ #[derive(Default)]
+ pub(crate) struct Main {
+-    /// The pipeline once made, which a draw reads with no lock.
+-    made: OnceLock<vk::Pipeline>,
++    /// The pipeline once made, or a permanent Vulkan creation refusal, which a draw reads with no lock.
++    made: OnceLock<Result<vk::Pipeline, (&'static str, vk::Result)>>,
+     /// Whether a thread is making it.
+     making: Mutex<bool>,
+     /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
+@@ -1062,24 +1090,76 @@ impl Drop for Making<'_> {
+     }
+ }
+ 
++/// Returns the `(call, result)` of a Vulkan creation refusal that should be cached on a [`Main`]
++/// cell rather than retried on every draw. Transient errors (out of memory or a lost device) and
++/// non-Vulkan errors return `None`.
++fn permanent_failure(error: &Error) -> Option<(&'static str, vk::Result)> {
++    match *error {
++        Error::Vulkan { call, result }
++            if !matches!(
++                result,
++                vk::Result::ERROR_OUT_OF_HOST_MEMORY
++                    | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
++                    | vk::Result::ERROR_DEVICE_LOST
++            ) =>
++        {
++            Some((call, result))
++        }
++        _ => None,
++    }
++}
++
++/// Resolves a requested pipeline make against a companion cell's `make_ahead` result.
++///
++/// When the requested pipeline succeeded and the companion failed with a permanent Vulkan
++/// refusal, the companion cell has already cached that refusal; keep the requested pipeline
++/// usable rather than discarding it and poisoning the requested cell. Transient companion
++/// errors discard the requested handle and return the error so both cells may retry.
++pub(crate) fn combine_companion(
++    primary: Result<vk::Pipeline, Error>,
++    companion: Result<(), Error>,
++    discard: impl FnOnce(vk::Pipeline),
++) -> Result<vk::Pipeline, Error> {
++    match (primary, companion) {
++        (Ok(pipeline), Ok(())) => Ok(pipeline),
++        (Ok(pipeline), Err(error)) if permanent_failure(&error).is_some() => Ok(pipeline),
++        (Ok(pipeline), Err(error)) => {
++            discard(pipeline);
++            Err(error)
++        }
++        (Err(error), _) => Err(error),
++    }
++}
++
+ impl Main {
+     /// The pipeline, where it is made.
+     fn get(&self) -> Option<vk::Pipeline> {
+-        self.made.get().copied()
++        self.made.get().and_then(|r| r.ok())
+     }
+ 
+-    /// Makes the pipeline with `make` on the calling thread, where it is neither made nor being
+-    /// made: its nanoseconds where this made it, none where it did not need to, or the make's
+-    /// error, which keeps nothing.
++    /// The resolved outcome, where the pipeline was made or permanently refused.
++    fn resolved(&self) -> Option<Result<vk::Pipeline, Error>> {
++        self.made
++            .get()
++            .map(|r| r.map_err(|(call, result)| Error::Vulkan { call, result }))
++    }
++
++    /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
++    /// made: its nanoseconds where this made it, `None` where it is already made or another thread
++    /// is making it, or the error (permanent Vulkan refusals are cached and returned immediately;
++    /// transient failures keep nothing).
+     pub(crate) fn make_ahead(
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<Option<u64>, Error> {
+-        if self.made.get().is_some() {
+-            return Ok(None);
++        if let Some(resolved) = self.resolved() {
++            return resolved.map(|_| None);
+         }
+         let mut making = lock(&self.making);
+-        if *making || self.made.get().is_some() {
++        if let Some(resolved) = self.resolved() {
++            return resolved.map(|_| None);
++        }
++        if *making {
+             return Ok(None);
+         }
+         *making = true;
+@@ -1089,17 +1169,18 @@ impl Main {
+         Ok(Some(host_time().saturating_sub(began)))
+     }
+ 
+-    /// The pipeline: read with no lock where it is made; else waited for where another thread is
+-    /// making it, and made with `make` on the calling thread where none is or that make failed. A
+-    /// call that did not find it made is a first-use wait at `site`.
++    /// The pipeline: read with no lock where it is made or permanently refused; else waited for
++    /// where another thread is making it, and made with `make` on the calling thread where none is
++    /// or that make failed transiently. A call that did not find it resolved is a first-use wait at
++    /// `site`.
+     pub(crate) fn pipeline(
+         &self,
+         counters: &Counters,
+         site: FirstUse,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+-        if let Some(pipeline) = self.get() {
+-            return Ok(pipeline);
++        if let Some(resolved) = self.resolved() {
++            return resolved;
+         }
+         let began = host_time();
+         let pipeline = self.waited(make)?;
+@@ -1113,8 +1194,8 @@ impl Main {
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+-        if let Some(pipeline) = self.get() {
+-            return Ok(pipeline);
++        if let Some(resolved) = self.resolved() {
++            return resolved;
+         }
+         let mut making = lock(&self.making);
+         while *making {
+@@ -1127,27 +1208,37 @@ impl Main {
+             });
+             making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
+         }
+-        let made = self.get();
+-        if made.is_none() {
++        let resolved = self.resolved();
++        if resolved.is_none() {
+             *making = true;
+         }
+         drop(making);
+-        match made {
+-            Some(pipeline) => Ok(pipeline),
++        match resolved {
++            Some(result) => result,
+             None => self.make(make),
+         }
+     }
+ 
+-    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made.
++    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made (or a
++    /// permanent Vulkan refusal).
+     fn make(
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+         let _making = Making(self);
+-        let pipeline = make()?;
+-        // Only the thread that marked the cell sets it, and it was empty when marked.
+-        let _ = self.made.set(pipeline);
+-        Ok(pipeline)
++        match make() {
++            Ok(pipeline) => {
++                // Only the thread that marked the cell sets it, and it was empty when marked.
++                let _ = self.made.set(Ok(pipeline));
++                Ok(pipeline)
++            }
++            Err(error) => {
++                if let Some(failure) = permanent_failure(&error) {
++                    let _ = self.made.set(Err(failure));
++                }
++                Err(error)
++            }
++        }
+     }
+ }
+ 
+@@ -1460,11 +1551,20 @@ impl crate::Device {
                      // A content for a pass's 2D arrays or for its draws' bindings has no record of
                      // its own.
                      let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false);
@@ -7793,7 +7978,7 @@ index c6a1e3b43..724eac30d 100644
                      // The lowerings a record names, or those made now, which a content of its own
                      // keeps in its record, its no inputs form's fragment lowering with them where
                      // it needs one ([`Bare`]).
-@@ -1482,6 +1519,7 @@ impl crate::Device {
+@@ -1482,6 +1582,7 @@ impl crate::Device {
                          }
                      };
                      let mut bared = false;
@@ -7801,7 +7986,7 @@ index c6a1e3b43..724eac30d 100644
                      let compiled =
                          RenderCompiled::of(core, &lowered, made_for.clone(), &budget, || {
                              if let Some(bare) = bare {
-@@ -1492,8 +1530,10 @@ impl crate::Device {
+@@ -1492,8 +1593,10 @@ impl crate::Device {
                                  lowered_content(core, descriptor, &made_for, inputs, &budget)?;
                              (lowerings.bare, bared) = (made.fragment, true);
                              Ok(bare)
@@ -7814,7 +7999,7 @@ index c6a1e3b43..724eac30d 100644
                          cache::keep_record(core, content, &lowerings);
                      }
                      Ok((core.kernels).keep_render(key, Arc::new(compiled), &core.counters))
-@@ -1565,9 +1605,15 @@ fn draws(
+@@ -1565,9 +1668,15 @@ fn draws(
      (nonzero_first_instance, window): (bool, u32),
      arrays: u8,
      mesh: bool,
@@ -7831,7 +8016,7 @@ index c6a1e3b43..724eac30d 100644
          return Err(draw_input(DrawInputCause::DescriptorSet));
      }
      let table = |stage| match (stage, mesh) {
-@@ -1933,6 +1979,9 @@ fn draws(
+@@ -1933,6 +2042,9 @@ fn draws(
      planes_fetched.dedup();
      let offsets = (blocks == [None; TABLES])
          .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
@@ -7841,7 +8026,7 @@ index c6a1e3b43..724eac30d 100644
      let draws = Draws {
          buffers,
          textures,
-@@ -1950,10 +1999,13 @@ fn draws(
+@@ -1950,10 +2062,13 @@ fn draws(
          levels,
          bindings,
          strides,
@@ -7855,7 +8040,7 @@ index c6a1e3b43..724eac30d 100644
          writes_unbound: translated.writes_unbound_resources,
          unbound_storage: translated.unbound_storage_textures,
          reaches_unbound: translated.reaches_unbound_handles,
-@@ -1963,12 +2015,18 @@ fn draws(
+@@ -1963,12 +2078,18 @@ fn draws(
          offsets,
          blocks,
          first_instance_zero: divided && !nonzero_first_instance,
@@ -7874,7 +8059,7 @@ index c6a1e3b43..724eac30d 100644
          stencil_bit,
      };
      Ok((draws, (numbered, constexprs)))
-@@ -1991,6 +2049,21 @@ fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
+@@ -1991,6 +2112,21 @@ fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
      BindingStride::PerBind { alignment, end }
  }
  
@@ -7896,7 +8081,7 @@ index c6a1e3b43..724eac30d 100644
  /// What the descriptor asks that the runtime does not build. Its tessellation state is not
  /// among them: Metal reads it only for a post-tessellation vertex function, and ignores it for any
  /// other, as the translator does; the translation states such a function (`unbuilt`).
-@@ -2294,6 +2367,43 @@ fn lowered_content(
+@@ -2294,6 +2430,43 @@ fn lowered_content(
      lowered
  }
  
@@ -7940,7 +8125,7 @@ index c6a1e3b43..724eac30d 100644
  /// `descriptor` with each `Function` stage the lowering its content's record names, where the
  /// cache directory holds the record of `content`, the descriptor's key, and every lowering it
  /// names (the key holds each stage's kind, so the record names a lowering for each `Function`
-@@ -2367,6 +2477,43 @@ struct Content {
+@@ -2367,6 +2540,43 @@ struct Content {
      mesh: Option<MeshThreads>,
  }
  
@@ -7984,7 +8169,7 @@ index c6a1e3b43..724eac30d 100644
  impl RenderCompiled {
      /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
      /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
-@@ -2383,18 +2530,42 @@ impl RenderCompiled {
+@@ -2383,18 +2593,42 @@ impl RenderCompiled {
      ) -> Result<RenderCompiled, Error> {
          let translator = &core.translator;
          let of = TranslatorCall::Render;
@@ -8038,7 +8223,7 @@ index c6a1e3b43..724eac30d 100644
              false => None,
          };
          // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
-@@ -2496,8 +2667,18 @@ impl RenderCompiled {
+@@ -2496,8 +2730,18 @@ impl RenderCompiled {
              .supports_non_zero_first_instance;
          let window = translator.profile().push_window();
          let window = (nonzero_first_instance, window);
@@ -8059,7 +8244,7 @@ index c6a1e3b43..724eac30d 100644
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
          if draws.planes && core.planes_layout.is_none() {
-@@ -2576,20 +2757,35 @@ impl RenderCompiled {
+@@ -2576,20 +2820,35 @@ impl RenderCompiled {
              let pass = passes.compat(core, &fixed.form(), true)?;
              let bare_pass = passes.compat(core, &fixed.form(), false)?;
              let twin = words.is_some();
@@ -8107,7 +8292,94 @@ index c6a1e3b43..724eac30d 100644
          })();
          let (pass, bare) = match made {
              Ok(made) => made,
-@@ -3192,7 +3388,7 @@ impl RenderCompiled {
+@@ -2648,15 +2907,37 @@ impl RenderCompiled {
+         let primary = (
+             self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+             &cells.primary,
++            [
++                self.bare.as_ref().map(|b| &b.cells.primary),
++                self.words.as_ref().map(|w| &w.cells.primary),
++                self.bare.as_ref().map(|b| &b.word_cells.primary),
++            ],
+         );
+-        let named = self.named.map(|list| (list, &cells.named));
++        let named = self.named.map(|list| {
++            (
++                list,
++                &cells.named,
++                [
++                    self.bare.as_ref().map(|b| &b.cells.named),
++                    self.words.as_ref().map(|w| &w.cells.named),
++                    self.bare.as_ref().map(|b| &b.word_cells.named),
++                ],
++            )
++        });
+         let mut failed = None;
+-        for (class, main) in std::iter::once(primary).chain(named) {
++        for (class, main, companions) in std::iter::once(primary).chain(named) {
+             match main.make_ahead(|| self.make_formed(class, Raster::default(), true)) {
+                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
+                 Ok(None) => {}
+                 Err(error) => failed = failed.or(Some(error)),
+             }
++            // A permanent refusal of any companion form or words twin stays cached on its own
++            // cell without discarding a working requested form; still report it from finish_pipeline.
++            for companion in companions.into_iter().flatten() {
++                if let Some(Err(error)) = companion.resolved() {
++                    failed = failed.or(Some(error));
++                }
++            }
+         }
+         match failed {
+             Some(error) => {
+@@ -2898,13 +3179,9 @@ impl RenderCompiled {
+             return Ok(plain);
+         };
+         let make = || self.make_twin(class, raster, inputs);
+-        match self.ahead(cells, (class, raster), make) {
+-            Ok(()) => Ok(plain),
+-            Err(error) => {
+-                (self.core.reaper).give(Job::Free(Free::Pipeline(plain)));
+-                Err(error)
+-            }
+-        }
++        combine_companion(Ok(plain), self.ahead(cells, (class, raster), make), |p| {
++            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
++        })
+     }
+ 
+     /// [`make_twinned`](Self::make_twinned) of the form `inputs` names, and, on a device without
+@@ -2915,8 +3192,9 @@ impl RenderCompiled {
+     /// other form's runs on one helper thread that lives only for this make, beside this form's
+     /// on the calling thread, and the make takes as long as the longer of the two. Where the
+     /// helper cannot start, the calling thread makes the other form after its own. Where the
+-    /// other's fails, this form's is given back and the error answered; where this form's fails,
+-    /// the other's stays in its cell.
++    /// other's fails permanently, that refusal stays cached on the other form's cell without
++    /// discarding a working requested form; where it fails transiently, this form's is given back
++    /// and the error answered. Where this form's fails, the other's stays in its cell.
+     fn make_formed(
+         &self,
+         class: vk::PrimitiveTopology,
+@@ -2943,14 +3221,9 @@ impl RenderCompiled {
+             };
+             (made, other)
+         });
+-        match (made, other) {
+-            (Ok(made), Ok(())) => Ok(made),
+-            (Ok(made), Err(error)) => {
+-                (self.core.reaper).give(Job::Free(Free::Pipeline(made)));
+-                Err(error)
+-            }
+-            (Err(error), _) => Err(error),
+-        }
++        combine_companion(made, other, |p| {
++            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
++        })
+     }
+ 
+     /// `make`, one form's make of a make of both ([`make_formed`](Self::make_formed)), for the
+@@ -3192,7 +3465,7 @@ impl RenderCompiled {
              .push_next(&mut linked)
              .layout(self.layout(inputs));
          if let (Some(pass), _) = self.form(inputs) {
@@ -8116,7 +8388,7 @@ index c6a1e3b43..724eac30d 100644
          }
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          lock(&self.handed).push(vk::ShaderStageFlags::empty());
-@@ -3409,7 +3605,7 @@ impl RenderCompiled {
+@@ -3409,7 +3682,7 @@ impl RenderCompiled {
                          vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
                      );
                  }
@@ -8125,7 +8397,7 @@ index c6a1e3b43..724eac30d 100644
              }
              None => info.push_next(&mut rendering),
          };
-@@ -3443,21 +3639,47 @@ impl RenderCompiled {
+@@ -3443,21 +3716,47 @@ impl RenderCompiled {
                  vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
              ),
          });
@@ -8183,7 +8455,7 @@ index c6a1e3b43..724eac30d 100644
      }
  }
  
-@@ -3516,6 +3738,13 @@ fn stage_module(
+@@ -3516,6 +3815,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -8197,7 +8469,7 @@ index c6a1e3b43..724eac30d 100644
      Ok(Module {
          module,
          entry,
-@@ -3922,6 +4151,29 @@ impl RenderPipelineState {
+@@ -3922,6 +4228,29 @@ impl RenderPipelineState {
          self.inner.compiled.indirect
      }
  
