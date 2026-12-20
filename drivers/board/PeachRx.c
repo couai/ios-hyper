@@ -399,7 +399,7 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
     release(r, i);
     return err;
 }
-static int reap_wbm(PeachRx *r, const uint32_t d[8])
+static int reap_wbm(PeachRx *r, const uint32_t d[8], PeachReceive receive, void *ctx)
 {
     /* RXDMA/REO error buffers need no completed MSDU_END tag. Like TX,
      * WBM retains buffer_addr_info in DWORDs0/1 when CC is disabled;
@@ -415,8 +415,39 @@ static int reap_wbm(PeachRx *r, const uint32_t d[8])
         if (e == PEACH_RX_STRAY) { r->stray_line = __LINE__; memcpy(r->stray_last, d, sizeof(r->stray_last)); return 0; }
         if (e) return r->error = e;
     }
-    if (peach_rx_awdl) keep_awdl(r, i);
-    r->released++; release(r, i);
+    /* Why it came back. DWORD2: bits 17-18 the radio DMA's push reason (0: an error) and 19-23 its code, 24-25 REO's push
+     * reason and 26-30 its code (ath12k's hal_desc.h, HAL_WBM_RELEASE_INFO0_*). */
+    if (source == 1 && ((d[2] >> 17) & 3) == 0) r->returned_rxdma[(d[2] >> 19) & 31]++;
+    else if (source == 2 && ((d[2] >> 24) & 3) == 0) r->returned_reo[(d[2] >> 26) & 31]++;
+    else r->returned_other++;
+    memcpy(r->returned_last, d, sizeof(r->returned_last));
+    {
+        const unsigned char *m = buffer_at(r, i) + PEACH_HTT_RX_MPDU_OFFSET;
+        barrier(r);
+        if (tag_valid(u32(m), 194, 120)) {
+            r->returned_header[0] = u32(m + 4 + 0x20); r->returned_header[1] = u32(m + 4 + 4);
+            r->returned_header[2] = u32(m + 4 + 0x24); r->returned_header[3] = u32(m + 4 + 0x28);
+        } else memset(r->returned_header, 0, sizeof(r->returned_header));
+    }
+    r->released++;
+    /* (ios-hyper 2026-12-20) REO code 0: the frame is good, only no receive queue was found for its peer and TID (multicast,
+     * for one). ath12k delivers these (ath12k_wifi7_dp_rx_h_null_q_desc); so do we, when the buffer holds one whole MSDU
+     * (DWORD5: first 1, last 2, continued 4). It goes through reap_reo as a plain REO entry: all of that function's rules
+     * hold, and the receiver still checks the key and the packet number. */
+    if (source == 2 && ((d[2] >> 24) & 3) == 0 && ((d[2] >> 26) & 31) == 0 && (d[5] & 7) == 3) {
+        unsigned open = r->amsdu_open;
+        uint32_t e[8] = {0};
+        e[0] = converted ? d[6] : d[0];
+        e[1] = converted ? (d[7] & 255) | RX_RBM << 8 | ((d[7] >> 8) & 0xfffff) << 12 : d[1];
+        e[4] = 3u | (u32(buffer_at(r, i) + 4 + 0x48) & 0x3fff) << 3 | 2u << 29;  /* first and last, its length, for software */
+        e[7] = 1u << 1;                                                          /* a buffer, pushed by routing */
+        r->returned_taken++;
+        int err = reap_reo(r, e, receive, ctx);
+        r->amsdu_open = open;       /* an A-MSDU half received on the REO ring goes on */
+        return err;
+    }
+    if (peach_rx_awdl) keep_awdl(r, i);     /* (above, reap_reo keeps what it drops) */
+    release(r, i);
     return 0;
 }
 int peach_rx_second(PeachRx *r, PeachMhiDma extra)
@@ -455,7 +486,7 @@ int peach_rx_poll(PeachRx *r, PeachReceive receive, void *ctx)
                  * no packet/link address to return. */
                 if (!(d[0] | (d[1] & 255)) && (d[5] & (1u << 27))) continue;
                 RTRY(r, reap_link(r, d[0], d[1]));
-            } else RTRY(r, kinds[ring] == PeachSrngWbmCompletion ? reap_wbm(r, d) :
+            } else RTRY(r, kinds[ring] == PeachSrngWbmCompletion ? reap_wbm(r, d, receive, ctx) :
                             reap_reo(r, d, receive, ctx));
         }
     }

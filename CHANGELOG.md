@@ -82,6 +82,7 @@ What changed on the phone since the first release, oldest first.
 - iPhone Storage in Settings loads and shows sizes
 - GPS position no longer repeated every second
 - Refused graphics setups are no longer retried
+- Wi-Fi no longer drops some received data
 
 # Technical notes
 

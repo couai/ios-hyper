@@ -625,6 +625,10 @@ static int
 wifi_packet_receive(void *c, const void *packet, size_t bytes, const PeachRxInfo *info)
 {
 	(void)c;
+	/* the AP sends our own broadcasts back to everyone, us too: not for iOS (it would see its address used twice) */
+	if (bytes >= 12 && !memcmp((const unsigned char *)packet + 6, wifi_wmi.mac, 6)) {
+		return 0;
+	}
 	if (wifi_station.security == PeachStationWpa2Psk) {
 		if (peach_rsn_receive(&wifi_rsn, packet, bytes, info)) {
 			peach_net_receive(packet, bytes);
@@ -647,6 +651,37 @@ wifi_packet_receive(void *c, const void *packet, size_t bytes, const PeachRxInfo
  */
 static unsigned wifi_ba_watch;
 static uint64_t wifi_ba_rx_mark, wifi_ba_drop_mark;
+
+/* (2026-12-20) why the hardware gives frames back instead of delivering them. Radio DMA codes: 0 overflow,
+ * 1 MPDU length, 2 checksum, 3 decryption, 4 TKIP MIC, 5 not encrypted, 6 MSDU length. REO codes: 0 no queue, 1 queue not
+ * valid, 2 aggregated without block-ack, 3 or 4 twice, 5 a jump of 2K, 7 out of order, 9 no block-ack, 11 packet number. */
+static void
+wifi_rx_returned_note(void)
+{
+	static uint64_t said;
+	const unsigned *const counts[2] = { wifi_rx.returned_rxdma, wifi_rx.returned_reo };
+	const uint32_t *d = wifi_rx.returned_last, *h = wifi_rx.returned_header;
+	char line[240];
+	int n;
+
+	if (wifi_rx.released == said) {
+		return;
+	}
+	said = wifi_rx.released;
+	n = snprintf(line, sizeof(line), "RX returned %llu:", wifi_rx.released);
+	for (unsigned k = 0; k < 2; k++) {
+		n += snprintf(line + n, sizeof(line) - (size_t)n, "%s", k == 0 ? " radio DMA" : ", REO");
+		for (unsigned e = 0; e < 32 && n < (int)sizeof(line) - 40; e++) {
+			if (counts[k][e]) {
+				n += snprintf(line + n, sizeof(line) - (size_t)n, " %u:%u", e, counts[k][e]);
+			}
+		}
+	}
+	pk_note("%s, no reason %u", line, wifi_rx.returned_other);
+	pk_note("RX returned: %llu had no queue and were taken", wifi_rx.returned_taken);
+	pk_note("RX returned last: why %08x, frame %08x, header flags %08x cipher %08x meta %08x peer %08x", d[2], d[4], h[0], h[1],
+	    h[2], h[3]);
+}
 
 static void
 wifi_rx_drops_note(const char *why)
@@ -2317,6 +2352,7 @@ hakios_pk_start(void)
 					    fill_hw / fill->dwords, fill->wp, fill->rp, fill->error, wbm_hw / wbm->dwords, wbm->rp,
 					    exc_hw / exc->dwords, exc->rp, wifi_rx.released);
 				}
+				wifi_rx_returned_note();
 				quiet_rx = wifi_rx.received;
 				quiet_tx = wifi_tx.submitted;
 				pk_note("speed [10 s]: %u polls, most RX in one poll %u, RX handling %llu ms, TX refused (queue full) %u, "

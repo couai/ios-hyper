@@ -41,6 +41,11 @@ typedef struct {
      * DWORD7 bits 3..7) for error-pushed entries, links reaped per ring, the last dropped descriptor and flags */
     unsigned drop_why[12], drop_reo_error[32], drop_links[4];
     uint32_t drop_last[8], drop_last_flags, drop_last_end;
+    /* (ios-hyper 2026-12-20) frames the hardware gives back as errors (counted in released): by the radio's DMA
+     * error code, by REO's, with neither; the last one's descriptor and the words of its header that hold no address */
+    unsigned returned_rxdma[32], returned_reo[32], returned_other;
+    uint64_t returned_taken;        /* of them, with no receive queue and whole: handed to the normal checks */
+    uint32_t returned_last[8], returned_header[4];
     /* (HakiOS 2026-12-06) MPDUs with the aggregation bits (index: 1 = word 0x30 bit 28, 2 = word 0x34 bit 30, 3 both) */
     uint64_t aggregated[4];
     uint32_t aggregated_w30, aggregated_w34;
