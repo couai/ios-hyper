@@ -83,6 +83,7 @@ What changed on the phone since the first release, oldest first.
 - GPS position no longer repeated every second
 - Refused graphics setups are no longer retried
 - Wi-Fi no longer drops some received data
+- App Store: the Arcade tab loads
 
 # Technical notes
 

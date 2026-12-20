@@ -1577,6 +1577,135 @@ watch_main(void)
 	}];
 }
 
+/*
+ * The Arcade tab (2026-12-20, iOS 27.0). Before it asks for its page, AppStoreKit (ArcadeSubscriptionManager) asks
+ * AppStoreDaemon for the account's subscriptions -- the ones saved, and if they are old the ones Apple has -- and for the
+ * introductory offers it has used. appstored would get them from Apple with a request it cannot sign here, has none saved,
+ * and answers with an error; on an error in any of them the state is "Unknown (Failed Fetch)" and the tab says "Cannot
+ * Connect" (SubscriptionStateFetchError). So an error without an answer, or no answer in time, becomes what is known:
+ *   saved ones    none, and old (so that Apple's are still asked for)
+ *   Apple's       none
+ *   offers        not known
+ * The tab then shows the page of somebody who has not subscribed. An answer of appstored's is never changed, and no
+ * subscription is ever made up. (The blocks' types are those in AppStoreKit's own block signatures: v32@?0@"NSArray"8B16B20
+ * @"NSError"24 and v28@?0@"NSArray"8B16@"NSError"20.)
+ */
+#define ARCADE_WAIT_MS          1500    /* for appstored's answer (one from its own file takes a few ms); the tab itself gives
+                                         * up after 6 to 12 s in all (menu131, where this was 6 s for each question) */
+#define ARCADE_WAIT_AGAIN_MS    200     /* an appstored that has left one question unanswered leaves the next ones too */
+
+#define ARCADE_NO_ANSWER        @"no answer in time"
+
+typedef void (^fetched_done)(NSArray *list, BOOL cached, BOOL expired, NSError *error);
+typedef void (^saved_done)(NSArray *list, BOOL expired, NSError *error);
+static void (*old_fetch)(id, SEL, unsigned long, BOOL, BOOL, id, fetched_done);
+static void (*old_fetch_by)(id, SEL, unsigned long, BOOL, id, fetched_done);
+static void (*old_saved)(id, SEL, unsigned long, saved_done);
+static void (*old_offers)(id, SEL, saved_done);
+
+/* ONE answer reaches DONE: appstored's, or what is known when that is an error or late. WITHOUT: the list then (nil: not
+ * known), OLD: whether it counts as old. */
+static saved_done
+answer_once(NSString *what, NSArray *without, BOOL old, saved_done done)
+{
+	static _Atomic bool silent;             /* appstored has left a question unanswered */
+	int64_t wait_ms = silent ? ARCADE_WAIT_AGAIN_MS : ARCADE_WAIT_MS;
+	__block BOOL answered = NO;
+	NSObject *lock = [NSObject new];
+	saved_done once = ^(NSArray *list, BOOL expired, NSError *error) {
+		@synchronized (lock) {
+			if (answered) {
+				return;
+			}
+			answered = YES;
+			if ([error.domain isEqualToString:ARCADE_NO_ANSWER]) {
+				silent = true;
+			}
+		}
+		if (list == nil && error != nil) {
+			say_get(@"Arcade: %@: not to be had (%@ %ld)", what, error.domain, (long)error.code);
+			done(without, old, nil);
+		} else {
+			say_get(@"Arcade: %@: %@ from appstored%s%s", what, list == nil ? @"nothing" : @(list.count),
+			    expired ? ", old" : "", error != nil ? ", and an error" : "");
+			done(list, expired, error);
+		}
+	};
+
+	say_get(@"Arcade: %@: asked", what);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait_ms * (int64_t)NSEC_PER_MSEC),
+	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		once(nil, NO, [NSError errorWithDomain:ARCADE_NO_ANSWER code:(NSInteger)wait_ms userInfo:nil]);
+	});
+	return once;
+}
+
+static fetched_done
+fetched_once(unsigned long segment, fetched_done done)
+{
+	__block BOOL was_cached = NO;
+	saved_done once = answer_once([NSString stringWithFormat:@"subscriptions (segment %lu)", segment], @[], NO,
+	    ^(NSArray *list, BOOL expired, NSError *error) {
+		done(list, was_cached, expired, error);
+	});
+
+	return ^(NSArray *list, BOOL cached, BOOL expired, NSError *error) {
+		was_cached = list != nil && cached;
+		once(list, expired, error);
+	};
+}
+
+static void
+m_fetch(id self, SEL _cmd, unsigned long segment, BOOL ignore_caches, BOOL background, id bundle_id, fetched_done done)
+{
+	old_fetch(self, _cmd, segment, ignore_caches, background, bundle_id, done == nil ? nil : fetched_once(segment, done));
+}
+
+static void
+m_fetch_by(id self, SEL _cmd, unsigned long segment, BOOL ignore_caches, id bundle_id, fetched_done done)
+{
+	old_fetch_by(self, _cmd, segment, ignore_caches, bundle_id, done == nil ? nil : fetched_once(segment, done));
+}
+
+static void
+m_saved(id self, SEL _cmd, unsigned long segment, saved_done done)
+{
+	old_saved(self, _cmd, segment, done == nil ? nil :
+	    answer_once([NSString stringWithFormat:@"saved subscriptions (segment %lu)", segment], @[], YES, done));
+}
+
+static void
+m_offers(id self, SEL _cmd, saved_done done)
+{
+	old_offers(self, _cmd, done == nil ? nil : answer_once(@"offers used", nil, NO, done));
+}
+
+static int
+install_arcade(void)
+{
+	Class c = objc_getClass("ASDSubscriptionEntitlements");
+	struct { const char *sel; IMP imp; IMP *old; } m[] = {
+		{ "getSubscriptionEntitlementsForSegment:ignoreCaches:isBackground:requestingBundleId:withCacheInfoResultHandler:",
+		  (IMP)m_fetch, (IMP *)&old_fetch },
+		{ "getSubscriptionEntitlementsForSegment:ignoreCaches:requestingBundleId:withCacheInfoResultHandler:",
+		  (IMP)m_fetch_by, (IMP *)&old_fetch_by },
+		{ "getCachedSubscriptionEntitlementsForSegment:withResultHandler:", (IMP)m_saved, (IMP *)&old_saved },
+		{ "getAppStoreConsumedIntroOfferFamilyIdsWithResultHandler:", (IMP)m_offers, (IMP *)&old_offers },
+	};
+	int done = 0;
+
+	for (size_t i = 0; c != Nil && i < sizeof(m) / sizeof(m[0]); i++) {
+		Method method = class_getInstanceMethod(c, sel_registerName(m[i].sel));
+
+		if (method != NULL) {
+			*m[i].old = method_getImplementation(method);   /* (there before ours can be called) */
+			method_setImplementation(method, m[i].imp);
+			done++;
+		}
+	}
+	return done;
+}
+
 static bool installed;
 
 static void
@@ -1598,6 +1727,7 @@ try_install(void)
 	}
 	installed = true;
 	install_state_hooks();
+	say_get(@"Arcade: %d of 4 questions about subscriptions taken", install_arcade());
 	for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
 		Method method = class_getInstanceMethod(manager, sel_registerName(m[i].sel));
 
