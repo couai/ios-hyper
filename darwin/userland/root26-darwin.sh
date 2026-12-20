@@ -267,6 +267,19 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# AirPlay (2026-12-20, iOS 27): airplayd wants the sender's sound plug-in, which no system image made so far has: it is taken
+# from the IPSW into the boot image, and components/airplay/inject_airplay.c has airplayd look there. Its job is below.
+AIRPLAY=
+HALOGEN=$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver
+IOS_MAJOR=$(python3 -c "import plistlib, sys; print(plistlib.load(open(sys.argv[1], 'rb'))['ProductVersion'].split('.')[0])" "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist")
+if [ "$IOS_MAJOR" -ge 27 ] && [ -f "$OBJ/libhakios-airplay.dylib" ] && [ -f "$HALOGEN/AirPlayHalogen" ] &&
+    [ -f "$IOS/rootfs/System/Library/LaunchDaemons/com.apple.airplayd.plist" ]; then
+	AIRPLAY=1
+	mkdir -p "$T/lib/AirPlayHalogen.driver"
+	cp "$HALOGEN/AirPlayHalogen" "$HALOGEN/Info.plist" "$T/lib/AirPlayHalogen.driver/"
+	cp "$OBJ/libhakios-airplay.dylib" "$T/lib/libhakios-airplay.dylib"
+	echo "/hakios/lib/libhakios-airplay.dylib airplayd" >> "$T/etc/inject.conf"
+fi
 # the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
 # system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
 if [ -f "$OBJ/HakiosMetal" ]; then
@@ -438,7 +451,8 @@ PY
 # Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
 # time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
 # software. Without the job its Mach services are unknown and their clients fail at once.
-# airplayd: the audio server starts it to look for AirPlay routes, and it dies at once (SIGSEGV), every 5 s.
+# airplayd: as it is in the system image it dies at once (SIGSEGV), every 5 s. On iOS 27 the boot image's own job has it
+# (2026-12-20, "AirPlay" below).
 # PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
 # Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
 # (popsicle, 2026-11-25) Four that end by themselves at every start and are asked for again and again (16 starts each in
@@ -591,6 +605,9 @@ try:
 except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as e:
     raise SystemExit(f'root26-darwin.sh: the system version is not in {sys.argv[2]}: {e}')
 flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}}}
+# AirPlay/ugl off: with it airplayd stops a "UGL-RCServer" it never got (a null object) and dies at its start (12-20)
+if major >= 27:
+    flags['AirPlay'] = {'ugl': {'Enabled': False}}
 for domain, features in flags.items():
     with open(f'{sys.argv[1]}/{domain}.plist', 'wb') as f:
         plistlib.dump(features, f)
@@ -801,6 +818,22 @@ cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
 # launchd only with the boot-arg awdl=1
 cp "$S/rootfs/System/Library/LaunchDaemons/com.apple.wifip2pd.plist" "$T/LaunchDaemons/"
 { echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.wifip2pd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (AirPlay, 2026-12-20) airplayd, handed to launchd the same way: Apple's job, its services without the question about the
+# feature flag (on in iOS 27), nothing on USB devices, and 20 s between two starts
+if [ -n "$AIRPLAY" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.airplayd.plist" "$T/LaunchDaemons/com.apple.airplayd.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.airplayd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  AirPlay: airplayd with its sound plug-in"
+fi
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)
 TWEAKS27=${TWEAKS27:-}

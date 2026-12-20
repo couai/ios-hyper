@@ -20,7 +20,7 @@
  *                      this program instead. Never Apple's labels or ours, nor those of the list below or of
  *                      /var/jb/etc/ioshyper/daemons.deny (a label a line).
  *   jbsetup job PLIST  (AirDrop) one job of the boot image's own, /hakios/LaunchDaemons/NAME.plist, submitted whatever
- *                      its label, and only with the boot-arg awdl=1: iOS's wifip2pd (com.apple.wifip2pd), which the
+ *                      its label: iOS's airplayd (2026-12-20) and, only with the boot-arg awdl=1, wifip2pd, which the
  *                      system image's jobs leave out (userland/userland/mkjobs.py: its DENY word "wifi"), so that
  *                      nothing could ever start it and AirDrop never asked for its interface.
  *   jbsetup boot       both, then stays: every 20 s it looks whether TweakInject or LaunchDaemons changed
@@ -954,7 +954,7 @@ submit_one(const char *path)
 		say("%s: only a job of /hakios/LaunchDaemons is taken", path);
 		return 2;
 	}
-	if (!boot_arg("awdl=1")) {
+	if (strstr(path, "wifip2pd") != NULL && !boot_arg("awdl=1")) {
 		return 0;               /* (not this boot: said nothing) */
 	}
 	if (!launch_api()) {
