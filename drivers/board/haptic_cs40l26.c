@@ -41,8 +41,9 @@
  *              waveform of Darwin's (a stretch of samples after a pause) a tap -- ROM effect haptic_tap_effect=N
  *              (default 0) -- and one that goes on for longer than a tap that same effect every 60 ms, or the buzz
  *              generator's haptic_buzz=N (renewed every 250 ms), while Darwin plays, stopped when it stops, or after HAPTIC_MAX_MS
- *              at most, after which the motor rests for as long. The ROM's effects have their own strength:
- *              Darwin's loudness is not followed.
+ *              at most, after which the motor rests for as long. On a chip of revision B2 each follows how strong and
+ *              how sharp Darwin's is (2026-12-20, see "feel" below); haptic_feel=0, or another revision: not, every
+ *              tap is the same.
  *   haptic=6   5, and the self-test (self_test()): seven groups to be felt and counted, about 22 s, at the start and
  *              once more 75 s later, each group said in the log with what the chip did meanwhile
  *   haptic=7   6 with all of Android's limits in every group: its groups 4 to 7 only (no group without a limit of
@@ -85,6 +86,7 @@
 #include "kernel.h"
 #include "board.h"
 #include "log.h"
+#include "haptic_feel.h"
 
 void hakios_haptic_cs40l26_init(void);
 void hakios_haptic_cs40l26_quiesce(void);
@@ -191,6 +193,19 @@ static const struct rom *rom = &rom_a1;         /* (chip_answers() says which) *
  * amplifier's error (27), the DC watchdog (28); the boost at its current limit (23), power-up done (17), power-down
  * done (16), the mailbox written (31) are not faults */
 #define CS_FAULTS               (1u << 20 | 1u << 21 | 1u << 22 | 1u << 26 | 1u << 27 | 1u << 28)
+
+/*
+ * Feel (2026-12-20): the ROM firmware's strength and its buzz, in its memory, where a chip of revision B2 has them
+ * (Cirrus's own driver for Zephyr, drivers/haptics/cirrus/cs40l26-firmware.c and cs40l26.c). The strength: how much weaker
+ * everything is played, in quarters of a dB (0 as it is): it can only weaken. The buzz: its pitch in Hz, its level of 255
+ * and its length in 4 ms; out of reset 165 Hz at 64, and that level is never gone above here.
+ */
+#define CS_B2_ATTENUATION       0x2806B58
+#define CS_B2_BUZZ_HZ           0x2806D28
+#define CS_B2_BUZZ_LEVEL        0x2806D2C
+#define CS_B2_BUZZ_LENGTH       0x2806D30
+#define BUZZ_HZ_OUT_OF_RESET    0xA5
+#define BUZZ_LEVEL              0x40
 
 #define HAPTIC_MAX_MS           1000
 #define GUARD_MS                (HAPTIC_MAX_MS + 250)   /* the watchdog's: longer than any stop of ours takes */
@@ -636,6 +651,15 @@ self_test(const char *when)
 #define SILENT_BELOW            256             /* of 32768: samples no larger are silence */
 #define TAP_US                  60000           /* longer than this, and it is a vibration, not a tap */
 #define SETTLE_US               4000            /* how long Darwin's waveform is heard before the tap starts */
+#define FEEL_SETTLE_US          10000           /* ... and at most this long until its pitch is known (feel) */
+#define FEEL_HEARD              1440            /* the pitch is that of its first 30 ms (48000 samples a second) */
+#define FEEL_DULL_HZ            130             /* a tap of a lower pitch than this is a dull one */
+#define FEEL_DULL_BUZZ_HZ       150             /* ... played as the buzz of this pitch (the motor's own: 170) */
+#define FEEL_DULL_LENGTH        6               /* ... for 24 ms */
+#define FEEL_VIBRATION_HZ       170
+#define FEEL_VIBRATION_LENGTH   255             /* 1020 ms: longer than HAPTIC_MAX_MS, it is stopped */
+#define FEEL_RELEVEL_US         12000           /* a vibration's strength followed this often, */
+#define FEEL_RELEVEL_STEP       4               /* in steps of 1 dB at least */
 #define BUZZ_RENEW_US           250000          /* the buzz told again while Darwin goes on (as the 16.5 port) */
 #define HEAT_MAX_US             6000000         /* vibration in all, paid back at half of the time that passes */
 #define TEST_AGAIN_US           75000000        /* haptic=6: the self-test's second time, after the first */
@@ -645,6 +669,9 @@ static volatile uint64_t heard_us;              /* when the last write that was 
 static volatile uint64_t quiet_us;              /* when the last write that was silence came */
 static volatile uint64_t onset_us;              /* when Darwin's last waveform began */
 static volatile uint32_t heard_peak;            /* the largest sample of that waveform */
+static volatile uint32_t heard_now;             /* ... and of the last write that was not silence */
+static volatile uint32_t heard_hz;              /* that waveform's pitch, 0 while it is not known */
+static struct feel_pitch pitch;                 /* (the audio server's thread's) */
 static uint64_t written_frames;
 static unsigned taps, loops, capped;
 
@@ -678,10 +705,19 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
 				onset_us = now;
 				heard_peak = 0;
+				heard_hz = 0;
+				pitch = (struct feel_pitch){ 0 };
 			}
 			heard_us = now;
 			if (peak > heard_peak) {
 				heard_peak = peak;
+			}
+			heard_now = peak;
+			if (pitch.at < FEEL_HEARD) {
+				for (unsigned i = 0; i < bytes / 2; i++) {
+					feel_pitch_add(&pitch, samples[i]);
+				}
+				heard_hz = feel_pitch_hz(&pitch, 48000);
 			}
 		} else {
 			quiet_us = now_us();
@@ -702,9 +738,64 @@ static const struct cdevsw haptic_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+static bool feel;                               /* haptic_feel=, and the chip has what it takes */
+static uint32_t attenuation_set = ~0u;          /* what the chip was last told; ~0: not known */
+
+/* Is the ROM firmware's memory as Cirrus's driver has it? Its buzz must be as it is out of reset; only read. */
+static bool
+feel_there(void)
+{
+	uint32_t hz = 0, buzz_level = 0, length = 0, weaker = 0;
+
+	if (rom != &rom_b2 || !get(CS_B2_BUZZ_HZ, &hz) || !get(CS_B2_BUZZ_LEVEL, &buzz_level) ||
+	    !get(CS_B2_BUZZ_LENGTH, &length) || !get(CS_B2_ATTENUATION, &weaker)) {
+		return false;
+	}
+	say("haptic: feel: the ROM's buzz is %u Hz at %u of 255, length %u; weaker by %u quarters of a dB\n", hz, buzz_level,
+	    length, weaker);
+	return hz == BUZZ_HZ_OUT_OF_RESET && buzz_level == BUZZ_LEVEL && weaker <= 400;
+}
+
+/* a word of the firmware's memory, tried again as a command is */
+static bool
+put(uint32_t reg, uint32_t value)
+{
+	for (unsigned attempt = 1; attempt <= MBOX_TRIES && !broken; attempt++) {
+		if (hakios_cs40l26_write(reg, value)) {
+			return true;
+		}
+		wait_ms(1);
+	}
+	return false;
+}
+
+static bool
+set_attenuation(uint32_t quarter_db)
+{
+	if (quarter_db == attenuation_set) {
+		return true;
+	}
+	if (!put(CS_B2_ATTENUATION, quarter_db)) {
+		attenuation_set = ~0u;
+		return false;
+	}
+	attenuation_set = quarter_db;
+	return true;
+}
+
+/* the buzz, so high and so long, from now on (its level stays the ROM's); the caller has started the watchdog */
+static bool
+start_buzz(uint32_t hz, uint32_t length)
+{
+	return put(CS_B2_BUZZ_HZ, hz) && put(CS_B2_BUZZ_LEVEL, BUZZ_LEVEL) && put(CS_B2_BUZZ_LENGTH, length) &&
+	       mbox(CS_BUZZ(0), false, false);
+}
+
 static void
 serve(void)
 {
+	bool dull = false;                      /* the tap being played is the buzz: it is stopped, not left to end */
+	uint64_t relevelled = 0;
 	enum { IDLE, TAP, LOOP, REST } state = IDLE;
 	uint64_t served = now_us();
 	unsigned tests = 0;
@@ -715,9 +806,14 @@ serve(void)
 		say("haptic: /dev/hakios-haptic cannot be made\n");
 		return;
 	}
+	if (feel && (buzz_asked || !feel_there())) {
+		feel = false;
+		say("haptic: feel: off (%s): every tap the same\n", buzz_asked ? "haptic_buzz= is given" :
+		    "this chip's memory is not as expected");
+	}
 	say("haptic: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) from here on, until the run ends: "
-	    "taps as ROM effect %u, vibrations as %s %u\n", tap_effect, buzz_asked ? "buzz" : "every 60 ms ROM effect",
-	    buzz_asked ? buzz : tap_effect);
+	    "taps as ROM effect %u, vibrations as %s %u%s\n", tap_effect, buzz_asked || feel ? "buzz" : "every 60 ms ROM effect",
+	    buzz_asked || feel ? buzz : tap_effect, feel ? ", as strong and as sharp as Darwin's" : "");
 	HakiosHapticsReady();           /* the service Darwin's haptic server waits for (iokit/Kernel/BoardHaptics.cpp) */
 	while (!broken) {
 		uint64_t now = now_us();
@@ -729,6 +825,7 @@ serve(void)
 		if (level >= 6 && state == IDLE && tests < 2 && (tests == 0 || now - served >= TEST_AGAIN_US)) {
 			(void)self_test(tests++ == 0 ? "at the start" : "again");
 			served = now_us();
+			attenuation_set = ~0u;  /* (the chip was reset) */
 			tap_onset = onset_us;
 			last = now_us();
 			continue;
@@ -739,15 +836,37 @@ serve(void)
 		case IDLE:
 		case TAP:
 			/* a waveform of Darwin's that has begun (after a pause: each tap of a series is one) is a tap */
-			if (active && onset_us != tap_onset && now - onset_us >= SETTLE_US) {
+			if (active && onset_us != tap_onset && now - onset_us >= SETTLE_US &&
+			    (!feel || heard_hz != 0 || now - onset_us >= FEEL_SETTLE_US)) {
+				uint32_t hz = heard_hz, weaker = feel ? feel_attenuation(peak) : 0;
+
 				tap_onset = onset_us;
-				if (!mbox(CS_ROM_EFFECT(tap_effect), false, false)) {
+				/* (no pitch within 10 ms: a wave longer than that, dull -- unless it is over already: short is sharp) */
+				if (dull && !motor_stop(false)) {
+					break;
+				}
+				dull = feel && hz < FEEL_DULL_HZ && (hz != 0 || quiet_us < onset_us);
+				if (feel && !set_attenuation(weaker)) {
+					dull = false;
+				}
+				if (dull) {
+					guard_start();
+				}
+				if (!(dull ? start_buzz(FEEL_DULL_BUZZ_HZ, FEEL_DULL_LENGTH) :
+				    mbox(CS_ROM_EFFECT(tap_effect), false, false))) {
+					if (dull) {
+						dull = false;
+						(void)motor_stop(false);        /* (not started: the watchdog is not left waiting) */
+					}
 					break;
 				}
 				state = TAP;
 				since = now;
 				taps++;
-				if (taps + loops <= TOLD_EVENTS) {
+				if (taps + loops <= TOLD_EVENTS && feel) {
+					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768, %u Hz: %s, weaker by %u quarters of a dB\n",
+					    taps, peak, hz, dull ? "dull (the buzz)" : "sharp (the ROM effect)", weaker);
+				} else if (taps + loops <= TOLD_EVENTS) {
 					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: ROM effect %u\n", taps, peak, tap_effect);
 				}
 				break;
@@ -758,19 +877,30 @@ serve(void)
 			/* one that goes on without a pause: a vibration */
 			if (active && quiet_us < tap_onset && now - since > TAP_US) {
 				guard_start();
-				if (buzz_asked ? mbox(CS_STOP, true, false) && mbox(CS_BUZZ(buzz), false, false) :
+				dull = false;
+				if (feel ? mbox(CS_STOP, true, false) && set_attenuation(feel_attenuation(heard_now)) &&
+				    start_buzz(FEEL_VIBRATION_HZ, FEEL_VIBRATION_LENGTH) :
+				    buzz_asked ? mbox(CS_STOP, true, false) && mbox(CS_BUZZ(buzz), false, false) :
 				    mbox(CS_ROM_EFFECT(tap_effect), false, false)) {
 					state = LOOP;
 					renewed = now;          /* (since: the tap's start, it counts) */
+					relevelled = now;
 					loops++;
 					if (taps + loops <= TOLD_EVENTS) {
 						say("haptic: vibration %u: Darwin goes on playing (peak %u): %s %u, %u ms at most\n", loops, peak,
-						    buzz_asked ? "buzz" : "every 60 ms ROM effect", buzz_asked ? buzz : tap_effect,
+						    buzz_asked || feel ? "buzz" : "every 60 ms ROM effect",
+						    buzz_asked || feel ? buzz : tap_effect,
 						    HAPTIC_MAX_MS);
 					}
+				} else if (feel) {
+					(void)motor_stop(false);
 				}
 			} else if (!active && now - since > TAP_US) {
 				state = IDLE;   /* (a ROM effect ends by itself) */
+				if (dull) {
+					dull = false;
+					(void)motor_stop(false);
+				}
 			}
 			break;
 		case LOOP:
@@ -787,6 +917,15 @@ serve(void)
 						say("haptic: vibration %u: %s after %llu ms\n", loops, cut ? "CUT at the limit" :
 						    "Darwin stopped, and so does the motor", (now - since) / 1000);
 					}
+				}
+			} else if (feel) {
+				uint32_t weaker = feel_attenuation(heard_now), was = attenuation_set;
+
+				/* as strong as Darwin's is now, without starting it again */
+				if (now - relevelled >= FEEL_RELEVEL_US && (was == ~0u || weaker >= was + FEEL_RELEVEL_STEP ||
+				    was >= weaker + FEEL_RELEVEL_STEP)) {
+					relevelled = now;
+					(void)set_attenuation(weaker);
 				}
 			} else if (now - renewed >= (buzz_asked ? BUZZ_RENEW_US : VIBRATE_RENEW_US)) {
 				renewed = now;
@@ -949,6 +1088,12 @@ hakios_haptic_cs40l26_init(void)
 	if (buzz_asked && buzz >= CS_BUZZES) {
 		say("haptic: haptic_buzz=%u: the buzz generator has 0..%u; 0 taken\n", buzz, CS_BUZZES - 1);
 		buzz = 0;
+	}
+	{
+		uint32_t asked = 1;
+
+		PE_parse_boot_argn("haptic_feel", &asked, sizeof(asked));       /* haptic_feel=0: every tap the same, as before */
+		feel = asked != 0;
 	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
