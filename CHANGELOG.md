@@ -85,7 +85,7 @@ What changed on the phone since the first release, oldest first.
 - Wi-Fi no longer drops some received data
 - Vibration follows how strong and sharp taps are
 - Wi-Fi: network broadcasts now reach iOS
-- AirPlay: TVs show up in Screen Mirroring
+- AirPlay: screen mirroring to a TV works
 - Control Center: the Bluetooth button shows on
 - App Store: the Arcade tab loads
 
