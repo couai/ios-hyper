@@ -2,8 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- MediaToolbox gives the window server this many "wireless" (AirPlay) displays; there is nobody to serve them here -->
+	<!-- MediaToolbox gives the window server this many virtual displays (backboardd's virtual framebuffers). 0 kept
+	     unused AirPlay displays away, but screen recording (replayd) takes its picture from one of them: with 0 its request
+	     is never answered (12-21). 2: a recording and AirPlay at once. Put back at every start (root26-darwin.sh). -->
 	<key>wirelessdisplay_max_count</key>
-	<integer>0</integer>
+	<integer>2</integer>
 </dict>
 </plist>

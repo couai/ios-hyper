@@ -905,7 +905,7 @@ fi
 python3 - "$T/etc/var.skel" <<'PY'
 import sys
 keep = {'com.apple.imdsmsrecordstore.plist', 'ByHost/com.apple.imdsmsrecordstore..plist', 'com.apple.VideoProcessing.plist',
-        'com.apple.assistant.support.plist', 'com.apple.coremedia.plist', 'com.apple.frontboard.plist',
+        'com.apple.assistant.support.plist', 'com.apple.frontboard.plist',
         'com.apple.keyboard.preferences.plist', 'com.apple.locationd.plist', 'com.apple.migration.plist',
         'com.apple.purplebuddy.plist', 'com.apple.springboard.plist'}
 pre = '/private/var/mobile/Library/Preferences/'
