@@ -92,6 +92,8 @@ What changed on the phone since the first release, oldest first.
 ## 2026-12-21
 
 - Mobile data stays off after a restart
+- AirDrop: an iPhone finds the phone now
+- AirDrop sends about three times faster
 
 # Technical notes
 
@@ -118,11 +120,17 @@ tags yet, so the current work is one section.
   are sent. Off unless the boot line has `awdl=1` (`BOOT_ARGS_EXTRA=awdl=1` for the build recipe); if the second radio
   does not come up, Wi-Fi is started again without it. It sends up to eight
   frames at once and picks 6, 24 or 54 Mb/s by what the neighbour acknowledges (`awdl_send.h`, tested by
-  `workbench/awdl_send_test.c`): a 542 KB photo to a MacBook went at 85 KB/s, where the first version made 47 to 51.
+  `workbench/awdl_send_test.c`): a 542 KB photo to a MacBook went at 85 KB/s, where the first version made 47 to 51. Up to
+  eight packets now go in one frame (`awdl_join=0`: one each), and a photo to a MacBook goes at about 450 KB/s.
   Two faults of that first version are gone: with `awdl=1` Wi-Fi could lose its block-ack, and most of its speed, until the
-  next boot, and AirDrop switched off and on within a moment stayed silent ("No People Found"). Known: channel 44 only;
-  devices meet with an AirDrop code the first time; a Mac may show the phone twice; tried with one MacBook, not with an
-  iPhone, and what it costs the battery has not been measured. ([drivers.md](Documentation/drivers.md))
+  next boot, and AirDrop switched off and on within a moment stayed silent ("No People Found"). After some starts the
+  phone found nobody: wifid and wifip2pd both watch `awdl0`'s events and shared one ring, the last to come got them all;
+  each has its own now (`awdl_watch.h`, `workbench/awdl_watch_test.c`). An iPhone finds the phone too: bluetoothd switches
+  its LE scan on and off with Apple's own command 0xfe29, which the kernel answered without passing it on, so the phone
+  never heard the iPhone; it reaches the controller as the standard one now ([bluetooth.md](Documentation/bluetooth.md),
+  `0x80`). Known: channel 44 only; devices meet with an AirDrop code the first time; a Mac may show the phone twice;
+  tried with one MacBook and one iPhone, and what it costs the battery has not been measured.
+  ([drivers.md](Documentation/drivers.md))
 - **HyperOS in slot b too.** The boot menu goes into whichever slot HyperOS does not run from; before, a phone whose HyperOS
   was in slot b was refused. One image serves both: the menu looks for itself in the two boot partitions (`src/menu_slot.c`),
   so that it never marks HyperOS's slot, and the setup, the switch, the service and "restart to iOS" ask HyperOS which slot it
