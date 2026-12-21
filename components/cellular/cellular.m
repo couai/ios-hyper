@@ -163,8 +163,8 @@ kernel_data_up(void)
  * bit 0 mobile data off, bit 1 airplane mode; the kernel's modem thread carries it out (data session stopped; modem in low
  * power). Set here by the Cellular Data switches (Settings, Control Center) and by airplane mode (RadiosPreferences, which
  * Settings' and Control Center's airplane switches set; SpringBoard also follows iOS's own setting when it changes and when it
- * starts, so a restart with airplane mode on stays in airplane mode). Mobile data off is not kept across a restart: the
- * kernel starts at 0, and the phone comes up with mobile data on.
+ * starts, so a restart with airplane mode on stays in airplane mode). Mobile data off is kept by SpringBoard in a file and
+ * given back to the kernel when SpringBoard starts (data_off_keep, data_off_restore; the kernel itself starts at 0).
  */
 #define MODE_DATA_OFF   1
 #define MODE_AIRPLANE   2
@@ -195,6 +195,48 @@ kernel_mode_set(int bit, BOOL on, const char *why)
 		/* (2026-12-15) the other process (Settings / SpringBoard) shows it again: Control Center's button, the status bar */
 		notify_post("com.ioshyper.cellular.mode");
 	}
+}
+
+/*
+ * (2026-12-21, issue 7: mobile data turned off came back on after every restart) SpringBoard keeps the Cellular Data setting in
+ * a file of its own and gives it back to the kernel when it starts. A change made in any process reaches SpringBoard as
+ * com.ioshyper.cellular.mode (kernel_mode_set). Nothing is kept until the kept setting has been given back, so the start
+ * itself (airplane mode followed, the kernel at 0) never overwrites it.
+ */
+#define DATA_OFF_FILE   @"/var/mobile/Library/Preferences/com.ioshyper.cellular.plist"
+static BOOL data_off_restored;
+
+static void
+data_off_keep(void)
+{
+	BOOL off = (kernel_mode() & MODE_DATA_OFF) != 0;
+	NSDictionary *was;
+
+	if (!data_off_restored) {
+		return;
+	}
+	was = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
+	if (was != nil && [[was objectForKey:@"MobileDataOff"] boolValue] == off) {
+		return;
+	}
+	if ([@{ @"MobileDataOff": @(off) } writeToFile:DATA_OFF_FILE atomically:YES]) {
+		say("mobile data %s: kept for the next start", off ? "off" : "on");
+	} else {
+		say("mobile data %s: NOT kept (%s could not be written)", off ? "off" : "on", DATA_OFF_FILE.UTF8String);
+	}
+}
+
+static void
+data_off_restore(void)
+{
+	NSDictionary *kept = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
+
+	if ([[kept objectForKey:@"MobileDataOff"] boolValue]) {
+		kernel_mode_set(MODE_DATA_OFF, YES, "SpringBoard started: mobile data was off before the restart");
+	} else {
+		say("SpringBoard started: mobile data on (%s)", kept != nil ? "as kept" : "nothing kept yet");
+	}
+	data_off_restored = YES;
 }
 
 /* when a Cellular Data switch was turned on in this process: shown on for 30 s while the kernel starts the session again */
@@ -2147,6 +2189,7 @@ cellular_mode_changed(void)
 		cc27_show_all(vc);
 	}
 	statusbar_republish();
+	data_off_keep();
 }
 
 static BOOL my_cc27_toggle(id self, SEL _cmd) { cc27_toggle(self, "Control Center: _toggleState"); return data_switch_on(); }
@@ -2426,9 +2469,13 @@ hakios_cellular_init(void)
 			});
 			dispatch_resume(watch);
 		}
-		/* (2026-12-15) airplane mode as iOS kept it, to the kernel (a restart with it on stays in airplane mode) */
+		/*
+		 * (2026-12-15) airplane mode as iOS kept it, to the kernel (a restart with it on stays in airplane mode); (2026-12-21)
+		 * and mobile data off, as SpringBoard kept it
+		 */
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			@autoreleasepool {
+				data_off_restore();
 				airplane_follow_ios("SpringBoard started");
 			}
 		});
