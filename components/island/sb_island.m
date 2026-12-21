@@ -161,8 +161,20 @@ my_window_layout(UIWindow *self, SEL cmd)
 	self.transform = CGAffineTransformMakeScale(island_scale, island_scale);
 	((void (*)(id, SEL))orig_window_layout)(self, cmd);
 	leave_out_of_captures(self, "the island's window");
-	if (pill_window != nil && pill_window.windowLevel != self.windowLevel - 1) {
-		pill_window.windowLevel = self.windowLevel - 1;
+	/*
+	 * (12-21) Under the LOWEST of SpringBoard's aperture windows: it has more than one, at different levels, and the pill
+	 * once took its level from whichever laid itself out last -- then it lay over the island and hid what the island showed
+	 * (owner's photo: the screen recording dot cut in half, "two islands, sometimes on top, sometimes behind").
+	 */
+	static CGFloat lowest;
+	CGFloat level = self.windowLevel;
+
+	if (lowest == 0 || level < lowest) {
+		lowest = level;
+	}
+	if (pill_window != nil && pill_window.windowLevel != lowest - 1) {
+		pill_window.windowLevel = lowest - 1;
+		say("pill under the island's windows: level %.0f", lowest - 1);
 	}
 	CGRect frame = self.frame;
 
@@ -281,6 +293,96 @@ island_size_log(UIView *self)
 	    what.length ? " shows:" : "", what.UTF8String);
 }
 
+/* seen on screen: in a window, nothing up to it hidden, not faded out */
+static BOOL
+on_screen(UIView *v)
+{
+	CGFloat alpha = 1;
+
+	if (v.window == nil) {
+		return NO;
+	}
+	for (UIView *u = v; u != nil; u = u.superview) {
+		if (u.hidden) {
+			return NO;
+		}
+		alpha *= u.alpha;
+	}
+	return alpha > 0.5;
+}
+
+/* in a window and nothing up to it hidden (its alpha not asked: Apple's idle island may be see-through here, which would
+ * be why its black is never seen) */
+static BOOL
+not_hidden(UIView *v)
+{
+	if (v.window == nil) {
+		return NO;
+	}
+	for (UIView *u = v; u != nil; u = u.superview) {
+		if (u.hidden) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+/* the alpha it is seen with (all the way up) */
+static CGFloat
+seen_alpha(UIView *v)
+{
+	CGFloat alpha = 1;
+
+	for (UIView *u = v; u != nil; u = u.superview) {
+		alpha *= u.alpha;
+	}
+	return alpha;
+}
+
+/*
+ * (12-21) The pill stands in for the idle island only: while an island at the top shows something (larger than at rest:
+ * a Live Activity, the screen recording dot, a timer), the pill is hidden -- it is narrower and a point taller than a
+ * compact island and showed as a second edge around it.
+ */
+static void
+pill_while_busy(UIView *self, CGSize size)
+{
+	static NSHashTable *busy;
+	static int told;
+	BOOL any = NO;
+
+	if (pill_view == nil || self.window == nil) {
+		return;
+	}
+	if (busy == nil) {
+		busy = [NSHashTable weakObjectsHashTable];
+	}
+	CGRect r = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
+	CGFloat W = self.window.screen.bounds.size.width;
+	BOOL at_top = r.origin.y > -5 && r.origin.y < 40 && fabs(CGRectGetMidX(r) - W / 2) < 40;
+
+	if (on_screen(self) && at_top && (size.width > 140 || size.height > 40)) {
+		[busy addObject:self];
+	} else {
+		[busy removeObject:self];
+	}
+	for (UIView *v in busy.allObjects) {
+		if (on_screen(v) && (v.bounds.size.width > 140 || v.bounds.size.height > 40)) {
+			any = YES;
+		} else {
+			[busy removeObject:v];
+		}
+	}
+	if (pill_view.hidden != any) {
+		pill_view.hidden = any;
+		if (told < 10) {
+			told++;
+			say("pill %s (island %.1f x %.1f)", any ? "hidden: the island shows something" : "back: the island at rest",
+			    size.width, size.height);
+		}
+	}
+}
+
 static void
 my_container_layout(UIView *self, SEL cmd)
 {
@@ -289,7 +391,11 @@ my_container_layout(UIView *self, SEL cmd)
 	((void (*)(id, SEL))orig_container_layout)(self, cmd);
 	CGSize size = self.bounds.size;
 	island_size_log(self);
-	if (pill_view != nil && !pill_fixed && self.window != nil && size.height > 20 && size.height <= 40 && size.width <= 140) {
+	pill_while_busy(self, size);
+	/* (12-21) only the island that is on screen: SpringBoard lays out more than one, and the pill kept the size of whichever
+	 * came last -- the lock screen's 102.5 x 37.5 at y 13 on the Home Screen (idle there 95.5 x 36.5 at y 14), a sliver
+	 * above and below it */
+	if (pill_view != nil && !pill_fixed && not_hidden(self) && size.height > 20 && size.height <= 40 && size.width <= 140) {
 		CGRect s = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
 		CGRect p = [pill_view.superview convertRect:s fromCoordinateSpace:self.window.screen.coordinateSpace];
 		CGFloat W = pill_view.superview.bounds.size.width;
@@ -301,9 +407,10 @@ my_container_layout(UIView *self, SEL cmd)
 		if (!CGRectEqualToRect(pill_view.frame, p)) {
 			pill_view.frame = p;
 			pill_view.layer.cornerRadius = p.size.height / 2;
-			if (told < 6) {
+			if (told < 12) {
 				told++;
-				say("pill follows the island: %.1f %.1f %.1f x %.1f", p.origin.x, p.origin.y, p.size.width, p.size.height);
+				say("pill follows the island: %.1f %.1f %.1f x %.1f (island seen at alpha %.2f)", p.origin.x, p.origin.y,
+				    p.size.width, p.size.height, seen_alpha(self));
 			}
 		}
 	}

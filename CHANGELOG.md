@@ -95,6 +95,7 @@ What changed on the phone since the first release, oldest first.
 - AirDrop: an iPhone finds the phone now
 - AirDrop sends about three times faster
 - Screen recording works and saves to Photos
+- Dynamic Island: no second island on top
 
 # Technical notes
 
