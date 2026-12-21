@@ -111,6 +111,7 @@ say(const char *format, ...)
 
 /* (vtparavirt.c: VideoToolbox's paravirtualized decoders, answered here by FFmpeg too) */
 void vtpv_start(void);
+void photos_save_start(void);
 void vtpv_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 void
@@ -686,4 +687,7 @@ start(void)
 	OSStatus hevc = VTRegisterVideoDecoder(kCMVideoCodecType_HEVC, create);
 
 	say("registered avc1 %d, hvc1 %d", (int)h264, (int)hevc);
+	if (strcmp(me, "assetsd") == 0) {
+		photos_save_start();   /* screen recordings into Photos (photos_save.c) */
+	}
 }
