@@ -89,6 +89,10 @@ What changed on the phone since the first release, oldest first.
 - Control Center: the Bluetooth button shows on
 - App Store: the Arcade tab loads
 
+## 2026-12-21
+
+- Mobile data stays off after a restart
+
 # Technical notes
 
 What changed in HakiOS, for people who use it, build it or port it to a phone. Changes are grouped by
