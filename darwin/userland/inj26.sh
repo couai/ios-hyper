@@ -161,15 +161,19 @@ $DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storepages.d
 	-lobjc -o "$O/libhakios-storepages.dylib" "$RN/../components/store/storepages.m"
 # (2026-12-01) software H.264 + HEVC for VideoToolbox: FFmpeg's decoders registered with VTRegisterVideoDecoder
 # (components/video/src/videodec.c; the static FFmpeg of external/ffmpeg/build.sh)
+# (2026-12-21) + the H.264 encoder VideoToolbox's paravirtual sessions get (vtparavirt.c; screen recording): the static
+# openh264 of external/openh264/build.sh, with the system's libc++
 FFP=${FFMPEG_PREFIX:-${EXT:-$XNUDEPS/external}/ffmpeg/prefix}   # (external/ffmpeg/build.sh)
+OHP=${OPENH264_PREFIX:-${EXT:-$XNUDEPS/external}/openh264/prefix}   # (external/openh264/build.sh)
 if [ -f "$FFP/lib/libavcodec.a" ]; then
-	$DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-videodec.dylib -I"$FFP/include" \
+	[ -f "$OHP/lib/libopenh264.a" ] || { echo "inj26.sh: no openh264 in $OHP (external/openh264/build.sh)" >&2; exit 1; }
+	$DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-videodec.dylib -I"$FFP/include" -I"$OHP/include" \
 		-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework AudioToolbox -lobjc \
 		-Wl,-U,_VTRegisterVideoDecoder -Wl,-U,_VTVideoDecoderGetClassID -Wl,-U,_VTDecoderSessionGetPixelBufferPool \
 		-Wl,-U,_VTDecoderSessionSetPixelBufferAttributes -Wl,-U,_VTDecoderSessionEmitDecodedFrame \
 		-Wl,-U,_CMDerivedObjectCreate -Wl,-U,_CMBaseObjectGetDerivedStorage -framework IOSurface \
 		-o "$O/libhakios-videodec.dylib" "$RN/../components/video/src/videodec.c" "$RN/../components/video/src/vtparavirt.c" \
-		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" -lm
+		"$FFP/lib/libavcodec.a" "$FFP/lib/libavutil.a" "$OHP/lib/libopenh264.a" -lc++ -lm
 fi
 # Settings > General > iPhone Storage: the sizes of applications and volumes, which the daemon asks APFS for (components/storage/storage_sizes.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-storage.dylib -o "$O/libhakios-storage.dylib" "$RN/../components/storage/storage_sizes.c"
