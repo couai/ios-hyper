@@ -94,6 +94,7 @@ What changed on the phone since the first release, oldest first.
 - Mobile data stays off after a restart
 - AirDrop: an iPhone finds the phone now
 - AirDrop sends about three times faster
+- Screen recording works and saves to Photos
 
 # Technical notes
 
