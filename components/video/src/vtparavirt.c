@@ -27,7 +27,8 @@
  * (2026-12-21) And an H.264 encoder, by openh264 (BSD-2-Clause, external/openh264/build.sh) -- the phone has none of its own,
  * and screen recording (replayd), like any other VTCompressionSession, needs one:
  *   encs   the encoder list (H.264)          +enc  an instance          eset emul epfr  taken
- *   esup/ecop  UsingHardwareAcceleratedVideoEncoder, true
+ *   esup/ecop  the usual compression properties (encoder_properties; AVAssetWriter needs those it is given) and
+ *              UsingHardwareAcceleratedVideoEncoder, true; eset keeps bit rate, frame rate and key frame period
  *   esta   the size (,vdi): openh264 opened; Epba (the pixel buffers it takes: 420v) sent
  *   efrm   a frame (,frm ,pts ,dur ,uui and its IOSurface), answered at once (asynchronous); encoded on the session's thread
  *   ecfr   answered once every frame given is handed over   einv  the session ended   -enc  the instance gone
@@ -339,6 +340,11 @@ struct session {
 	uint32_t sps_size, pps_size;
 	uint32_t source_format;
 	uint64_t encode_us, bytes_out;
+	/* what the guest asked for with eset (0: not asked); kept over teardown; changes after the start are taken by the
+	 * worker before its next frame (settings_changed) */
+	int want_bitrate, want_key_interval;
+	float want_fps, want_key_seconds;
+	volatile bool settings_changed;
 };
 
 static pthread_mutex_t sessions_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1180,9 +1186,160 @@ hand_over_coded(struct session *s, const struct item *f, const SFrameBSInfo *inf
 	free(avcc);
 }
 
+/* the frame rate and key frame period the guest asked for (eset ExpectedFrameRate, MaxKeyFrameInterval,
+ * MaxKeyFrameIntervalDuration), else 60 and two seconds */
+static float
+encoder_fps(const struct session *s)
+{
+	return s->want_fps >= 1 && s->want_fps <= 60 ? s->want_fps : 60;
+}
+
+static int
+encoder_key_period(const struct session *s)
+{
+	int period = (int)(encoder_fps(s) * 2);
+
+	if (s->want_key_interval > 0) {
+		period = s->want_key_interval;
+	}
+	if (s->want_key_seconds > 0 && (int)(s->want_key_seconds * encoder_fps(s)) < period) {
+		period = (int)(s->want_key_seconds * encoder_fps(s));
+	}
+	return period < 1 ? 1 : period > 600 ? 600 : period;
+}
+
+/* eset after the start: taken by the worker between frames (openh264's options are not to be set while it encodes) */
+static void
+encoder_apply_settings(struct session *s)
+{
+	s->settings_changed = false;
+	if (s->want_bitrate > 0) {
+		SBitrateInfo rate = { SPATIAL_LAYER_ALL, s->want_bitrate > 20000000 ? 20000000 :
+		    s->want_bitrate < 2000000 ? 2000000 : s->want_bitrate };
+		(*s->h264)->SetOption(s->h264, ENCODER_OPTION_BITRATE, &rate);
+	}
+	float fps = encoder_fps(s);
+	int period = encoder_key_period(s);
+	(*s->h264)->SetOption(s->h264, ENCODER_OPTION_FRAME_RATE, &fps);
+	(*s->h264)->SetOption(s->h264, ENCODER_OPTION_IDR_INTERVAL, &period);
+}
+
+/* eset ,key (the name) ,val (the value), both property lists: the numbers kept for the encoder; every other property of
+ * encoder_properties is taken and left as it is */
+static void
+encoder_setting(struct session *s, const uint8_t *m, uint32_t n)
+{
+	static int said;
+	uint32_t type, size;
+	const uint8_t *bytes;
+	CFPropertyListRef name = NULL, value = NULL;
+
+	if (param(m, n, CC(',', 'k', 'e', 'y'), &type, &bytes, &size)) {
+		CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, size, kCFAllocatorNull);
+		if (data != NULL) {
+			name = CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL);
+			CFRelease(data);
+		}
+	}
+	if (param(m, n, CC(',', 'v', 'a', 'l'), &type, &bytes, &size)) {
+		CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, size, kCFAllocatorNull);
+		if (data != NULL) {
+			value = CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL);
+			CFRelease(data);
+		}
+	}
+	if (name != NULL && CFGetTypeID(name) == CFStringGetTypeID()) {
+		double v = 0;
+		bool number = value != NULL && CFGetTypeID(value) == CFNumberGetTypeID() &&
+		    CFNumberGetValue(value, kCFNumberDoubleType, &v);
+		char text[64] = "";
+
+		CFStringGetCString(name, text, sizeof(text), kCFStringEncodingUTF8);
+		if (said++ < 24) {
+			vtpv_say("paravirtual encoder: set %s%s%.2f", text, number ? " = " : " (not a number) ", v);
+		}
+		if (number && v > 0) {
+			if (CFEqual(name, CFSTR("AverageBitRate"))) {
+				s->want_bitrate = v > 2e9 ? 2000000000 : (int)v;
+			} else if (CFEqual(name, CFSTR("ExpectedFrameRate"))) {
+				s->want_fps = (float)v;
+			} else if (CFEqual(name, CFSTR("MaxKeyFrameInterval"))) {
+				s->want_key_interval = v > 1e6 ? 1000000 : (int)v;
+			} else if (CFEqual(name, CFSTR("MaxKeyFrameIntervalDuration"))) {
+				s->want_key_seconds = (float)v;
+			} else {
+				goto done;
+			}
+			if (s->h264 != NULL) {
+				s->settings_changed = true;
+			}
+		}
+	}
+done:
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	if (value != NULL) {
+		CFRelease(value);
+	}
+}
+
+/* esup: the properties the encoder takes -- AVAssetWriter refuses its output settings (an exception: replayd ended) when
+ * one it was given is not among them (12-21: MaxKeyFrameInterval) */
+static CFDictionaryRef
+encoder_properties(void)
+{
+	static const struct { CFStringRef name, kind; } list[] = {
+		{ CFSTR("AverageBitRate"), CFSTR("Number") },
+		{ CFSTR("DataRateLimits"), CFSTR("CFType") },
+		{ CFSTR("ExpectedFrameRate"), CFSTR("Number") },
+		{ CFSTR("MaxKeyFrameInterval"), CFSTR("Number") },
+		{ CFSTR("MaxKeyFrameIntervalDuration"), CFSTR("Number") },
+		{ CFSTR("AllowFrameReordering"), CFSTR("Boolean") },
+		{ CFSTR("RealTime"), CFSTR("Boolean") },
+		{ CFSTR("ProfileLevel"), CFSTR("Enumeration") },
+		{ CFSTR("H264EntropyMode"), CFSTR("Enumeration") },
+		{ CFSTR("Quality"), CFSTR("Number") },
+		{ CFSTR("ExpectedDuration"), CFSTR("Number") },
+		{ CFSTR("ColorPrimaries"), CFSTR("Enumeration") },
+		{ CFSTR("TransferFunction"), CFSTR("Enumeration") },
+		{ CFSTR("YCbCrMatrix"), CFSTR("Enumeration") },
+		{ CFSTR("ICCProfile"), CFSTR("CFType") },
+		{ CFSTR("PixelAspectRatio"), CFSTR("CFType") },
+		{ CFSTR("FieldCount"), CFSTR("Number") },
+		{ CFSTR("CleanAperture"), CFSTR("CFType") },
+		{ CFSTR("AllowTemporalCompression"), CFSTR("Boolean") },
+		{ CFSTR("PrioritizeEncodingSpeedOverQuality"), CFSTR("Boolean") },
+	};
+	enum { N = sizeof(list) / sizeof(list[0]) };
+	const void *keys[N + 1], *values[N + 1];
+	const void *tk[] = { CFSTR("PropertyType"), CFSTR("ReadWriteStatus") };
+	const void *tv[2];
+
+	for (int i = 0; i < N; i++) {
+		tv[0] = list[i].kind;
+		tv[1] = CFSTR("ReadWrite");
+		keys[i] = list[i].name;
+		values[i] = CFDictionaryCreate(NULL, tk, tv, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	tv[0] = CFSTR("Boolean");
+	tv[1] = CFSTR("ReadOnly");
+	keys[N] = CFSTR("UsingHardwareAcceleratedVideoEncoder");
+	values[N] = CFDictionaryCreate(NULL, tk, tv, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef all = CFDictionaryCreate(NULL, keys, values, N + 1, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	for (int i = 0; i <= N; i++) {
+		CFRelease(values[i]);
+	}
+	return all;
+}
+
 static void
 encode_one(struct session *s, struct item *f, bool behind)
 {
+	if (s->settings_changed) {
+		encoder_apply_settings(s);
+	}
 	if (behind || !picture_in(s, f->surface)) {
 		/* (behind: frames waiting past the few the encoder keeps up with -- dropped, so the recording keeps its time) */
 		emit_encoded(s, f, NULL, 0, false, 0);
@@ -1327,13 +1484,17 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 		teardown(s);
 		return -12904;
 	}
-	/* real time, 60 frames a second at most, a key frame each two seconds; the bit rate after the size (no eset reaches here) */
+	/* real time, 60 frames a second at most, a key frame each two seconds; the bit rate after the size -- or what eset asked */
 	SEncParamExt p;
 	int threads = 4, bitrate = (int)((uint64_t)width * height * 5 > 20000000 ? 20000000 : (uint64_t)width * height * 5);
 
+	if (s->want_bitrate > 0) {
+		bitrate = s->want_bitrate > 20000000 ? 20000000 : s->want_bitrate;
+	}
 	if (bitrate < 2000000) {
 		bitrate = 2000000;
 	}
+	s->settings_changed = false;
 	(*s->h264)->GetDefaultParams(s->h264, &p);
 	p.iUsageType = CAMERA_VIDEO_REAL_TIME;
 	p.iPicWidth = (int)width;
@@ -1341,10 +1502,10 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 	p.iTargetBitrate = bitrate;
 	p.iMaxBitrate = UNSPECIFIED_BIT_RATE;
 	p.iRCMode = RC_BITRATE_MODE;
-	p.fMaxFrameRate = 60;
+	p.fMaxFrameRate = encoder_fps(s);
 	p.iSpatialLayerNum = 1;
 	p.iTemporalLayerNum = 1;
-	p.uiIntraPeriod = 120;
+	p.uiIntraPeriod = (unsigned int)encoder_key_period(s);
 	p.eSpsPpsIdStrategy = CONSTANT_ID;
 	p.bPrefixNalAddingCtrl = false;
 	p.bEnableFrameSkip = false;
@@ -1357,7 +1518,7 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 	p.iMultipleThreadIdc = (unsigned short)threads;
 	p.sSpatialLayers[0].iVideoWidth = (int)width;
 	p.sSpatialLayers[0].iVideoHeight = (int)height;
-	p.sSpatialLayers[0].fFrameRate = 60;
+	p.sSpatialLayers[0].fFrameRate = p.fMaxFrameRate;
 	p.sSpatialLayers[0].iSpatialBitrate = bitrate;
 	p.sSpatialLayers[0].iMaxSpatialBitrate = UNSPECIFIED_BIT_RATE;
 	p.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
@@ -1379,7 +1540,8 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 		return -12904;
 	}
 	s->worker_made = true;
-	vtpv_say("paravirtual encoder: session H.264 %ux%u, %d kb/s, %d threads", width, height, bitrate / 1000, threads);
+	vtpv_say("paravirtual encoder: session H.264 %ux%u, %d kb/s, %d fps, key frame every %d, %d threads", width, height,
+	    bitrate / 1000, (int)p.fMaxFrameRate, (int)p.uiIntraPeriod, threads);
 	encoder_pixel_buffers(s);
 	return 0;
 }
@@ -1712,6 +1874,11 @@ host_message(const uint8_t *m, uint32_t n, IOSurfaceRef surface)
 		create_decoder(&h, m, n);
 		break;
 	case CC('e', 's', 'e', 't'):
+		if (s != NULL) {
+			encoder_setting(s, m, n);
+		}
+		reply_status(&h, 0);
+		break;
 	case CC('e', 'm', 'u', 'l'):
 	case CC('e', 'p', 'f', 'r'):
 		reply_status(&h, 0);
@@ -1765,10 +1932,10 @@ host_message(const uint8_t *m, uint32_t n, IOSurfaceRef surface)
 		const void *tk[] = { CFSTR("PropertyType"), CFSTR("ReadWriteStatus") };
 		const void *tv[] = { CFSTR("Boolean"), CFSTR("ReadOnly") };
 		CFDictionaryRef kind = CFDictionaryCreate(NULL, tk, tv, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		const void *nk[] = { h.type == CC('d', 's', 'u', 'p') ? CFSTR("UsingHardwareAcceleratedVideoDecoder") :
-			             CFSTR("UsingHardwareAcceleratedVideoEncoder") };
+		const void *nk[] = { CFSTR("UsingHardwareAcceleratedVideoDecoder") };
 		const void *nv[] = { kind };
-		CFDictionaryRef supported = CFDictionaryCreate(NULL, nk, nv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionaryRef supported = h.type == CC('e', 's', 'u', 'p') ? encoder_properties() :
+		    CFDictionaryCreate(NULL, nk, nv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		struct writer w = { 0 };
 
 		w_header(&w, h.type, FLAG_REPLY, h.uuid, h.request);
