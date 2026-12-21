@@ -350,6 +350,89 @@ advertising_set_made_here(void)
 	}
 }
 
+/*
+ * BT_Q_LE_SCAN: Apple's 0xfe29 goes to the controller as 0x2042, bluetoothd's answer held until ours is answered; a
+ * 0x2041 while on goes between an off and an on of ours; refusals are counted; an unanswered one of ours lets what
+ * waits go on; a reset leaves nothing behind; other commands and events pass.
+ */
+static void
+le_scan(void)
+{
+	static const uint8_t on[9] = { 1, 2, 1, 2, 1, 0, 0, 0, 0 }, off[9] = { 0, 2, 1, 2, 1, 0, 0, 0, 0 };
+	static const uint8_t params[8] = { 1, 0, 1, 1, 0x40, 0, 0x30, 0 };
+	struct bt_scan s;
+	uint8_t c[300], p[300], out[300];
+	unsigned n, length, out_length;
+
+	bt_scan_reset(&s, 0);
+	n = command(c, 0x2041, params, sizeof(params));
+	CHECK(!bt_scan_command(&s, c, n, BT_Q_DEFAULT, out, &out_length) && out_length == 0, "0x2041 while off goes on untouched");
+	n = command(c, 0xfe29, on, sizeof(on));
+	CHECK(bt_scan_command(&s, c, n, BT_Q_DEFAULT, out, &out_length) && out_length == 10 && out[1] == 0x42 && out[2] == 0x20 &&
+	    out[3] == 6 && out[4] == 1 && out[5] == 0 && out[6] == 0 && out[9] == 0 && s.on && s.stage == BT_SCAN_SWITCH, "on: ours is 0x2042 on");
+	CHECK(!bt_scan_command(&s, c, n, BT_Q_DEFAULT, out, &out_length), "one at a time");
+	n = controller_completes(p, 0x2041, 0, 0);
+	CHECK(bt_scan_event(&s, p, n, sizeof(p), out, &out_length) == n && out_length == 0, "another answer passes");
+	n = controller_completes(p, 0x2042, 0, 0);
+	length = bt_scan_event(&s, p, n, sizeof(p), out, &out_length);
+	memcpy(event, p, length);
+	CHECK(completes(length, 0xfe29, 9) && event[7] == 1 && out_length == 0 && s.stage == BT_SCAN_IDLE,
+	    "our answer becomes bluetoothd's vendor answer (first byte the sub-command)");
+
+	/* new parameters while on: off, then bluetoothd's 0x2041, then on; its answer after ours */
+	n = command(c, 0x2041, params, sizeof(params));
+	CHECK(bt_scan_command(&s, c, n, BT_Q_DEFAULT, out, &out_length) && out_length == 10 && out[4] == 0 && s.stage == BT_SCAN_STOP,
+	    "0x2041 while on: ours off first");
+	n = controller_completes(p, 0x2042, 0, 0);
+	CHECK(bt_scan_event(&s, p, n, sizeof(p), out, &out_length) == 0 && out_length == 4 + sizeof(params) && out[1] == 0x41 &&
+	    out[4 + 3] == 1 && s.stage == BT_SCAN_PARAMS, "then bluetoothd's 0x2041, our answer swallowed");
+	n = controller_completes(p, 0x2041, 0, 0);
+	CHECK(bt_scan_event(&s, p, n, sizeof(p), out, &out_length) == 0 && out_length == 10 && out[4] == 1 && s.stage == BT_SCAN_RESTART,
+	    "its answer held, ours on");
+	n = controller_completes(p, 0x2042, 0, 0);
+	length = bt_scan_event(&s, p, n, sizeof(p), out, &out_length);
+	memcpy(event, p, length);
+	CHECK(completes(length, 0x2041, 0) && s.stage == BT_SCAN_IDLE && s.restarts == 1, "and given once the scan is on");
+
+	/* off, refused: counted, bluetoothd still told done */
+	n = command(c, 0xfe29, off, sizeof(off));
+	CHECK(bt_scan_command(&s, c, n, BT_Q_DEFAULT, out, &out_length) && out[4] == 0 && !s.on, "off: ours is 0x2042 off");
+	n = controller_completes(p, 0x2042, 0x12, 0);
+	length = bt_scan_event(&s, p, n, sizeof(p), out, &out_length);
+	memcpy(event, p, length);
+	CHECK(completes(length, 0xfe29, 9) && s.refused == 1 && s.status == 0x12, "a refusal counted, bluetoothd told done");
+	n = controller_completes(p, 0x2042, 0x0c, 0);
+	(void)bt_scan_command(&s, c, command(c, 0xfe29, off, sizeof(off)), BT_Q_DEFAULT, out, &out_length);
+	(void)bt_scan_event(&s, p, n, sizeof(p), out, &out_length);
+	CHECK(s.refused == 1, "\"disallowed\" (already off) is no refusal");
+	n = command(c, 0x2041, params, sizeof(params));
+	CHECK(!bt_scan_command(&s, c, n, BT_Q_DEFAULT, out, &out_length), "0x2041 while off goes on");
+
+	/* ours never answered */
+	(void)bt_scan_command(&s, c, command(c, 0xfe29, on, sizeof(on)), BT_Q_DEFAULT, out, &out_length);
+	length = bt_scan_late(&s, event, sizeof(event), out, &out_length);
+	CHECK(completes(length, 0xfe29, 9) && out_length == 0 && s.stage == BT_SCAN_IDLE, "late on: bluetoothd told all the same");
+	(void)bt_scan_command(&s, c, command(c, 0x2041, params, sizeof(params)), BT_Q_DEFAULT, out, &out_length);
+	length = bt_scan_late(&s, event, sizeof(event), out, &out_length);
+	CHECK(length == 0 && out_length == 4 + sizeof(params) && out[1] == 0x41 && s.stage == BT_SCAN_PARAMS, "late off: its 0x2041 goes");
+	length = bt_scan_late(&s, event, sizeof(event), out, &out_length);
+	CHECK(length == 0 && out_length == 0 && s.stage == BT_SCAN_IDLE, "and nothing is left waiting");
+
+	/* a reset; vendor answers off; other things */
+	(void)bt_scan_command(&s, c, command(c, 0xfe29, on, sizeof(on)), BT_Q_DEFAULT, out, &out_length);
+	CHECK(!bt_scan_command(&s, c, command(c, 0x0c03, NULL, 0), BT_Q_DEFAULT, out, &out_length) && !s.on &&
+	    s.stage == BT_SCAN_IDLE && s.held_length == 0, "a reset: no scan, nothing held");
+	CHECK(!bt_scan_command(&s, c, command(c, 0xfe29, on, sizeof(on)), BT_Q_DEFAULT & ~BT_Q_VENDOR, out, &out_length),
+	    "without vendor answers 0xfe29 is not taken");
+	CHECK(!bt_scan_command(&s, c, command(c, 0xfe29, on, 0), BT_Q_DEFAULT, out, &out_length), "an empty 0xfe29 is not taken");
+	n = controller_completes(p, 0x2042, 0, 0);
+	CHECK(bt_scan_event(&s, p, n, sizeof(p), out, &out_length) == n, "an answer nobody waits for passes");
+	CHECK(bt_scan_event(&s, p, 3, sizeof(p), out, &out_length) == 3, "a short packet passes");
+	bt_scan_reset(&s, 1);
+	(void)bt_scan_command(&s, c, command(c, 0xfe29, on, sizeof(on)), BT_Q_DEFAULT, out, &out_length);
+	CHECK(out[5] == 1, "bt_scan_filter=1: the controller filters duplicates");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -358,6 +441,7 @@ main(int argc, char **argv)
 		{ "legacy_le", legacy_le }, { "vendor_commands", vendor_commands }, { "vendor_events", vendor_events },
 		{ "supported_commands", supported_commands }, { "qualcomm_le", qualcomm_le },
 		{ "advertising_set_address", advertising_set_address }, { "advertising_set_made_here", advertising_set_made_here },
+		{ "le_scan", le_scan },
 	};
 
 	if (argc < 2) {

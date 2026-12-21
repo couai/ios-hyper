@@ -409,4 +409,173 @@ bt_adv_addr_event(struct bt_adv_addr *s, uint8_t *p, unsigned n, unsigned room, 
 	return n;
 }
 
+/*
+ * BT_Q_LE_SCAN: Apple's scan switch made the standard one. Darwin 27's bluetoothd sets the scan's parameters with the
+ * standard LE Set Extended Scan Parameters (0x2041), but switches the scan on and off with Apple's own vendor command
+ * 0xfe29 (OCF 0x229 of its _BCM_OlympicLESetScanEnable, 9 bytes, the first 1 for on and 0 for off), which BT_Q_VENDOR
+ * answers here: the Qualcomm controller never scanned ("LE reports 0" after ten minutes), and no iPhone was ever heard.
+ * Here 0xfe29 goes to the controller as LE Set Extended Scan Enable (0x2042: on or off, duplicates filtered as
+ * bt_scan_filter= says, 0 by default: every report; no duration, no period), and bluetoothd's answer, the one
+ * BT_Q_VENDOR gives, waits until the controller has answered ours. A 0x2041 while the scan is on, which the controller
+ * refuses (Core 5.4, Vol 4 Part E 7.8.64), goes between an off and an on of ours, its answer held until the scan is on
+ * again. The reports are the controller's standard ones (LE Meta 0x0d), which bluetoothd's event mask (0x2001) asks for.
+ */
+#define BT_Q_LE_SCAN            0x80u
+
+enum { BT_SCAN_IDLE, BT_SCAN_SWITCH, BT_SCAN_STOP, BT_SCAN_PARAMS, BT_SCAN_RESTART };
+
+struct bt_scan {
+	bool on;                                /* what bluetoothd last wanted */
+	uint8_t filter;                         /* Filter_Duplicates of ours */
+	unsigned stage;                         /* what of ours is out (BT_SCAN_*) */
+	uint8_t held[32];                       /* bluetoothd's answer, while ours is out */
+	unsigned held_length;
+	uint8_t host[4 + 255];                  /* bluetoothd's 0x2041, while our off is out */
+	unsigned host_length;
+	uint8_t status;                         /* the controller's answer to our last 0x2042 */
+	unsigned ons, offs, restarts, refused;
+};
+
+static inline void
+bt_scan_reset(struct bt_scan *s, uint8_t filter)
+{
+	memset(s, 0, sizeof(*s));
+	s->filter = filter;
+}
+
+/* ours: LE Set Extended Scan Enable, ON or off, into COMMAND: its length */
+static inline unsigned
+bt_scan_enable(const struct bt_scan *s, bool on, uint8_t *command)
+{
+	command[0] = BT_H4_COMMAND;
+	command[1] = 0x42;
+	command[2] = 0x20;
+	command[3] = 6;
+	command[4] = on ? 1 : 0;
+	command[5] = s->filter;
+	memset(command + 6, 0, 4);              /* no duration, no period */
+	return 10;
+}
+
+/*
+ * A command bluetoothd wrote: true when it is taken here, COMMAND (*COMMAND_LENGTH) ours for the controller; false: it
+ * goes on as before. One at a time: bluetoothd waits for its answer.
+ */
+static inline bool
+bt_scan_command(struct bt_scan *s, const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *command, unsigned *command_length)
+{
+	uint16_t op = bt_opcode(c, n);
+
+	*command_length = 0;
+	if (op == 0x0c03) {                     /* HCI_Reset: no scan */
+		s->on = false;
+		s->stage = BT_SCAN_IDLE;
+		s->held_length = s->host_length = 0;
+		return false;
+	}
+	if (s->stage != BT_SCAN_IDLE) {
+		return false;
+	}
+	if (op == 0xfe29 && n >= 5) {
+		unsigned length = bt_answer_here(c, n, quirks, s->held, sizeof(s->held));
+
+		if (length == 0) {
+			return false;
+		}
+		s->held_length = length;
+		s->on = c[4] != 0;
+		if (s->on) {
+			s->ons++;
+		} else {
+			s->offs++;
+		}
+		s->stage = BT_SCAN_SWITCH;
+		*command_length = bt_scan_enable(s, s->on, command);
+		return true;
+	}
+	if (op == 0x2041 && s->on && n <= sizeof(s->host)) {
+		memcpy(s->host, c, n);
+		s->host_length = n;
+		s->restarts++;
+		s->stage = BT_SCAN_STOP;
+		*command_length = bt_scan_enable(s, false, command);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * A packet from the controller (P, N bytes, in a buffer of ROOM): the length of what bluetoothd is to get, in P (0:
+ * nothing now); COMMAND (*COMMAND_LENGTH) is the next of ours for the controller, when one is due.
+ */
+static inline unsigned
+bt_scan_event(struct bt_scan *s, uint8_t *p, unsigned n, unsigned room, uint8_t *command, unsigned *command_length)
+{
+	uint16_t op;
+
+	*command_length = 0;
+	if (s->stage == BT_SCAN_IDLE || n < 7 || p[0] != BT_H4_EVENT || p[1] != 0x0e || p[2] < 4) {
+		return n;
+	}
+	op = (uint16_t)(p[4] | p[5] << 8);
+	if (s->stage == BT_SCAN_PARAMS) {
+		if (op != 0x2041 || n > sizeof(s->held)) {
+			return n;
+		}
+		memcpy(s->held, p, n);          /* bluetoothd's answer, once the scan is on again */
+		s->held_length = n;
+		s->stage = BT_SCAN_RESTART;
+		*command_length = bt_scan_enable(s, true, command);
+		return 0;
+	}
+	if (op != 0x2042) {
+		return n;
+	}
+	s->status = p[6];
+	if (p[6] != 0 && p[6] != 0x0c) {       /* (0x0c: on when on, off when off) */
+		s->refused++;
+	}
+	if (s->stage == BT_SCAN_STOP) {
+		memcpy(command, s->host, s->host_length);
+		*command_length = s->host_length;
+		s->host_length = 0;
+		s->stage = BT_SCAN_PARAMS;
+		return 0;
+	}
+	s->stage = BT_SCAN_IDLE;                /* SWITCH, RESTART: bluetoothd's held answer now */
+	if (s->held_length == 0 || s->held_length > room) {
+		return 0;
+	}
+	memcpy(p, s->held, s->held_length);
+	n = s->held_length;
+	s->held_length = 0;
+	return n;
+}
+
+/*
+ * Ours unanswered for too long: what is due all the same. EVENT gets bluetoothd's held answer (its length, 0: none);
+ * COMMAND (*COMMAND_LENGTH) its held 0x2041. Nothing is left waiting.
+ */
+static inline unsigned
+bt_scan_late(struct bt_scan *s, uint8_t *event, unsigned room, uint8_t *command, unsigned *command_length)
+{
+	unsigned n = 0;
+
+	*command_length = 0;
+	if (s->stage == BT_SCAN_STOP) {
+		memcpy(command, s->host, s->host_length);
+		*command_length = s->host_length;
+		s->host_length = 0;
+		s->stage = BT_SCAN_PARAMS;      /* (its answer is bluetoothd's own then) */
+		return 0;
+	}
+	if ((s->stage == BT_SCAN_SWITCH || s->stage == BT_SCAN_RESTART) && s->held_length != 0 && s->held_length <= room) {
+		memcpy(event, s->held, s->held_length);
+		n = s->held_length;
+	}
+	s->held_length = 0;
+	s->stage = BT_SCAN_IDLE;
+	return n;
+}
+
 #endif /* BOARD_BT_HCI_H */

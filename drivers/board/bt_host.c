@@ -17,6 +17,7 @@
  * iOS built on it (frxncyyy/ios-denniz, piece 0721), both Apple Public Source License 2.0, as is this file.
  *
  * bt_quirks=BITS: what is answered or changed (board/bt_hci.h, default BT_Q_DEFAULT).
+ * bt_scan_filter=0|1: the controller's own duplicate filter in an LE scan switched on here (BT_Q_LE_SCAN; default 0, every report).
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -866,6 +867,42 @@ static uint8_t adv_command[4 + 255];
 static uint64_t adv_out_at;
 static unsigned said_le;
 
+/* BT_Q_LE_SCAN (board/bt_hci.h): Apple's scan switch made the standard one; on with awdl=1 */
+static struct bt_scan scan;
+static uint8_t scan_command[4 + 255];
+static uint64_t scan_out_at;
+static unsigned said_scan, scan_reports, scan_apple;
+
+static void
+say_scan(const char *what)
+{
+	if (said_scan++ < 40) {
+		say("bt: LE scan: %s (on %u, off %u, restarted %u, refused %u; last answer %#x; %u reports, %u from Apple devices)\n",
+		    what, scan.ons, scan.offs, scan.restarts, scan.refused, scan.status, scan_reports, scan_apple);
+	}
+}
+
+/* an LE advertising report (legacy 0x02, extended 0x0d): counted, and whether Apple's company number is in it */
+static void
+scan_heard(const uint8_t *p, unsigned n)
+{
+	if (n < 4 || p[0] != BT_H4_EVENT || p[1] != 0x3e || (p[3] != 0x02 && p[3] != 0x0d)) {
+		return;
+	}
+	scan_reports++;
+	for (unsigned i = 4; i + 2 < n; i++) {
+		if (p[i] == 0xff && p[i + 1] == 0x4c && p[i + 2] == 0x00) {
+			if (scan_apple++ == 0) {
+				say("bt: LE scan: THE FIRST APPLE DEVICE HEARD (its type %#x)\n", i + 3 < n ? p[i + 3] : 0);
+			}
+			break;
+		}
+	}
+	if (scan_reports % 2048 == 0) {
+		say_scan("now");
+	}
+}
+
 /* LE advertising and scanning, the first 60 commands and refusals however many came before: what AirDrop needs of them */
 static void
 say_le(const uint8_t *p, unsigned n, const char *how)
@@ -1028,6 +1065,22 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					continue;
 				}
 			}
+			if (quirks & BT_Q_LE_SCAN) {
+				unsigned command_length;
+
+				if (bt_scan_command(&scan, to_controller, (unsigned)n, quirks, scan_command, &command_length)) {
+					say_vendor(to_controller, (unsigned)n);
+					say_scan(bt_opcode(to_controller, (unsigned)n) == 0x2041 ? "new parameters: off, then them, then on" :
+					    scan.on ? "bluetoothd switches it on" : "bluetoothd switches it off");
+					scan_out_at = mach_absolute_time();
+					if (controller->send(scan_command, command_length) == 0) {
+						sent++;
+					} else {
+						controller_lost();
+					}
+					continue;
+				}
+			}
 			say_le(to_controller, (unsigned)n, "to the controller");
 			say_vendor(to_controller, (unsigned)n);
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
@@ -1085,8 +1138,50 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					continue;
 				}
 			}
+			if (quirks & BT_Q_LE_SCAN) {
+				unsigned command_length, stage = scan.stage;
+
+				scan_heard(from_controller, (unsigned)length);
+				length = (int)bt_scan_event(&scan, from_controller, (unsigned)length, sizeof(from_controller), scan_command,
+				    &command_length);
+				if (stage != scan.stage && scan.status != 0 && scan.status != 0x0c) {
+					say_scan("the controller refused ours");
+				}
+				if (command_length != 0) {
+					scan_out_at = mach_absolute_time();
+					if (controller->send(scan_command, command_length) == 0) {
+						sent++;
+					} else {
+						controller_lost();
+					}
+				}
+				if (length == 0) {
+					continue;
+				}
+			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
+			}
+		}
+		/* ours for the scan unanswered for a second: what waits goes on all the same */
+		if (scan.stage != BT_SCAN_IDLE) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - scan_out_at, &ns);
+			if (ns > NSEC_PER_SEC) {
+				unsigned command_length;
+
+				length = (int)bt_scan_late(&scan, answer, sizeof(answer), scan_command, &command_length);
+				say_scan("ours was never answered: what waits goes on all the same");
+				if (command_length != 0) {
+					scan_out_at = mach_absolute_time();
+					if (controller->send(scan_command, command_length) == 0) {
+						sent++;
+					}
+				}
+				if (length > 0) {
+					deliver(answer, (unsigned)length);
+				}
 			}
 		}
 		/* ours unanswered for a second while bluetoothd's command is held: it goes on all the same */
@@ -1149,10 +1244,16 @@ board_bt_start(const struct board_bt_controller *given)
 		uint32_t awdl = 0;
 
 		if (PE_parse_boot_argn("awdl", &awdl, sizeof(awdl)) && awdl != 0) {
-			quirks |= BT_Q_ADV_ADDR;        /* (AirDrop's announcements: board/bt_hci.h) */
+			quirks |= BT_Q_ADV_ADDR | BT_Q_LE_SCAN;  /* (AirDrop's announcements, and hearing other devices: board/bt_hci.h) */
 		}
 	}
 	bt_adv_addr_reset(&adv_addr);
+	{
+		uint32_t filter = 0;
+
+		(void)PE_parse_boot_argn("bt_scan_filter", &filter, sizeof(filter));
+		bt_scan_reset(&scan, filter != 0 ? 1 : 0);
+	}
 	if ((error = nodes_make()) != 0) {
 		return error;
 	}

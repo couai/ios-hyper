@@ -98,6 +98,7 @@ port of iOS built on it, APSL 2.0):
 | `0x10` | LE Read Periodic Advertiser List Size answered: after the one extended-advertising command of the initialisation, a controller may refuse legacy LE scanning. |
 | `0x20` | LE commands a Qualcomm controller refuses answered done, never sent: 0x2007 (Read Advertising Physical Channel Tx Power, 0 dBm: bluetoothd restarts when it fails), 0x2024, 0x2031, 0x2074, 0x207d (the iOS 16.5 port on popsicle). |
 | `0x40` | AirDrop's announcements (on with `awdl=1`, not by default). bluetoothd sets up an advertising set through Apple's vendor commands only, and gives it an address before it exists: a Qualcomm controller then refuses to start it. The address is kept, and the set made here before bluetoothd's first command for it. |
+| `0x80` | Hearing other devices (on with `awdl=1`, not by default). bluetoothd switches its LE scan on and off with Apple's vendor command 0xfe29, never with the standard one, so the controller never scanned and an iPhone never saw the phone in AirDrop. 0xfe29 goes to the controller as LE Set Extended Scan Enable (0x2042); new scan parameters while it is on go between an off and an on. `bt_scan_filter=1` lets the controller drop duplicate reports. |
 
 ## Keyboards and game controllers
 
