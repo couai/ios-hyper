@@ -608,6 +608,10 @@ flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}}}
 # AirPlay/ugl off: with it airplayd stops a "UGL-RCServer" it never got (a null object) and dies at its start (12-20)
 if major >= 27:
     flags['AirPlay'] = {'ugl': {'Enabled': False}}
+# ReplayKit/recordingHEVC off: screen recordings asked HEVC at their first frame, which no encoder here makes (AVFoundation
+# -11834); off, ReplayKit writes H.264, which vtparavirt.c's openh264 encoder makes (12-21; iDroid found the flag)
+if major >= 27:
+    flags['ReplayKit'] = {'recordingHEVC': {'Enabled': False}}
 for domain, features in flags.items():
     with open(f'{sys.argv[1]}/{domain}.plist', 'wb') as f:
         plistlib.dump(features, f)
@@ -648,7 +652,8 @@ echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.co
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
 # (2026-12-01) software H.264/HEVC for VideoToolbox (FFmpeg, components/video/src/videodec.c) where video is decoded
-echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd" >> $T/etc/inject.conf
+# (2026-12-21) + replayd: the H.264 encoder screen recordings are written with (vtparavirt.c, openh264)
+echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd replayd" >> $T/etc/inject.conf
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
 # (2026-12-01) our pages under the App Store's own tab bar (components/store/storepages.m)
