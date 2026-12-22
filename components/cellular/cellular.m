@@ -206,23 +206,91 @@ kernel_mode_set(int bit, BOOL on, const char *why)
 #define DATA_OFF_FILE   @"/var/mobile/Library/Preferences/com.ioshyper.cellular.plist"
 static BOOL data_off_restored;
 
+static int
+kernel_dds(void)
+{
+	int v = 1;
+	size_t n = sizeof(v);
+
+	if (sysctlbyname("kern.hakios.cellular_dds", &v, &n, NULL, 0) != 0 || (v != 1 && v != 2)) {
+		return 1;
+	}
+	return v;
+}
+
+static void
+kernel_dds_set(int slot, const char *why)
+{
+	int was = kernel_dds();
+
+	if (slot != 1 && slot != 2) {
+		return;
+	}
+	if (slot == was) {
+		say("%s: kern.hakios.cellular_dds stays %d", why, was);
+		return;
+	}
+	if (sysctlbyname("kern.hakios.cellular_dds", NULL, NULL, &slot, sizeof(slot)) != 0) {
+		say("%s: kern.hakios.cellular_dds %d -> %d NOT SET (%s)", why, was, slot, strerror(errno));
+	} else {
+		say("%s: kern.hakios.cellular_dds %d -> %d", why, was, slot);
+		notify_post("com.ioshyper.cellular.mode");
+	}
+}
+
+static int
+kernel_voice_sim(void)
+{
+	int v = 1;
+	size_t n = sizeof(v);
+
+	if (sysctlbyname("kern.hakios.cellular_voice_sim", &v, &n, NULL, 0) != 0 || (v != 1 && v != 2)) {
+		return 1;
+	}
+	return v;
+}
+
+static void
+kernel_voice_sim_set(int slot, const char *why)
+{
+	int was = kernel_voice_sim();
+
+	if (slot != 1 && slot != 2) {
+		return;
+	}
+	if (slot == was) {
+		say("%s: kern.hakios.cellular_voice_sim stays %d", why, was);
+		return;
+	}
+	if (sysctlbyname("kern.hakios.cellular_voice_sim", NULL, NULL, &slot, sizeof(slot)) != 0) {
+		say("%s: kern.hakios.cellular_voice_sim %d -> %d NOT SET (%s)", why, was, slot, strerror(errno));
+	} else {
+		say("%s: kern.hakios.cellular_voice_sim %d -> %d", why, was, slot);
+		notify_post("com.ioshyper.cellular.mode");
+	}
+}
+
 static void
 data_off_keep(void)
 {
 	BOOL off = (kernel_mode() & MODE_DATA_OFF) != 0;
+	int slot = kernel_dds();
+	int vslot = kernel_voice_sim();
 	NSDictionary *was;
 
 	if (!data_off_restored) {
 		return;
 	}
 	was = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
-	if (was != nil && [[was objectForKey:@"MobileDataOff"] boolValue] == off) {
+	if (was != nil && [[was objectForKey:@"MobileDataOff"] boolValue] == off &&
+	    [[was objectForKey:@"DataSlot"] intValue] == slot &&
+	    [[was objectForKey:@"VoiceSlot"] intValue] == vslot) {
 		return;
 	}
-	if ([@{ @"MobileDataOff": @(off) } writeToFile:DATA_OFF_FILE atomically:YES]) {
-		say("mobile data %s: kept for the next start", off ? "off" : "on");
+	if ([@{ @"MobileDataOff": @(off), @"DataSlot": @(slot), @"VoiceSlot": @(vslot) } writeToFile:DATA_OFF_FILE atomically:YES]) {
+		say("cellular state kept: mobile data %s, data slot %d, voice slot %d", off ? "off" : "on", slot, vslot);
 	} else {
-		say("mobile data %s: NOT kept (%s could not be written)", off ? "off" : "on", DATA_OFF_FILE.UTF8String);
+		say("cellular state NOT kept (%s could not be written)", DATA_OFF_FILE.UTF8String);
 	}
 }
 
@@ -230,11 +298,19 @@ static void
 data_off_restore(void)
 {
 	NSDictionary *kept = [NSDictionary dictionaryWithContentsOfFile:DATA_OFF_FILE];
+	int saved_slot = [[kept objectForKey:@"DataSlot"] intValue];
+	int saved_vslot = [[kept objectForKey:@"VoiceSlot"] intValue];
 
 	if ([[kept objectForKey:@"MobileDataOff"] boolValue]) {
 		kernel_mode_set(MODE_DATA_OFF, YES, "SpringBoard started: mobile data was off before the restart");
 	} else {
 		say("SpringBoard started: mobile data on (%s)", kept != nil ? "as kept" : "nothing kept yet");
+	}
+	if (saved_slot == 2) {
+		kernel_dds_set(2, "SpringBoard started: restored saved data slot 2");
+	}
+	if (saved_vslot == 2) {
+		kernel_voice_sim_set(2, "SpringBoard started: restored saved voice slot 2");
 	}
 	data_off_restored = YES;
 }
@@ -379,20 +455,38 @@ from_about(void *ra)
 
 static void hook_about_page(void);
 
-/* the phone's second, empty SIM line (slot 2), as a dual-SIM iPhone with one SIM has it: no SIM in it */
+static BOOL
+sim2_active(void)
+{
+	int reg2 = 0;
+	size_t k = sizeof(reg2);
+
+	return sysctlbyname("kern.hakios.cellular2_registered", &reg2, &k, NULL, 0) == 0 && reg2 != 0;
+}
+
+/* the phone's second SIM line (slot 2): active when DSDS secondary SIM is registered, else empty */
 static id
 second_context(void)
 {
 	static id ctx;
 	Class cls = objc_getClass("CTXPCServiceSubscriptionContext");
+	BOOL active = sim2_active();
 
 	if (ctx == nil && cls != Nil && [cls respondsToSelector:@selector(contextWithSlot:)]) {
 		ctx = [((id (*)(id, SEL, long))objc_msgSend)(cls, @selector(contextWithSlot:), 2) retain];
+		if ([ctx respondsToSelector:@selector(setLabelID:)]) {
+			@try { [ctx setValue:@"hakios-sim-2" forKey:@"labelID"]; } @catch (NSException *e) {}
+		}
+		if ([ctx respondsToSelector:@selector(setLabel:)]) {
+			@try { [ctx setValue:@"副号" forKey:@"label"]; } @catch (NSException *e) {}
+		}
+	}
+	if (ctx != nil) {
 		if ([ctx respondsToSelector:@selector(setIsSimPresent:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, @selector(setIsSimPresent:), NO);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, @selector(setIsSimPresent:), active);
 		}
 		if ([ctx respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, @selector(setIsSimGood:), NO);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, @selector(setIsSimGood:), active);
 		}
 	}
 	return ctx;
@@ -445,11 +539,218 @@ describe(id o)
 	return [[o description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
 }
 
+static NSString *
+sim_slot_display_name(int slot)
+{
+	char op[64] = "";
+	size_t n = sizeof(op) - 1;
+	const char *key = (slot == 2) ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator";
+
+	if (sysctlbyname(key, op, &n, NULL, 0) == 0 && op[0] != 0) {
+		NSString *opStr = [NSString stringWithUTF8String:op];
+		if (opStr.length > 0) {
+			return [NSString stringWithFormat:@"卡 %d · %@", slot, opStr];
+		}
+	}
+	return (slot == 2) ? @"卡 2 · 副号" : @"卡 1 · 主号";
+}
+
+static UIViewController *
+hakios_top_vc(void)
+{
+	UIWindow *win = nil;
+	UIApplication *app = [UIApplication sharedApplication];
+
+	if ([app respondsToSelector:@selector(connectedScenes)]) {
+		for (id scene in [app connectedScenes]) {
+			if ([scene respondsToSelector:@selector(windows)]) {
+				for (UIWindow *w in [scene windows]) {
+					if (!w.hidden && w.rootViewController != nil) {
+						if (w.isKeyWindow || win == nil) win = w;
+					}
+				}
+			}
+		}
+	}
+	if (win == nil) {
+		win = [app keyWindow];
+	}
+	UIViewController *vc = win.rootViewController;
+	while (vc.presentedViewController != nil) {
+		vc = vc.presentedViewController;
+	}
+	return vc;
+}
+
+static void cellular_mode_changed(void);
+
+@interface HakiosDDSSwitcher : NSObject
++ (instancetype)shared;
+- (id)currentDataSimValue:(id)specifier;
+- (id)currentVoiceSimValue:(id)specifier;
+- (void)openDataSimPickerFromSpecifier:(id)specifier;
+- (void)openVoiceSimPickerFromSpecifier:(id)specifier;
+- (void)handleCCLongPress:(UILongPressGestureRecognizer *)gr;
+@end
+
+@implementation HakiosDDSSwitcher
++ (instancetype)shared
+{
+	static HakiosDDSSwitcher *inst;
+	if (inst == nil) inst = [[self alloc] init];
+	return inst;
+}
+
+- (id)currentDataSimValue:(id)specifier
+{
+	(void)specifier;
+	if (!data_switch_on()) return @"已关闭";
+	return sim_slot_display_name(kernel_dds());
+}
+
+- (id)currentVoiceSimValue:(id)specifier
+{
+	(void)specifier;
+	return sim_slot_display_name(kernel_voice_sim());
+}
+
+- (void)presentVoicePickerWithHost:(id)host specifier:(id)spec
+{
+	UIViewController *presenter = [host isKindOfClass:[UIViewController class]] ? (UIViewController *)host : hakios_top_vc();
+	if (presenter == nil) {
+		say("Voice SIM picker: no presenter view controller");
+		return;
+	}
+	int curV = kernel_voice_sim();
+	NSString *msg = [NSString stringWithFormat:@"当前拨号卡：%@", sim_slot_display_name(curV)];
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"默认语音号码"
+	                                                               message:msg
+	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+	void (^pickVoice)(int) = ^(int slot) {
+		kernel_voice_sim_set(slot, "Settings: Voice SIM picker");
+		if (host != nil && spec != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), spec);
+		}
+	};
+	NSString *v1 = [NSString stringWithFormat:@"%@%@", sim_slot_display_name(1), (curV == 1) ? @"  ✓" : @""];
+	NSString *v2 = [NSString stringWithFormat:@"%@%@", sim_slot_display_name(2), (curV == 2) ? @"  ✓" : @""];
+	[sheet addAction:[UIAlertAction actionWithTitle:v1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		(void)a; pickVoice(1);
+	}]];
+	[sheet addAction:[UIAlertAction actionWithTitle:v2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		(void)a; pickVoice(2);
+	}]];
+	[sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	if (sheet.popoverPresentationController != nil && presenter.view != nil) {
+		sheet.popoverPresentationController.sourceView = presenter.view;
+		sheet.popoverPresentationController.sourceRect = CGRectMake(presenter.view.bounds.size.width / 2.0,
+		    presenter.view.bounds.size.height / 2.0, 1, 1);
+	}
+	[presenter presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentPickerWithHost:(id)host specifier:(id)spec fromCC:(BOOL)fromCC
+{
+	UIViewController *presenter = [host isKindOfClass:[UIViewController class]] ? (UIViewController *)host : hakios_top_vc();
+	if (presenter == nil) {
+		say("DDS picker: no presenter view controller");
+		return;
+	}
+	int cur = kernel_dds();
+	int curV = kernel_voice_sim();
+	BOOL on = data_switch_on();
+	NSString *msg;
+	if (fromCC) {
+		msg = [NSString stringWithFormat:@"当前数据卡：%@\n当前拨号卡：%@",
+		    on ? sim_slot_display_name(cur) : @"已关闭", sim_slot_display_name(curV)];
+	} else {
+		msg = on ? [NSString stringWithFormat:@"当前数据卡：%@", sim_slot_display_name(cur)] : @"蜂窝数据当前已关闭";
+	}
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:(fromCC ? @"双卡数据与拨号" : @"切换蜂窝数据卡")
+	                                                               message:msg
+	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+	void (^pickSlot)(int) = ^(int slot) {
+		if (!data_switch_on()) {
+			data_switch_set(YES, fromCC ? "Control Center: enable data on slot switch" : "Settings: enable data on slot switch");
+		}
+		kernel_dds_set(slot, fromCC ? "Control Center: DDS picker" : "Settings: DDS picker");
+		if (host != nil && spec != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), spec);
+		}
+		if (fromCC) {
+			cellular_mode_changed();
+		}
+	};
+	NSString *t1 = [NSString stringWithFormat:@"%@%@%@", fromCC ? @"数据：" : @"", sim_slot_display_name(1), (on && cur == 1) ? @"  ✓" : @""];
+	NSString *t2 = [NSString stringWithFormat:@"%@%@%@", fromCC ? @"数据：" : @"", sim_slot_display_name(2), (on && cur == 2) ? @"  ✓" : @""];
+	[sheet addAction:[UIAlertAction actionWithTitle:t1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		(void)a; pickSlot(1);
+	}]];
+	[sheet addAction:[UIAlertAction actionWithTitle:t2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		(void)a; pickSlot(2);
+	}]];
+	if (fromCC) {
+		NSString *v1 = [NSString stringWithFormat:@"拨号：%@%@", sim_slot_display_name(1), (curV == 1) ? @"  ✓" : @""];
+		NSString *v2 = [NSString stringWithFormat:@"拨号：%@%@", sim_slot_display_name(2), (curV == 2) ? @"  ✓" : @""];
+		[sheet addAction:[UIAlertAction actionWithTitle:v1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+			(void)a;
+			kernel_voice_sim_set(1, "Control Center: Voice SIM picker");
+			cellular_mode_changed();
+		}]];
+		[sheet addAction:[UIAlertAction actionWithTitle:v2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+			(void)a;
+			kernel_voice_sim_set(2, "Control Center: Voice SIM picker");
+			cellular_mode_changed();
+		}]];
+		NSString *toggleTitle = on ? @"关闭蜂窝数据" : @"开启蜂窝数据";
+		[sheet addAction:[UIAlertAction actionWithTitle:toggleTitle
+		                                          style:on ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
+		                                        handler:^(UIAlertAction *a) {
+			(void)a;
+			data_switch_set(!on, "Control Center: DDS picker toggle");
+			cellular_mode_changed();
+		}]];
+	}
+	[sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	if (sheet.popoverPresentationController != nil && presenter.view != nil) {
+		sheet.popoverPresentationController.sourceView = presenter.view;
+		sheet.popoverPresentationController.sourceRect = CGRectMake(presenter.view.bounds.size.width / 2.0,
+		    presenter.view.bounds.size.height / 2.0, 1, 1);
+	}
+	[presenter presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)openDataSimPickerFromSpecifier:(id)specifier
+{
+	id host = [specifier respondsToSelector:sel_registerName("propertyForKey:")] ?
+	    ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"), @"hakiosHost") : nil;
+	[self presentPickerWithHost:host specifier:specifier fromCC:NO];
+}
+
+- (void)openVoiceSimPickerFromSpecifier:(id)specifier
+{
+	id host = [specifier respondsToSelector:sel_registerName("propertyForKey:")] ?
+	    ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"), @"hakiosHost") : nil;
+	[self presentVoicePickerWithHost:host specifier:specifier];
+}
+
+- (void)handleCCLongPress:(UILongPressGestureRecognizer *)gr
+{
+	if (gr.state != UIGestureRecognizerStateBegan) return;
+	if (!sim2_active()) return;
+	say("Control Center: long-press DDS switcher triggered");
+	[self presentPickerWithHost:nil specifier:nil fromCC:YES];
+}
+@end
+
 static BOOL
 w_bool(id self, SEL _cmd)
 {
 	struct watch *w = find_watch(self, _cmd);
 	BOOL r = w ? ((BOOL (*)(id, SEL))w->orig)(self, _cmd) : NO;
+	if (w != NULL && strcmp(w->sel, "isDualSimCapable") == 0 && sim2_active()) {
+		r = YES;
+	}
 	if (w && should_say(w, r ? 1 : 0)) say("-[%s %s] -> %s (call %d)", w->cls, w->sel, r ? "YES" : "NO", w->calls);
 	return r;
 }
@@ -463,15 +764,109 @@ w_obj(id self, SEL _cmd)
 		NSString *d = describe(r);
 		if (should_say(w, d.hash)) say("-[%s %s] -> %.300s (call %d)", w->cls, w->sel, d.UTF8String, w->calls);
 	}
-	/* the About page also sees the empty second line */
+	/* expose second SIM line to Settings > Cellular whenever SIM2 is registered (and to About always) */
 	if (w != NULL && [r isKindOfClass:[NSArray class]] && [(NSArray *)r count] == 1 && strcmp(w->sel, "subscriptionContexts") == 0 &&
-	    from_about(__builtin_return_address(0)) && second_context() != nil) {
+	    (sim2_active() || from_about(__builtin_return_address(0))) && second_context() != nil) {
 		static int said;
 
-		hook_about_page();      /* the About page's class is loaded by now: its hook goes in before its SIM count */
-
-		if (said++ < 2) say("About: the empty second SIM line added to the About page's list");
+		if (from_about(__builtin_return_address(0))) {
+			hook_about_page();      /* the About page's class is loaded by now: its hook goes in before its SIM count */
+		}
+		if (said++ < 2) say("DSDS: second SIM line added to subscriptionContexts (sim2_active=%d)", sim2_active());
 		r = [(NSArray *)r arrayByAddingObject:second_context()];
+	}
+	/* In Settings > Cellular, add guaranteed "蜂窝数据卡" & "默认语音号码" selector rows right under MOBILE_DATA_SETTINGS when SIM2 is registered */
+	if (w != NULL && strcmp(w->cls, "PSUICellularController") == 0 && strcmp(w->sel, "specifiers") == 0 &&
+	    sim2_active() && [r isKindOfClass:[NSArray class]]) {
+		BOOL has_dds = NO, has_voice = NO;
+		NSUInteger insertIdx = NSNotFound;
+		NSArray *arr = (NSArray *)r;
+		for (NSUInteger i = 0; i < arr.count; i++) {
+			id s = arr[i];
+			id ident = [s respondsToSelector:@selector(identifier)] ? [s performSelector:@selector(identifier)] : nil;
+			if ([ident isEqual:@"HAKIOS_DDS_PICKER"]) has_dds = YES;
+			if ([ident isEqual:@"HAKIOS_VOICE_PICKER"]) has_voice = YES;
+			if ([ident isEqual:@"MOBILE_DATA_SETTINGS"]) {
+				insertIdx = i + 1;
+			}
+		}
+		Class psSpec = objc_getClass("PSSpecifier");
+		SEL mk = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
+		if ((!has_dds || !has_voice) && psSpec != Nil && [psSpec respondsToSelector:mk]) {
+			if (insertIdx == NSNotFound || insertIdx > arr.count) {
+				insertIdx = arr.count > 2 ? 2 : arr.count;
+			}
+			NSMutableArray *toAdd = [NSMutableArray array];
+			if (!has_dds) {
+				id spec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
+				    psSpec, mk, @"蜂窝数据卡", [HakiosDDSSwitcher shared], NULL,
+				    @selector(currentDataSimValue:), Nil, 2 /* PSLinkListCell */, Nil);
+				if (spec != nil) {
+					if ([spec respondsToSelector:sel_registerName("setIdentifier:")]) {
+						((void (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("setIdentifier:"), @"HAKIOS_DDS_PICKER");
+					}
+					if ([spec respondsToSelector:sel_registerName("setButtonAction:")]) {
+						((void (*)(id, SEL, SEL))objc_msgSend)(spec, sel_registerName("setButtonAction:"),
+						    @selector(openDataSimPickerFromSpecifier:));
+					}
+					if ([spec respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(spec, sel_registerName("setProperty:forKey:"), self, @"hakiosHost");
+						((void (*)(id, SEL, id, id))objc_msgSend)(spec, sel_registerName("setProperty:forKey:"), @YES, @"enabled");
+					}
+					[toAdd addObject:spec];
+				}
+			}
+			if (!has_voice) {
+				id vspec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
+				    psSpec, mk, @"默认语音号码", [HakiosDDSSwitcher shared], NULL,
+				    @selector(currentVoiceSimValue:), Nil, 2 /* PSLinkListCell */, Nil);
+				if (vspec != nil) {
+					if ([vspec respondsToSelector:sel_registerName("setIdentifier:")]) {
+						((void (*)(id, SEL, id))objc_msgSend)(vspec, sel_registerName("setIdentifier:"), @"HAKIOS_VOICE_PICKER");
+					}
+					if ([vspec respondsToSelector:sel_registerName("setButtonAction:")]) {
+						((void (*)(id, SEL, SEL))objc_msgSend)(vspec, sel_registerName("setButtonAction:"),
+						    @selector(openVoiceSimPickerFromSpecifier:));
+					}
+					if ([vspec respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(vspec, sel_registerName("setProperty:forKey:"), self, @"hakiosHost");
+						((void (*)(id, SEL, id, id))objc_msgSend)(vspec, sel_registerName("setProperty:forKey:"), @YES, @"enabled");
+					}
+					[toAdd addObject:vspec];
+				}
+			}
+			if (toAdd.count > 0) {
+				static int dds_ins_said;
+				if ([r isKindOfClass:[NSMutableArray class]]) {
+					NSUInteger pos = insertIdx;
+					for (id sp in toAdd) {
+						[(NSMutableArray *)r insertObject:sp atIndex:pos++];
+					}
+					if (dds_ins_said++ < 3) {
+						say("Settings: inserted %lu SIM picker row(s) in-place at index %lu (count=%lu)",
+						    (unsigned long)toAdd.count, (unsigned long)insertIdx, (unsigned long)[(NSMutableArray *)r count]);
+					}
+				} else {
+					NSMutableArray *mut = [NSMutableArray arrayWithArray:arr];
+					NSUInteger pos = insertIdx;
+					for (id sp in toAdd) {
+						[mut insertObject:sp atIndex:pos++];
+					}
+					Ivar iv = class_getInstanceVariable([self class], "_specifiers");
+					if (iv != NULL) {
+						id prev = object_getIvar(self, iv);
+						[mut retain];
+						object_setIvar(self, iv, mut);
+						[prev release];
+					}
+					r = mut;
+					if (dds_ins_said++ < 3) {
+						say("Settings: inserted %lu SIM picker row(s) via _specifiers ivar at index %lu (count=%lu)",
+						    (unsigned long)toAdd.count, (unsigned long)insertIdx, (unsigned long)mut.count);
+					}
+				}
+			}
+		}
 	}
 	return r;
 }
@@ -618,10 +1013,11 @@ make_active_contexts(void)
 	id info = ((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid, @"hakios-sim-1", 1);
 	if (info == nil) return;
 	if ([info respondsToSelector:@selector(setLabelID:)]) kvc_try(info, @"labelID", @"hakios-sim-1");
-	if ([info respondsToSelector:@selector(setLabel:)]) kvc_try(info, @"label", @"Primary");
+	if ([info respondsToSelector:@selector(setLabel:)]) kvc_try(info, @"label", @"主号");
+	NSMutableArray *subs = [NSMutableArray arrayWithObject:info];
 	the_active = [[cx alloc] init];
-	set_typed(the_active, "_subscriptions", @"subscriptions", @[ info ]);
-	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", @[ info ]);
+	set_typed(the_active, "_subscriptions", @"subscriptions", subs);
+	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", subs);
 	set_typed(the_active, "_voicePreferred", @"voicePreferred", uuid);
 	set_typed(the_active, "_dataPreferred", @"dataPreferred", uuid);
 	say("active contexts: %.300s", [[the_active description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);
@@ -651,11 +1047,12 @@ make_subscription(void)
 	if ([the_context respondsToSelector:@selector(setLabelID:)]) kvc_try(the_context, @"labelID", @"hakios-sim-1");
 	if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) kvc_try(the_context, @"userDataPreferred", @YES);
 	if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) kvc_try(the_context, @"userDefaultVoice", @YES);
-	if ([the_context respondsToSelector:@selector(setLabel:)]) kvc_try(the_context, @"label", @"Primary");
+	if ([the_context respondsToSelector:@selector(setLabel:)]) kvc_try(the_context, @"label", @"主号");
+	NSMutableArray *all_ctx = [NSMutableArray arrayWithObject:the_context];
 	the_info = [[info_cls alloc] init];
-	kvc_try(the_info, @"subscriptions", @[ the_context ]);
-	kvc_try(the_info, @"subscriptionsInUse", @[ the_context ]);
-	kvc_try(the_info, @"subscriptionsValid", @[ the_context ]);
+	kvc_try(the_info, @"subscriptions", all_ctx);
+	kvc_try(the_info, @"subscriptionsInUse", all_ctx);
+	kvc_try(the_info, @"subscriptionsValid", all_ctx);
 	say("subscription: %.300s", [[the_info description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);
 	make_active_contexts();
 }
@@ -826,6 +1223,8 @@ make_equipment_response(void)
 	return placed ? resp : nil;
 }
 
+static BOOL is_slot2_ctx(id context);
+
 @interface HakiosFakeCommCenter : NSProxy {
 @public
 	id real;
@@ -869,22 +1268,136 @@ answer_with(NSInvocation *inv, id value, BOOL sync)
 	return YES;
 }
 
+static BOOL the_dual_built;
+static int the_dds_built = -1;
+static int the_voice_built = -1;
+
+static void
+refresh_subscription_state(void)
+{
+	BOOL dual = sim2_active();
+	int dds = (dual && kernel_dds() == 2) ? 2 : 1;
+	int vsim = (dual && kernel_voice_sim() == 2) ? 2 : 1;
+
+	if (the_context == nil) return;
+	if (the_dual_built == dual && the_dds_built == dds && the_voice_built == vsim && the_info != nil && the_active != nil) {
+		return;
+	}
+	if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
+		kvc_try(the_context, @"userDataPreferred", @(dds == 1));
+	}
+	if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) {
+		kvc_try(the_context, @"userDefaultVoice", @(vsim == 1));
+	}
+	id ctx2 = dual ? second_context() : nil;
+	if (ctx2 != nil && [ctx2 respondsToSelector:@selector(setUserDataPreferred:)]) {
+		kvc_try(ctx2, @"userDataPreferred", @(dds == 2));
+	}
+	if (ctx2 != nil && [ctx2 respondsToSelector:@selector(setUserDefaultVoice:)]) {
+		kvc_try(ctx2, @"userDefaultVoice", @(vsim == 2));
+	}
+	the_dual_built = dual;
+	the_dds_built = dds;
+	the_voice_built = vsim;
+	NSMutableArray *all_ctx = [NSMutableArray arrayWithObject:the_context];
+	if (ctx2 != nil) [all_ctx addObject:ctx2];
+	if (the_info != nil) {
+		kvc_try(the_info, @"subscriptions", all_ctx);
+		kvc_try(the_info, @"subscriptionsInUse", all_ctx);
+		kvc_try(the_info, @"subscriptionsValid", all_ctx);
+	}
+	Class cx = objc_getClass("CTXPCContexts"), ci = objc_getClass("CTXPCContextInfo");
+	SEL init3 = sel_registerName("initWithUUID:andAccountID:andSlot:");
+	if (cx != Nil && ci != Nil && [ci instancesRespondToSelector:init3]) {
+		id uuid1 = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+		id uuid2 = (ctx2 != nil && [ctx2 respondsToSelector:@selector(uuid)]) ? [ctx2 performSelector:@selector(uuid)] : nil;
+		if ([uuid1 isKindOfClass:[NSUUID class]]) {
+			id info1 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid1, @"hakios-sim-1", 1) autorelease];
+			if (info1 != nil) {
+				if ([info1 respondsToSelector:@selector(setLabelID:)]) kvc_try(info1, @"labelID", @"hakios-sim-1");
+				if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", @"主号");
+				NSMutableArray *subs = [NSMutableArray arrayWithObject:info1];
+				if ([uuid2 isKindOfClass:[NSUUID class]]) {
+					id info2 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid2, @"hakios-sim-2", 2) autorelease];
+					if (info2 != nil) {
+						if ([info2 respondsToSelector:@selector(setLabelID:)]) kvc_try(info2, @"labelID", @"hakios-sim-2");
+						if ([info2 respondsToSelector:@selector(setLabel:)]) kvc_try(info2, @"label", @"副号");
+						[subs addObject:info2];
+					}
+				}
+				id next_active = [[cx alloc] init];
+				set_typed(next_active, "_subscriptions", @"subscriptions", subs);
+				set_typed(next_active, "_existingUserSubscriptions", @"existingUserSubscriptions", subs);
+				set_typed(next_active, "_voicePreferred", @"voicePreferred", (vsim == 2 && [uuid2 isKindOfClass:[NSUUID class]]) ? uuid2 : uuid1);
+				set_typed(next_active, "_dataPreferred", @"dataPreferred", (dds == 2 && [uuid2 isKindOfClass:[NSUUID class]]) ? uuid2 : uuid1);
+				[the_active release];
+				the_active = next_active;
+			}
+		}
+	}
+}
+
+static BOOL
+answer_error_only(NSInvocation *inv, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(nil);
+	} else {
+		void (^later)(id) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(nil);
+			[later release];
+		});
+	}
+	return YES;
+}
+
 - (void)forwardInvocation:(NSInvocation *)inv
 {
 	const char *name = sel_getName(inv.selector);
 	BOOL answered = NO;
 
 	make_subscription();
+	refresh_subscription_state();
 	if (strcmp(name, "getSubscriptionInfo:") == 0) {
 		answered = answer_with(inv, the_info, sync);
 	} else if (strcmp(name, "getCurrentDataSubscriptionContext:") == 0 ||
 	    strcmp(name, "getPreferredDataSubscriptionContext:") == 0) {
-		answered = answer_with(inv, the_context, sync);
+		id dds_ctx = (sim2_active() && kernel_dds() == 2 && second_context() != nil) ? second_context() : the_context;
+		answered = answer_with(inv, dds_ctx, sync);
 	} else if (strcmp(name, "getActiveContexts:") == 0) {
 		answered = the_active != nil && answer_with(inv, the_active, sync);
 	} else if (strcmp(name, "getSIMStatus:completion:") == 0) {
-		/* CoreTelephony's kCTSIMSupportSIMStatusReady is this very string */
-		answered = answer_with(inv, @"kCTSIMSupportSIMStatusReady", sync);
+		__unsafe_unretained id ctx = nil;
+		if (inv.methodSignature.numberOfArguments > 2) [inv getArgument:&ctx atIndex:2];
+		NSString *st = (ctx != nil && is_slot2_ctx(ctx) && !sim2_active()) ?
+		    @"kCTSIMSupportSIMStatusNotInserted" : @"kCTSIMSupportSIMStatusReady";
+		answered = answer_with(inv, st, sync);
+	} else if (strstr(name, "setActiveUserDataSelection:") != NULL ||
+	    strstr(name, "setPreferredDataSubscriptionContext:") != NULL ||
+	    strstr(name, "setDataPreferred:") != NULL) {
+		__unsafe_unretained id ctx = nil;
+		if (inv.methodSignature.numberOfArguments > 2) [inv getArgument:&ctx atIndex:2];
+		if (ctx == nil) {
+			data_switch_set(NO, name);
+		} else {
+			int slot = is_slot2_ctx(ctx) ? 2 : 1;
+			if (!data_switch_on()) data_switch_set(YES, name);
+			kernel_dds_set(slot, name);
+		}
+		refresh_subscription_state();
+		answered = answer_error_only(inv, sync);
 	} else if (strcmp(name, "getActivationPolicyState:") == 0) {
 		answered = answer_with(inv, make_policy_state(), sync);
 	} else if (strcmp(name, "sendRequest:completionHandler:") == 0 && inv.methodSignature.numberOfArguments > 2) {
@@ -1448,16 +1961,34 @@ my_spec_set(id self, SEL _cmd, id value, id specifier)
  * CoreTelephonyClient's operator-name questions (which go to CommCenter, absent here) are answered with it; with no name
  * yet (not registered), the original asks as before.
  */
+static BOOL
+is_slot2_ctx(id context)
+{
+	if (context == nil) return NO;
+	if (context == second_context()) return YES;
+	if ([context respondsToSelector:@selector(slotID)]) {
+		return ((long (*)(id, SEL))objc_msgSend)(context, @selector(slotID)) == 2;
+	}
+	return NO;
+}
+
 static NSString *
-modem_operator(void)
+modem_operator_for(id context)
 {
 	char name[64] = "";
 	size_t n = sizeof(name) - 1;
+	const char *key = is_slot2_ctx(context) ? "kern.hakios.cellular2_operator" : "kern.hakios.cellular_operator";
 
-	if (sysctlbyname("kern.hakios.cellular_operator", name, &n, NULL, 0) != 0 || name[0] == 0) {
+	if (sysctlbyname(key, name, &n, NULL, 0) != 0 || name[0] == 0) {
 		return nil;
 	}
 	return [NSString stringWithUTF8String:name];
+}
+
+static NSString *
+modem_operator(void)
+{
+	return modem_operator_for(nil);
 }
 
 static void (*orig_copy_operator)(id, SEL, id, id);
@@ -1469,10 +2000,10 @@ static id (*orig_get_localized_operator)(id, SEL, id, id *);
 static void
 answer_operator(SEL _cmd, void (*orig)(id, SEL, id, id), id self, id context, void (^completion)(id, id))
 {
-	NSString *name = modem_operator();
+	NSString *name = modem_operator_for(context);
 	static int said_op;
 
-	if (said_op++ < 6) {
+	if (said_op++ < 8) {
 		say("%s -> %s", sel_getName(_cmd), name ? name.UTF8String : "(none: CommCenter asked)");
 	}
 	if (name == nil || completion == nil) {
@@ -1493,7 +2024,7 @@ static void my_copy_abbreviated_operator(id self, SEL _cmd, id c, id done) { ans
 static id
 my_get_operator(id self, SEL _cmd, id c, id *error)
 {
-	NSString *name = modem_operator();
+	NSString *name = modem_operator_for(c);
 
 	say("%s -> %s", sel_getName(_cmd), name ? name.UTF8String : "(none: CommCenter asked)");
 	if (name == nil) return orig_get_operator(self, _cmd, c, error);
@@ -1643,10 +2174,14 @@ my_sim_status(id self, SEL _cmd, id context)
 	static int said;
 	id r;
 
-	if (context != nil && context == second_context()) {
-		NSString **not_in = (NSString **)dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
-
-		r = not_in != NULL ? *not_in : @"kCTSIMSupportSIMStatusNotInserted";
+	if (context != nil && is_slot2_ctx(context)) {
+		if (sim2_active()) {
+			NSString **ready = (NSString **)dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusReady");
+			r = ready != NULL ? *ready : @"kCTSIMSupportSIMStatusReady";
+		} else {
+			NSString **not_in = (NSString **)dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
+			r = not_in != NULL ? *not_in : @"kCTSIMSupportSIMStatusNotInserted";
+		}
 		if (said++ < 4) say("About: SIM status of the second line: %s", [r UTF8String]);
 		return r;
 	}
@@ -1771,6 +2306,31 @@ hook_operator_name(Class cls)
 	    (IMP *)&orig_get_localized_operator);
 }
 
+static void (*orig_list_did_select)(id, SEL, id, id);
+static void
+my_list_did_select(id self, SEL _cmd, id tableView, id indexPath)
+{
+	if (sim2_active() && indexPath != nil && [self respondsToSelector:sel_registerName("specifierAtIndexPath:")]) {
+		id spec = ((id (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("specifierAtIndexPath:"), indexPath);
+		id ident = [spec respondsToSelector:@selector(identifier)] ? [spec performSelector:@selector(identifier)] : nil;
+		if ([ident isEqual:@"HAKIOS_DDS_PICKER"] || [ident isEqual:@"HAKIOS_VOICE_PICKER"]) {
+			if ([tableView respondsToSelector:sel_registerName("deselectRowAtIndexPath:animated:")]) {
+				((void (*)(id, SEL, id, BOOL))objc_msgSend)(tableView,
+				    sel_registerName("deselectRowAtIndexPath:animated:"), indexPath, YES);
+			}
+			if ([ident isEqual:@"HAKIOS_VOICE_PICKER"]) {
+				[[HakiosDDSSwitcher shared] openVoiceSimPickerFromSpecifier:spec];
+			} else {
+				[[HakiosDDSSwitcher shared] openDataSimPickerFromSpecifier:spec];
+			}
+			return;
+		}
+	}
+	if (orig_list_did_select != NULL) {
+		orig_list_did_select(self, _cmd, tableView, indexPath);
+	}
+}
+
 static void
 try_hooks(void)
 {
@@ -1822,6 +2382,8 @@ try_hooks(void)
 		done_pref = YES;
 		hook_one(cls, "setPreferenceValue:specifier:", "v32@0:8@16@24", (IMP)my_set_pref, (IMP *)&orig_set_pref);
 		hook_one(cls, "readPreferenceValue:", "@24@0:8@16", (IMP)my_read_pref, (IMP *)&orig_read_pref);
+		hook_one(cls, "tableView:didSelectRowAtIndexPath:", "v32@0:8@16@24", (IMP)my_list_did_select,
+		    (IMP *)&orig_list_did_select);
 		hook_one(objc_getClass("PSSpecifier"), "performSetterWithValue:", "v24@0:8@16", (IMP)my_perform_setter,
 		    (IMP *)&orig_perform_setter);
 		hook_one(objc_getClass("PSSpecifier"), "performGetter", "@16@0:8", (IMP)my_perform_getter, (IMP *)&orig_perform_getter);
@@ -1905,6 +2467,20 @@ cc27_show_state(id self)
  * while 2.2 replaced Apple's update. Now Apple's update runs (with _isEnabled answered YES), then both views are set too.
  */
 static void
+cc27_attach_dds_gesture(id view)
+{
+	static char kGestureKey;
+
+	if (![view isKindOfClass:[UIView class]]) return;
+	if (objc_getAssociatedObject(view, &kGestureKey) != nil) return;
+	UILongPressGestureRecognizer *lp = [[[UILongPressGestureRecognizer alloc]
+	    initWithTarget:[HakiosDDSSwitcher shared] action:@selector(handleCCLongPress:)] autorelease];
+	lp.minimumPressDuration = 0.45;
+	[(UIView *)view addGestureRecognizer:lp];
+	objc_setAssociatedObject(view, &kGestureKey, lp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void
 cc27_set_view(id view, BOOL up)
 {
 	if (view == nil) {
@@ -1916,6 +2492,7 @@ cc27_set_view(id view, BOOL up)
 	if ([view respondsToSelector:sel_registerName("setSelected:")]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setSelected:"), up);
 	}
+	cc27_attach_dds_gesture(view);
 }
 
 static void
@@ -2160,19 +2737,46 @@ statusbar_republish(void)
 		}
 	}
 	NSString *name = registered && op[0] != 0 ? [NSString stringWithUTF8String:op] : nil;
-	id entry = my_cell_entry(entry_cls, cell_entry_sel, type, name, nil, nil, NO, NO, NO, NO, NO, registered ? 5 : 3, NO,
+	int reg2 = 0, bars2 = 0, radio2 = 0, dbm2 = 0;
+	char op2[128] = "";
+	k = sizeof(int); sysctlbyname("kern.hakios.cellular2_registered", &reg2, &k, NULL, 0);
+	if (reg2) {
+		k = sizeof(int); sysctlbyname("kern.hakios.cellular2_bars", &bars2, &k, NULL, 0);
+		k = sizeof(int); sysctlbyname("kern.hakios.cellular2_radio", &radio2, &k, NULL, 0);
+		k = sizeof(int); sysctlbyname("kern.hakios.cellular2_dbm", &dbm2, &k, NULL, 0);
+		size_t n2 = sizeof(op2) - 1; sysctlbyname("kern.hakios.cellular2_operator", op2, &n2, NULL, 0);
+		bars2 = bars2 < 0 ? 0 : bars2 > 4 ? 4 : bars2;
+	}
+	int dds = kernel_dds();
+	long long shown_type1 = (reg2 && dds == 2) ? 0 : type;
+	id entry = my_cell_entry(entry_cls, cell_entry_sel, shown_type1, name, nil, reg2 ? @"1" : nil, NO, NO, NO, NO, NO, registered ? 5 : 3, NO,
 	    (long long)dbm, (long long)bars, NO);
 	if (entry == nil) {
 		return;
 	}
+	id entry2 = nil;
+	if (reg2) {
+		long long type2 = radio2 == 12 ? 10 : radio2 == 8 ? 6 : radio2 == 5 ? 4 : radio2 == 4 ? 3 : 6;
+		long long shown_type2 = (dds == 2) ? type2 : 0;
+		NSString *name2 = op2[0] != 0 ? [NSString stringWithUTF8String:op2] : nil;
+		entry2 = my_cell_entry(entry_cls, cell_entry_sel, shown_type2, name2, nil, @"2", NO, NO, NO, NO, NO, 5, NO,
+		    (long long)dbm2, (long long)bars2, NO);
+	}
+	Class data_cls = objc_getClass("STStatusBarData");
+	BOOL has_sec = data_cls != Nil && class_respondsToSelector(data_cls, sel_registerName("secondaryCellularEntry"));
 	[entry retain];
+	if (entry2 != nil) [entry2 retain];
 	id update = [[^(id data) {
 		SEL set = sel_registerName("setEntry:forKey:");
 
 		if (data != nil && [data respondsToSelector:set]) {
 			((void (*)(id, SEL, id, id))objc_msgSend)(data, set, entry, @"cellularEntry");
+			if (entry2 != nil && has_sec) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(data, set, entry2, @"secondaryCellularEntry");
+			}
 		}
 		[entry release];
+		if (entry2 != nil) [entry2 release];
 	} copy] autorelease];
 	((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), update);
 	say("status bar: cellular entry published again (network type %s)", data_switch_on() ? "shown" : "hidden");
