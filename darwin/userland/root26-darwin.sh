@@ -130,6 +130,23 @@ cp "$OBJ/locsim" "$T/bin/locsim"
 cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 cp "$OBJ/bluetool" "$T/bin/bluetool"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
+[ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
+[ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
+cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 2
+tries=0
+while [ $tries -lt 5 ]; do
+	echo "[anisetted] starting (try $tries)" > /dev/console 2>/dev/null || true
+	/hakios/bin/redwood_anisetted >> /var/anisetted.log 2>&1
+	rc=$?
+	echo "[anisetted] exited rc=$rc" > /dev/console 2>/dev/null || true
+	tries=$((tries + 1))
+	sleep 5
+done
+ANISH
+chmod 755 "$T/bin/anisetted-keepalive.sh"
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"
@@ -175,7 +192,7 @@ python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for
 # system ships (the template's go in a circle until the time zone daemon has run), in this machine's zone
 cp "$IOS/var.skel" "$T/etc/var.skel"
 zone=$(timedatectl show -p Timezone --value 2> /dev/null || readlink /etc/localtime 2> /dev/null | sed 's#.*/zoneinfo/##' || true)
-zone=${zone:-UTC}
+zone=${zone:-Asia/Shanghai}
 sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
 	-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" "$T/etc/var.skel"
 # ... and our files there (US/var): those under mobile/ are the user mobile's. The setup assistant is marked
@@ -200,6 +217,9 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # user mobile and cannot make a directory in /private/var/db, so the cache went to /private/var/tmp, which launchd's
 # dirs_cleaner empties at every boot: 380 pipelines, 9 s of compiling on the window server's path, at every boot
 printf 'd\t700\t501\t501\t/private/var/db/m2v\n' >> "$T/etc/var.skel"
+mkdir -p "$T/var/hakios_sapd"
+printf 'http://127.0.0.1:6969\n' > "$T/var/hakios_sapd/anisette_url.txt"
+printf 'd\t755\t0\t0\t/private/var/hakios_sapd\nd\t700\t0\t0\t/private/var/hakios_sapd/adi\nF\t644\t0\t0\t/private/var/hakios_sapd/anisette_url.txt\t/private/var/hakios_sapd/anisette_url.txt\nd\t755\t501\t501\t/private/var/hakios\nd\t755\t501\t501\t/private/var/hakios/fairplay\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
 cat > "$T/etc/inject.conf" <<'CONF'
@@ -215,7 +235,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
 /hakios/lib/libhakios-statusbar.dylib @apps
-/hakios/lib/libhakios-tweaks.dylib Sileo @apps /containers/Bundle/Application/ /var/jb/Applications/ /jb-rw/procursus/Applications/
+/hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -295,6 +315,11 @@ fi
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+# (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
+[ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
+if [ "${BUNDLE_IPATOOL:-1}" != 0 ] && [ -f "$OBJ/system-extra/usr/local/bin/ipatool" ]; then
+	install -m 0755 "$OBJ/system-extra/usr/local/bin/ipatool" "$T/bin/ipatool"
+fi
 
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
 S=$IOS/jobsrc
@@ -458,8 +483,10 @@ PY
 # (popsicle, 2026-11-25) Four that end by themselves at every start and are asked for again and again (16 starts each in
 # 12 minutes, boot-b8-1602.log): fileindexerd ("Failed to init after preparing dependencies", ENODEV), SafariBookmarksSyncAgent
 # (a nil path), safetyalertsd (a nil object), cryptexd (a trap; a job of other boot modes). What they serve never worked here.
+# (2026-12-18) findmydeviced SIGABRT-loops 25-30x/10min without Apple FindMy hardware lock; disable with findmybeaconingd to save CPU/heat and avoid abnormal FindMy server pings.
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices \
-    com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd; do
+    com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd \
+    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
@@ -645,9 +672,9 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
-# Settings > General > iPhone Storage: what its daemon asks APFS for, answered from the file system (src:
-# components/storage/storage_sizes.c)
-echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
+# Settings > General > iPhone Storage: disabled locally (2026-12-22) because spaceattributiond's full
+# fts_open walk of 120k+ nodes in /private/var starves ramfs's global rm_lock and causes 10s+ I/O stalls.
+# echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
@@ -672,21 +699,21 @@ echo "/hakios/lib/libhakios-wifid.dylib wifid" >> $T/etc/inject.conf
 # between two launches of the App Store -- a change to it then costs a rebuild of one dylib and a kill, not
 # a new image and a new boot (the difference is about eight minutes a question).
 STOREFRONT=${STOREFRONT-1}   # (ios-hyper: on by default)
-# STORE_COUNTRY: the App Store storefront number of your Apple ID's country (143441 United States; Apple lists them)
-STORE_COUNTRY=${STORE_COUNTRY:-143441}
+# STORE_COUNTRY: China Mainland Simplified Chinese storefront (143465-19,29; -19 is zh-Hans, -2 is en-GB)
+STORE_COUNTRY=${STORE_COUNTRY:-143465-19,29}
 # (ios-hyper) the storefront as the App Store sends it: the country's number, then its language and the device kind
 # ("-1,29": English, iPhone), as the developer's phone has it; a full value (with a "-") is taken as it is
 case $STORE_COUNTRY in *-*) ;; *) STORE_COUNTRY=$STORE_COUNTRY-1,29;; esac
-STORE_CONF=${STORE_CONF-"HAKIOS_MAKE_TYPES=1;HAKIOS_FAKE_MEDIA_TOKEN=1;HAKIOS_NO_APPSSO=1;HAKIOS_FIX_ICONS=1;HAKIOS_UNLOCKED=1;HAKIOS_STOREFRONT=$STORE_COUNTRY;HAKIOS_TODAY_URL=1;HAKIOS_BAG_LOG=1;HAKIOS_DUMP_CATALOG=1;HAKIOS_FORCE_REACHABLE=1;HAKIOS_RESIDENT_INVALID=1;HAKIOS_JS_PROBE=1;HAKIOS_KILL_JETPACKD=1;HAKIOS_FAKE_FLAG_SYNC=1;HAKIOS_NO_LOADURL_METRICS=1;HAKIOS_NO_FAIRPLAYD=1;HAKIOS_HEIC_TO_JPEG=1;HAKIOS_REAL_GET=1;HAKIOS_NET_TIMES=0"}
+STORE_CONF=${STORE_CONF-"HAKIOS_MAKE_TYPES=1;HAKIOS_FAKE_MEDIA_TOKEN=1;HAKIOS_NO_APPSSO=1;HAKIOS_FIX_ICONS=1;HAKIOS_UNLOCKED=1;HAKIOS_STOREFRONT=$STORE_COUNTRY;HAKIOS_TODAY_URL=1;HAKIOS_FORCE_REACHABLE=1;HAKIOS_KILL_JETPACKD=1;HAKIOS_FAKE_FLAG_SYNC=1;HAKIOS_NO_LOADURL_METRICS=1;HAKIOS_NO_FAIRPLAYD=1;HAKIOS_HEIC_TO_JPEG=1;HAKIOS_REAL_GET=1;HAKIOS_NET_TIMES=0"}
 if [ -n "${STOREFRONT:-}" ]; then
 	if [ -n "${STORE_FROM_VAR:-}" ]; then
 		mkdir -p $T/var/hakios
 		cp "$OBJ/libhakios-store.dylib" $T/var/hakios/libhakios-store.dylib
 		printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
 		printf 'f\t644\t0\t0\t/private/var/hakios/libhakios-store.dylib\t/var/hakios/libhakios-store.dylib\n' >> $T/etc/var.skel
-		echo "/var/hakios/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd jetpackassetd itunesstored storekitd}" >> $T/etc/inject.conf
+		echo "/var/hakios/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore jetpackassetd itunesstored storekitd}" >> $T/etc/inject.conf
 	else
-		echo "/hakios/lib/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd jetpackassetd itunesstored storekitd}" >> $T/etc/inject.conf
+		echo "/hakios/lib/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore jetpackassetd itunesstored storekitd}" >> $T/etc/inject.conf
 	fi
 	# (popsicle 2026-11-27) STORE_MESCAL=0: not the signer that posts to upstream's host 192.168.1.18:8099 and waits for it
 	[ "${STORE_MESCAL:-1}" = 0 ] || echo "/hakios/lib/libhakios-mescal.dylib AppStore appstored itunesstored storekitd amsaccountsd weatherd com.apple.weatherkit.authservice Weather WeatherWidget" >> $T/etc/inject.conf
@@ -708,9 +735,10 @@ if [ -n "${SIGNIN:-}" ]; then
 fi
 # (ios-hyper) the lines the phone's image got after the first generation
 cat >> "$T/etc/inject.conf" <<'CONF'
-/hakios/lib/libhakios-appleaccount.dylib appleaccountd
+# (icloud port from nx789j) real Apple ID / iCloud / GSA / CloudKit / standalone APNs + mobileactivationd hooks
+/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd
 /hakios/lib/libhakios-accountpane.dylib Preferences
-/hakios/lib/libhakios-oslog.dylib jetpackassetd wifid
+/hakios/lib/libhakios-oslog.dylib wifid
 /hakios/lib/libhakios-storeget.dylib AppStore
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
@@ -872,9 +900,15 @@ chmod 755 "$T/bin/gallery-tiles-reset.sh"
 #chmod 755 "$T/bin/app-dyld-probe.sh"
 #{ echo "/var/jb/bin/sh /hakios/bin/app-dyld-probe.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (11-26) the IPAs a system image carries (mkimage26.py SEED_IPAS=DIR: /hakios-seed) into Files' Downloads, once each
-# (components/installer/seed-ipas.sh; does nothing without /hakios-seed)
+# (components/installer/seed-ipas.sh; also seeds /hakios/share/feather-repos/*.txt into On My iPhone)
 cp "$RN/../components/installer/seed-ipas.sh" "$T/bin/seed-ipas.sh"
 chmod 755 "$T/bin/seed-ipas.sh"
+if [ -d "$RN/../components/installer/feather-repos" ]; then
+	mkdir -p "$T/share/feather-repos"
+	for f in "$RN/../components/installer/feather-repos"/*.txt; do
+		[ -f "$f" ] && install -m 0644 "$f" "$T/share/feather-repos/"
+	done
+fi
 { echo "/var/jb/bin/sh /hakios/bin/seed-ipas.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) SENSORS_PACK=FILE: the sensor hub's files from YOUR phone (components/sensors/mkpack.py; tools/ios-hyper/phone/
 # pull-sensors.sh takes them off HyperOS). Rotation, auto-brightness, raise to wake and proximity need it (boot-arg ssc=3).
@@ -890,7 +924,103 @@ if [ -n "${MUSIC_CAR:-}" ]; then
 	mkdir -p "$T/share/music-27.2"; install -m 0644 "$MUSIC_CAR" "$T/share/music-27.2/Assets.car"
 fi
 # (ios-hyper) sapd, the App Store's signer on the system image (/usr/local/sapd), started first
-{ echo "/usr/local/sapd >> /var/sapd.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# (2026-12-21) One-time App Store tool cache reset so user can cleanly re-sign-in with enrollment.snapshot (does NOT touch iCloud)
+cat > "$T/bin/store-reset-once.sh" <<'SRST'
+#!/var/jb/bin/sh
+MARK=/private/var/hakios/store-reset-v1.done
+[ -f "$MARK" ] && exit 0
+mkdir -p /private/var/hakios
+rm -rf /private/var/root/.ipatool /private/var/mobile/.ipatool /private/var/hakios/unfairplay /private/var/tmp/hakios-store
+rm -f /private/var/mobile/Library/Preferences/com.apple.AppStore.plist
+: > "$MARK"
+echo "hakios: store-reset-once: cleared old ipatool/unfairplay/AppStore cache" > /dev/console 2>/dev/null || true
+SRST
+chmod 755 "$T/bin/store-reset-once.sh"
+# (2026-12-22) One-time Settings Apple ID / iCloud account reset v3 with automatic backup (does NOT touch App Store ipatool, unfairplay model, enrollment.snapshot, apns_identity.p12, or installed apps)
+cat > "$T/bin/icloud-reset-once.sh" <<'ICRST'
+#!/var/jb/bin/sh
+MARK=/private/var/hakios/icloud-reset-v3.done
+[ -f "$MARK" ] && exit 0
+mkdir -p /private/var/hakios/accounts-backup-v3
+cp -f /private/var/mobile/Library/Accounts/Accounts*.sqlite* /private/var/hakios/accounts-backup-v3/ 2>/dev/null || true
+cp -f /private/var/mobile/Library/Preferences/MobileMeAccounts.plist /private/var/hakios/accounts-backup-v3/ 2>/dev/null || true
+kill_procs() {
+	for proc in accountsd appleaccountd akd ind familycircled cloudd icloudwebd cdpd cfprefsd; do
+		/bin/ps -A -o pid=,comm= 2>/dev/null | while read -r pid comm; do
+			case "$comm" in
+				*"/$proc"|"$proc") kill -9 "$pid" 2>/dev/null || true ;;
+			esac
+		done
+	done
+}
+kill_procs
+rm -f /private/var/mobile/Library/Accounts/Accounts*.sqlite* \
+      /private/var/mobile/Library/Preferences/MobileMeAccounts.plist \
+      /private/var/mobile/Library/Preferences/com.apple.accountsd.plist \
+      /private/var/mobile/Library/Preferences/com.apple.Accounts*.plist \
+      /private/var/mobile/Library/Preferences/com.apple.accounts*.plist \
+      /private/var/mobile/Library/Preferences/com.apple.appleaccountd.plist \
+      /private/var/mobile/Library/Preferences/com.apple.akd.plist \
+      /private/var/mobile/Library/Preferences/com.apple.ind.plist \
+      /private/var/mobile/Library/Preferences/com.apple.icloud.quota.plist \
+      /private/var/mobile/Library/Preferences/com.apple.familycircled.plist \
+      /private/var/mobile/Library/Preferences/com.apple.icloud.fmfd.plist
+rm -rf /private/var/mobile/Library/Caches/com.apple.appleaccountd \
+       /private/var/mobile/Library/Caches/com.apple.akd \
+       /private/var/mobile/Library/Caches/com.apple.ind \
+       /private/var/mobile/Library/Caches/com.apple.familycircled \
+       /private/var/mobile/Library/Caches/com.apple.icloud.fmfd \
+       /private/var/mobile/Library/Caches/com.apple.CloudKit \
+       /private/var/mobile/Library/Caches/com.apple.accountsd \
+       /private/var/mobile/Library/Caches/com.apple.Preferences
+kill_procs
+: > "$MARK"
+echo "hakios: icloud-reset-v3: backed up and thoroughly cleared residual Apple ID/iCloud databases, plists and caches" > /dev/console 2>/dev/null || true
+ICRST
+chmod 755 "$T/bin/icloud-reset-once.sh"
+# (2026-12-22) Clean up temporary LAN NAC signer bridge config once initial login is done,
+# unless explicitly re-armed via NAC_BRIDGE_ENDPOINT + NAC_BRIDGE_NONCE at build time.
+if [ -n "${NAC_BRIDGE_ENDPOINT:-}" ] && [ -n "${NAC_BRIDGE_NONCE:-}" ]; then
+	mkdir -p "$T/share"
+	printf 'endpoint=%s\nnonce=%s\ndiag=1\n' "$NAC_BRIDGE_ENDPOINT" "$NAC_BRIDGE_NONCE" > "$T/share/nac_signer.conf.seed"
+	chmod 0644 "$T/share/nac_signer.conf.seed"
+fi
+cat > "$T/bin/nac-bridge-init.sh" <<'NACSH'
+#!/var/jb/bin/sh
+CONF=/private/var/hakios_sapd/nac_signer.conf
+SEED=/hakios/share/nac_signer.conf.seed
+if [ -f "$SEED" ]; then
+	mkdir -p /private/var/hakios_sapd
+	cp -f "$SEED" "$CONF"
+	chown 0:0 "$CONF" 2>/dev/null || true
+	chmod 0644 "$CONF" 2>/dev/null || true
+	echo "hakios: nac-bridge-init: armed temporary LAN NAC bridge for initial iCloud login" > /dev/console 2>/dev/null || true
+elif [ -f "$CONF" ]; then
+	rm -f "$CONF"
+	echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+fi
+NACSH
+chmod 755 "$T/bin/nac-bridge-init.sh"
+cat > "$T/bin/store-lang-cache-reset-once.sh" <<'SLRST'
+#!/var/jb/bin/sh
+MARK=/private/var/hakios/store-lang-cache-v2.done
+[ -f "$MARK" ] && exit 0
+mkdir -p /private/var/hakios
+rm -rf /private/var/mobile/Library/Caches/com.apple.AppStore \
+       /private/var/mobile/Library/Caches/com.apple.appstored \
+       /private/var/mobile/Library/Caches/com.apple.jetpackassetd \
+       /private/var/mobile/Library/Caches/com.apple.amsaccountsd \
+       /private/var/mobile/Library/Caches/com.apple.AppleMediaServices \
+       /private/var/mobile/Library/Caches/JetPackResourceBundles
+for d in /private/var/mobile/Containers/Data/Application/*/Library/Caches/com.apple.AppStore \
+         /private/var/mobile/Containers/Data/Application/*/Library/Caches/JetPackResourceBundles; do
+	[ -d "$d" ] && rm -rf "$d"
+done
+: > "$MARK"
+echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
+SLRST
+chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
+{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/icloud-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then
