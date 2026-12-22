@@ -735,8 +735,6 @@ if [ -n "${SIGNIN:-}" ]; then
 fi
 # (ios-hyper) the lines the phone's image got after the first generation
 cat >> "$T/etc/inject.conf" <<'CONF'
-# (icloud port from nx789j) real Apple ID / iCloud / GSA / CloudKit / standalone APNs + mobileactivationd hooks
-/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd
 /hakios/lib/libhakios-accountpane.dylib Preferences
 /hakios/lib/libhakios-oslog.dylib wifid
 /hakios/lib/libhakios-storeget.dylib AppStore
@@ -747,6 +745,14 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF
+# (icloud port from nx789j) real Apple ID / iCloud / GSA / CloudKit / standalone APNs + mobileactivationd hooks, when the
+# build has libhakios-icloud.dylib (it is not built from this repository); without it, the Apple account library as before
+if [ -f "$OBJ/libhakios-icloud.dylib" ] || [ -f "$T/lib/libhakios-icloud.dylib" ]; then
+	[ -f "$T/lib/libhakios-icloud.dylib" ] || cp "$OBJ/libhakios-icloud.dylib" "$T/lib/libhakios-icloud.dylib"
+	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
+else
+	echo "/hakios/lib/libhakios-appleaccount.dylib appleaccountd" >> $T/etc/inject.conf
+fi
 # (libhakios-oslog in wifid: without its own log wifid dropped the network after 60 s, 12-08; libstdc++.6: the old GNU
 # C++ names PUBG Mobile binds, components/compat/stdcxx)
 # The kernel matches executable names, not the build template's @apps token.
@@ -936,48 +942,6 @@ rm -f /private/var/mobile/Library/Preferences/com.apple.AppStore.plist
 echo "hakios: store-reset-once: cleared old ipatool/unfairplay/AppStore cache" > /dev/console 2>/dev/null || true
 SRST
 chmod 755 "$T/bin/store-reset-once.sh"
-# (2026-12-22) One-time Settings Apple ID / iCloud account reset v3 with automatic backup (does NOT touch App Store ipatool, unfairplay model, enrollment.snapshot, apns_identity.p12, or installed apps)
-cat > "$T/bin/icloud-reset-once.sh" <<'ICRST'
-#!/var/jb/bin/sh
-MARK=/private/var/hakios/icloud-reset-v3.done
-[ -f "$MARK" ] && exit 0
-mkdir -p /private/var/hakios/accounts-backup-v3
-cp -f /private/var/mobile/Library/Accounts/Accounts*.sqlite* /private/var/hakios/accounts-backup-v3/ 2>/dev/null || true
-cp -f /private/var/mobile/Library/Preferences/MobileMeAccounts.plist /private/var/hakios/accounts-backup-v3/ 2>/dev/null || true
-kill_procs() {
-	for proc in accountsd appleaccountd akd ind familycircled cloudd icloudwebd cdpd cfprefsd; do
-		/bin/ps -A -o pid=,comm= 2>/dev/null | while read -r pid comm; do
-			case "$comm" in
-				*"/$proc"|"$proc") kill -9 "$pid" 2>/dev/null || true ;;
-			esac
-		done
-	done
-}
-kill_procs
-rm -f /private/var/mobile/Library/Accounts/Accounts*.sqlite* \
-      /private/var/mobile/Library/Preferences/MobileMeAccounts.plist \
-      /private/var/mobile/Library/Preferences/com.apple.accountsd.plist \
-      /private/var/mobile/Library/Preferences/com.apple.Accounts*.plist \
-      /private/var/mobile/Library/Preferences/com.apple.accounts*.plist \
-      /private/var/mobile/Library/Preferences/com.apple.appleaccountd.plist \
-      /private/var/mobile/Library/Preferences/com.apple.akd.plist \
-      /private/var/mobile/Library/Preferences/com.apple.ind.plist \
-      /private/var/mobile/Library/Preferences/com.apple.icloud.quota.plist \
-      /private/var/mobile/Library/Preferences/com.apple.familycircled.plist \
-      /private/var/mobile/Library/Preferences/com.apple.icloud.fmfd.plist
-rm -rf /private/var/mobile/Library/Caches/com.apple.appleaccountd \
-       /private/var/mobile/Library/Caches/com.apple.akd \
-       /private/var/mobile/Library/Caches/com.apple.ind \
-       /private/var/mobile/Library/Caches/com.apple.familycircled \
-       /private/var/mobile/Library/Caches/com.apple.icloud.fmfd \
-       /private/var/mobile/Library/Caches/com.apple.CloudKit \
-       /private/var/mobile/Library/Caches/com.apple.accountsd \
-       /private/var/mobile/Library/Caches/com.apple.Preferences
-kill_procs
-: > "$MARK"
-echo "hakios: icloud-reset-v3: backed up and thoroughly cleared residual Apple ID/iCloud databases, plists and caches" > /dev/console 2>/dev/null || true
-ICRST
-chmod 755 "$T/bin/icloud-reset-once.sh"
 # (2026-12-22) Clean up temporary LAN NAC signer bridge config once initial login is done,
 # unless explicitly re-armed via NAC_BRIDGE_ENDPOINT + NAC_BRIDGE_NONCE at build time.
 if [ -n "${NAC_BRIDGE_ENDPOINT:-}" ] && [ -n "${NAC_BRIDGE_NONCE:-}" ]; then
@@ -1020,7 +984,7 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/icloud-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then
