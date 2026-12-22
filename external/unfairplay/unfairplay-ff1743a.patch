@@ -515,3 +515,33 @@ index 77a0a03..16c7341 100644
  		return err
  	}
  	if err := temporary.Close(); err != nil {
+diff --git a/pkg/fairplay/syncfile.go b/pkg/fairplay/syncfile.go
+new file mode 100644
+index 0000000..d561abd
+--- /dev/null
++++ b/pkg/fairplay/syncfile.go
+@@ -0,0 +1,9 @@
++package fairplay
++
++import "os"
++
++// syncFile flushes an open file's contents to stable storage before it is
++// renamed into place, so an interrupted decrypt cannot publish a torn file.
++func syncFile(f *os.File) error {
++	return f.Sync()
++}
+diff --git a/pkg/setup/syncfile.go b/pkg/setup/syncfile.go
+new file mode 100644
+index 0000000..aa4569e
+--- /dev/null
++++ b/pkg/setup/syncfile.go
+@@ -0,0 +1,9 @@
++package setup
++
++import "os"
++
++// syncFile flushes an open file's contents to stable storage before it is
++// renamed into place, so an interrupted write cannot publish a torn file.
++func syncFile(f *os.File) error {
++	return f.Sync()
++}
