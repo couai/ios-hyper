@@ -328,6 +328,23 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     if (u32(p + 24) || u32(p + 64) != w->radio.pdev || bytes < 24) return;
     const unsigned char *frame = p + off + 4;
     unsigned fc = u16(frame);
+    if (w->vdev_started && !w->vdev_stop_sent) {
+        unsigned sub = fc & 0xfc;
+        if (sub != 0x80 && sub != 0x50 &&
+            (!memcmp(frame + 4, w->mac, 6) || !memcmp(frame + 10, w->vdev_bssid, 6) ||
+             !memcmp(frame + 16, w->vdev_bssid, 6))) {
+            static unsigned vdev_mgmt_logged;
+            if (vdev_mgmt_logged < 16) {
+                unsigned flags = (frequency == w->vdev_frequency ? 1u : 0u) |
+                    (!memcmp(frame + 4, w->mac, 6) ? 2u : 0u) |
+                    (!memcmp(frame + 10, w->vdev_bssid, 6) ? 4u : 0u) |
+                    (!memcmp(frame + 16, w->vdev_bssid, 6) ? 8u : 0u);
+                vdev_mgmt_logged++;
+                report(w, "WMI vdev RX mgmt fc/bytes", fc, bytes);
+                report(w, "WMI vdev RX mgmt freq/match", frequency, flags);
+            }
+        }
+    }
     if (fc & 0x030f) return;
     if (w->vdev_started && !w->vdev_stop_sent && frequency == w->vdev_frequency &&
         !memcmp(frame + 16, w->vdev_bssid, 6) && !memcmp(frame + 10, w->vdev_bssid, 6) &&
@@ -359,7 +376,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     if ((fc & 3) || ((fc & 0xfc) != 0x80 && (fc & 0xfc) != 0x50) ||
         (frame[16] & 1) || !memcmp(frame + 16, "\0\0\0\0\0\0", 6)) return;
     const unsigned char *ssid = NULL;
-    unsigned ssid_bytes = 0, dtim_period = 0;
+    unsigned ssid_bytes = 0, dtim_period = 0, ds_channel = 0;
     for (size_t pos = 36; pos < bytes;) {
         if (bytes - pos < 2 || frame[pos + 1] > bytes - pos - 2) return;
         unsigned size = frame[pos + 1];
@@ -367,10 +384,17 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
             if (ssid || size > 32) return;
             ssid = frame + pos + 2; ssid_bytes = size;
         }
+        if (frame[pos] == 3 && size == 1) ds_channel = frame[pos + 2];
         if (frame[pos] == 5 && size >= 4) dtim_period = frame[pos + 3];
         pos += 2 + size;
     }
     if (!ssid) return;
+    /* Reject 2.4 GHz off-channel bleed-through beacons whose DS Parameter Set IE
+     * declares a different channel than the scan receive frequency. */
+    if (frequency < 2500 && ds_channel >= 1 && ds_channel <= 14) {
+        unsigned ds_freq = ds_channel == 14 ? 2484 : 2407 + ds_channel * 5;
+        if (ds_freq != frequency) return;
+    }
     if (w->scan_target_bytes && (ssid_bytes != w->scan_target_bytes ||
         memcmp(ssid, w->scan_target_ssid, ssid_bytes) ||
         (w->scan_target_bssid_valid && memcmp(frame + 16, w->scan_target_bssid, 6)))) return;
@@ -389,6 +413,9 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
             i = weakest;
         } else w->bss_count++;
         memset(&w->bss[i], 0, sizeof(w->bss[i]));
+    } else if (w->bss[i].frequency != frequency && rssi <= w->bss[i].rssi) {
+        /* Never let a weaker off-channel duplicate overwrite a stronger entry. */
+        return;
     }
     PeachWmiBss *b = &w->bss[i];
     b->seen_us = w->htc->ops.now_us(w->htc->ops.context);
@@ -532,6 +559,13 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
             bad(w); return;
         }
         w->mgmt_status = u32(p + 8); w->mgmt_done = 1; w->mgmt_in_flight = 0;
+        {
+            static unsigned mgmt_tx_logged;
+            if (mgmt_tx_logged < 24) {
+                mgmt_tx_logged++;
+                report(w, "WMI mgmt tx id/status", w->mgmt_id, w->mgmt_status);
+            }
+        }
         break;
     case 0x601a: /* WMI_PEER_CREATE_CONF_EVENTID */
         if (tag == TAG_PEER_CONFIRM && len >= 16 && u32(p + 4) >= 1 && u32(p + 4) < VDEVS) {    /* (HakiOS) AirDrop's */
@@ -1258,6 +1292,8 @@ int peach_wmi_vdev_start(PeachWmi *w, unsigned bss_index, unsigned pmf)
     for (unsigned i = 0; i < 3; i++, p += 4) tlv(p, TAG_ARRAY, 0);
     w->vdev_frequency = b->frequency; w->vdev_reg_generation = r->generation;
     memcpy(w->vdev_bssid, b->bssid, 6); w->mgmt_head = w->mgmt_count = 0;
+    report(w, "WMI vdev start freq/mode", c->frequency, mode);
+    report(w, "WMI vdev start power/flags", c->power | (c->antenna << 8), c->flags);
     WTRY(w, send_command(w, 0x5003, (size_t)(p - w->command))); w->vdev_start_sent = 1;
     WTRY(w, wait_flag(w, &w->vdev_started));
     if (!r->valid || r->generation != w->vdev_reg_generation) return bad(w);

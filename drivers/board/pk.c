@@ -2955,7 +2955,7 @@ sta_power(bool on)
 static int
 sta_scan(const struct hakios_sta_scan *what)
 {
-	uint32_t min_s = pk_arg("nw_pk_scan_s", 30);
+	uint32_t min_s = pk_arg("nw_pk_scan_s", 10);
 	PeachNetRequest r;
 	int err;
 

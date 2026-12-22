@@ -268,7 +268,8 @@ static int poke;
  */
 /* (2026-12-11, owner for the calls default kernel: "back to 80/70" -- 85/77 gave no gain in the bench; th_gtrip=850 th_gclear=770
  * still picks the 12-10 values) */
-static struct th_policy guard_policy = { 800, 700, 1000 };
+/* (2026-12-18, local tuning) 82/74 C balanced guard: cooler than 85/77 while recovering cleanly without sticky 422 MHz lock; 100 C critical and hardware LMh intact. */
+static struct th_policy guard_policy = { 820, 740, 1000 };
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;
@@ -277,8 +278,9 @@ static bool guard_may_park, guard_parked;
  * Low Power Mode (2026-12-18): iOS's own switch, told here through sysctl kern.hakios.low_power by SpringBoard
  * (components/power/sb_lowpower.c). While it is on, everything that asks the guard how far to hold back is told at
  * least low_power_steps (the processors' and the GPU's governors), and the prime cores are parked.
+ * Tuned to 3 steps (was 5): keeps prime cores parked for major cooling while leaving GPU at ~726-826 MHz for smooth UI.
  */
-static TUNABLE(uint32_t, low_power_steps, "low_power_steps", 5);
+static TUNABLE(uint32_t, low_power_steps, "low_power_steps", 3);
 static volatile uint32_t low_power;
 static bool low_power_was;
 

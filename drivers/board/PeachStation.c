@@ -145,9 +145,9 @@ static void header(PeachStation *s, unsigned subtype)
     memcpy(s->frame + 16, s->bssid, 6);
     p16(s->frame + 22, (s->sequence++ & 4095) << 4);
 }
-static int response(PeachStation *s, unsigned subtype, size_t minimum)
+static int response_timeout(PeachStation *s, unsigned subtype, size_t minimum, uint64_t timeout_us)
 {
-    uint64_t end = now(s) + 1000000;
+    uint64_t end = now(s) + timeout_us;
     for (;;) {
         int err = peach_wmi_mgmt_rx(s->wmi, &s->received);
         if (!err) {
@@ -169,15 +169,19 @@ static int response(PeachStation *s, unsigned subtype, size_t minimum)
         sleep_ms(s);
     }
 }
+static int response(PeachStation *s, unsigned subtype, size_t minimum)
+{
+    return response_timeout(s, subtype, minimum, 1000000);
+}
 static int authenticate(PeachStation *s)
 {
-    for (unsigned attempt = 0; attempt < 3; attempt++) {
+    for (unsigned attempt = 0; attempt < 8; attempt++) {
         header(s, 0xb0); p16(s->frame + 26, 1); /* open-system alg 0, transaction 1 */
-        int err = peach_wmi_mgmt_tx(s->wmi, s->frame, 30);
-        if (err && err != PeachMhiDeviceError) return err;
-        /* An AP response can arrive even when the host misses TX ACK. */
-        err = response(s, 0xb0, 30);
-        if (err == PeachMhiTimeout && attempt < 2) continue;
+        int tx_err = peach_wmi_mgmt_tx(s->wmi, s->frame, 30);
+        if (tx_err && tx_err != PeachMhiDeviceError) return tx_err;
+        /* An AP response can arrive even when the host misses TX ACK, but retry faster after NO_ACK. */
+        int err = response_timeout(s, 0xb0, 30, tx_err ? 150000 : 400000);
+        if (err == PeachMhiTimeout && attempt < 7) continue;
         if (err) return err;
         const unsigned char *p = s->received.frame;
         if (u16(p + 24) || u16(p + 26) != 2) return PeachCeProtocol;
