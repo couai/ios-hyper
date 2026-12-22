@@ -919,7 +919,12 @@ static int run_capture_in(NSArray<NSString *> *args, NSData *input, NSString **o
 	}
 	int st = 0;
 	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-	if (output) *output = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:nil] ?: @"";
+	if (output) {
+		/* (12-13) not only valid UTF-8: one stray byte made the whole answer "" -> "unknown error" */
+		NSData *d = [NSData dataWithContentsOfFile:out] ?: [NSData data];
+		*output = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?:
+		    [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding] ?: @"";
+	}
 	unlink(out.fileSystemRepresentation);
 	return wait_status(st);
 }
@@ -1023,7 +1028,24 @@ static int login(void)
 		printf("need2fa\n");
 		return 0;
 	}
-	printf("error %s\n", asks_code ? "Apple did not accept that code" : reason_of(o).UTF8String);
+	/* (12-13, "Couldn't Sign In: unknown error" = ipatool said nothing) what it said, for the next look: never the password
+	   (replaced above), only root can read it */
+	NSString *trace = [NSString stringWithFormat:@"ipatool auth login: status %d\n%@\n", r, o ?: @""];
+	[trace writeToFile:@"/var/hakios/ipatool-login.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	chmod("/var/hakios/ipatool-login.txt", 0600);
+	NSString *words = [o stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+	NSString *why;
+	if (asks_code) {
+		why = @"Apple did not accept that code";
+	} else if (words.length == 0 && r > 128) {
+		why = [NSString stringWithFormat:@"ipatool was stopped by the system (signal %d) before it said anything", r - 128];
+	} else if (words.length == 0) {
+		why = [NSString stringWithFormat:@"ipatool ended (status %d) without saying why", r];
+	} else {
+		why = [NSString stringWithFormat:@"%@ (ipatool status %d)", reason_of(o), r];
+	}
+	say("sign-in failed: %s", why.UTF8String);
+	printf("error %s\n", why.UTF8String);
 	return 1;
 }
 
