@@ -112,6 +112,8 @@ tags yet, so the current work is one section.
 - The App Store's progress ring moves during the whole download
 - Apps installed through Sileo, such as Filza, get their Home Screen icon
 - Shorter App Store installs: the package is no longer written twice
+- Two SIMs: each SIM has its own connection for calls (SIM 2's calls still fail on some starts)
+- A 4G/5G switch in Settings > Cellular
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
