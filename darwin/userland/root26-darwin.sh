@@ -226,7 +226,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-island.dylib SpringBoard
-/hakios/lib/libhakios-cellular.dylib SpringBoard Preferences
+/hakios/lib/libhakios-cellular.dylib SpringBoard Preferences MobilePhone
 /hakios/lib/libhakios-volume.dylib SpringBoard
 /hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-homescreen.dylib SpringBoard
@@ -743,7 +743,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF
@@ -995,6 +995,14 @@ if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then
 	install -m 0600 "$ENROLLMENT_SNAPSHOT" "$T/var/hakios/enrollment.snapshot"
 	printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
 	printf 'f\t600\t0\t0\t/private/var/hakios/enrollment.snapshot\t/var/hakios/enrollment.snapshot\n' >> $T/etc/var.skel
+fi
+# (ios-hyper) APNS_P12=FILE: YOUR standalone APNs P12 identity (apns_identity.p12), minted on your own Mac.
+if [ -n "${APNS_P12:-}" ]; then
+	[ -f "$APNS_P12" ] || { echo "root26-darwin.sh: no $APNS_P12" >&2; exit 1; }
+	mkdir -p "$T/var/hakios_sapd"
+	install -m 0600 "$APNS_P12" "$T/var/hakios_sapd/apns_identity.p12"
+	printf 'd\t755\t0\t0\t/private/var/hakios_sapd\n' >> $T/etc/var.skel
+	printf 'f\t600\t0\t0\t/private/var/hakios_sapd/apns_identity.p12\t/var/hakios_sapd/apns_identity.p12\n' >> $T/etc/var.skel
 fi
 # (ios-hyper) settings iOS itself changes later are put in place only where the phone has none yet ("F": /private/var is
 # kept on the flash between boots; "f" would put the image's copy back at every boot, init/init.c)
