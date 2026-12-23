@@ -6536,6 +6536,9 @@ static void probe_dump(const char *who, const uint8_t *m, size_t length);
  */
 static char sim_home[2];
 
+/* (2026-12-23) the slots were read and hold one SIM: there is no SIM 2, whatever NAS says of it (uim_slot_status()) */
+static volatile bool sim2_empty;
+
 static char
 cn_home_of_iccid(const char *iccid)
 {
@@ -6640,40 +6643,43 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 static void
 nas_sub2_changed(__unused void *context, const struct hakios_nas_state *state)
 {
+	/* (an empty second slot is answered for as registered with the network of SIM 1, with no signal: not shown) */
+	bool registered = state->registered && !sim2_empty && !sim_absent;
+
 	nas_sub2_changes++;
-	cellular2_registered = state->registered;
-	snprintf(cellular2_operator, sizeof(cellular2_operator), "%s", state->registered ? state->operator_name : "");
-	cellular2_mcc = state->registered ? state->mcc : 0;
-	cellular2_mnc = state->registered ? state->mnc : 0;
-	if (state->registered && state->operator_name[0] == 0 && state->mcc != 0) {
+	cellular2_registered = registered;
+	snprintf(cellular2_operator, sizeof(cellular2_operator), "%s", registered ? state->operator_name : "");
+	cellular2_mcc = registered ? state->mcc : 0;
+	cellular2_mnc = registered ? state->mnc : 0;
+	if (registered && state->operator_name[0] == 0 && state->mcc != 0) {
 		if (state->plmn_name[0] != 0 && state->plmn_mcc == state->mcc && state->plmn_mnc == state->mnc) {
 			snprintf(cellular2_operator, sizeof(cellular2_operator), "%s", state->plmn_name);
 		} else {
 			snprintf(cellular2_operator, sizeof(cellular2_operator), "%u %02u", state->mcc, state->mnc);
 		}
 	}
-	if (state->registered) {
+	if (registered) {
 		cn_carrier_normalize(cellular2_operator, sizeof(cellular2_operator), state->mcc, state->mnc, sim_home[1]);
 		wms2_rearm_on_reg();
 	}
-	cellular2_bars = state->bars;
+	cellular2_bars = sim2_empty ? 0 : state->bars;
 	cellular2_dbm = state->has_signal ? state->dbm : 0;
 	cellular2_radio = state->has_signal ? state->radio_interface : 0;
 	if (cellular_dds_applied == 2) {
-		wds_registered = state->registered;
+		wds_registered = registered;
 		wds_advance();
 	}
 	/*
 	 * (2026-12-23, issue #19) SIM 2's IMS settings and questions went out only when SIM 1 registered (call_probe_again). SIM 2
 	 * registers later: IMS was never set up on it, and its calls rang nowhere. Now at each registration of its own, once.
 	 */
-	if (!state->registered) {
+	if (!registered) {
 		sim2_ims_asked = false;
 	} else if (!sim2_ims_asked && !cellular2_ims_reg && ims_option()) {
 		call_probe_sim2();
 	}
-	tell("mpss: nas2(sub1): %s%s%s (%u-%u, cs=%u ps=%u); signal %s%d dBm (%s): %u bars\n",
-	    state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
+	tell("mpss: nas2(sub1): %s%s%s%s (%u-%u, cs=%u ps=%u); signal %s%d dBm (%s): %u bars\n",
+	    registered ? "REGISTERED WITH A NETWORK" : "not registered", sim2_empty ? " (no second SIM)" : "",
 	    cellular2_operator[0] ? ", network " : "", cellular2_operator, state->mcc, state->mnc,
 	    state->last_cs, state->last_ps,
 	    state->has_signal ? "" : "none read, ", state->has_signal ? state->dbm : 0, radio_name(state->radio_interface), state->bars);
@@ -7850,7 +7856,10 @@ uim_slot_status(const uint8_t *m, size_t length)
 {
 	uint16_t size = 0;
 	const uint8_t *v;
-	static unsigned without_eid;
+	static unsigned without_eid, alone;
+	static uint32_t slots_told;
+	unsigned cards = 0;             /* active slots with a SIM: one that has an ICCID */
+	uint32_t slots = 0;             /* what each holds, for the log */
 	char home[2] = { 0, 0 };
 
 	if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
@@ -7866,6 +7875,10 @@ uim_slot_status(const uint8_t *m, size_t length)
 			}
 			unsigned logical = v[at + 8];
 
+			cards += card == 2 && state == 1 && n > 0;
+			if (slot < 4) {
+				slots |= ((card & 3) | (state & 1) << 2 | (n > 0) << 3 | (logical & 3) << 4 | 0x40) << (8 * slot);
+			}
 			if (card == 2 && state == 1 && n > 0 && (logical == 1 || logical == 2)) {
 				char iccid[24];
 
@@ -7877,6 +7890,22 @@ uim_slot_status(const uint8_t *m, size_t length)
 				tell("mpss: uim: the SIM's ICCID is %s (physical slot %u)\n", cellular_iccid[0] ? "known" : "NOT READABLE", slot + 1);
 			}
 			at += 10 + n;
+		}
+		if (slots != slots_told) {
+			for (unsigned slot = 0; slot < 4 && (slots >> (8 * slot) & 0x40) != 0; slot++) {
+				uint32_t s = slots >> (8 * slot);
+
+				tell("mpss: uim: physical slot %u: card %u (1 absent, 2 present), %s, logical slot %u, %s ICCID\n", slot + 1, s & 3,
+				    (s & 4) != 0 ? "active" : "inactive", s >> 4 & 3, (s & 8) != 0 ? "an" : "no");
+			}
+		}
+		/* the first answer counts at once; later a SIM 2 is gone only when two answers in a row say so */
+		alone = slots == 0 || cards >= 2 ? 0 : slots_told == 0 ? 2 : alone < 2 ? alone + 1 : alone;
+		slots_told = slots;
+		if (sim2_empty != (alone >= 2)) {
+			sim2_empty = !sim2_empty;
+			tell("mpss: uim: %s\n", sim2_empty ? "one SIM: no second line shown" : "TWO SIMS");
+			nas_sub2_changed(NULL, &nas_sub2.state);
 		}
 		if (home[0] != sim_home[0]) {
 			sim_home[0] = home[0];
@@ -8213,6 +8242,7 @@ slot_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	}
 	tell("mpss: uim: THE SIM IS %s\n", sim_absent ? "GONE: no bars, carrier or 5G shown" : "BACK");
 	nas_changed(NULL, &nas.state);
+	nas_sub2_changed(NULL, &nas_sub2.state);
 }
 
 static void

@@ -594,9 +594,9 @@ sim2_ims_late(void)
 	CHECK(imss_client.transaction == sim1, "SIM 1 not asked again");
 }
 
-/* the slot status with two cards: China Mobile's (8986 00) in logical slot 1, `issuer`'s in logical slot 2 */
+/* the slot status: a China Mobile card (8986 00) in logical slot 1, in logical slot 2 `issuer`'s, or none */
 static void
-two_cards(uint8_t issuer)
+slots_answer(uint8_t issuer, bool second)
 {
 	uint8_t m[7 + 3 + 1 + 2 * 20] = { 2, 1, 0, UIM_GET_SLOT_STATUS & 0xff, UIM_GET_SLOT_STATUS >> 8, 3 + 1 + 2 * 20, 0, 0x10, 1 + 2 * 20, 0, 2 };
 
@@ -611,7 +611,44 @@ two_cards(uint8_t issuer)
 		s[11] = 0x68;
 		s[12] = slot == 0 ? 0x00 : issuer;
 	}
-	uim_slot_status(m, sizeof(m));
+	if (!second) {
+		m[11 + 20] = 1;                 /* absent (its ICCID all zeros, as long as before) */
+		m[11 + 20 + 9] = 0;
+		m[5] -= 10; m[8] -= 10;         /* (and that left out) */
+	}
+	uim_slot_status(m, second ? sizeof(m) : sizeof(m) - 10);
+}
+
+static void two_cards(uint8_t issuer) { slots_answer(issuer, true); }
+
+/*
+ * One SIM, dual SIM on: NAS answers for the empty second slot as registered with SIM 1's network, without a signal, and the
+ * status bar had a second row with no bars. No second line, no IMS settings for it; a second SIM put in is there at once, and
+ * gone only when two answers say so.
+ */
+static void
+sim2_slot_empty(void)
+{
+	uint16_t sent;
+
+	phone();
+	boot_args = "ims=1 modem_dsds=1";
+	imss2_client.port = imsa2_probe.port = qrtr_open(imss_receive, NULL, NULL);
+	imss2_client.number = imsa2_probe.number = 0x50;
+	nas_sub2.state = (struct hakios_nas_state){ .subscription = 1, .registered = true, .mcc = 228, .mnc = 1 };
+	slots_answer(0, false);
+	sent = imss2_client.transaction;
+	nas_sub2_changed(NULL, &nas_sub2.state);
+	CHECK(cellular2_registered == 0 && cellular2_operator[0] == 0, "no second SIM shown: %d %s", cellular2_registered, cellular2_operator);
+	CHECK(imss2_client.transaction == sent, "nothing sent for it");
+
+	two_cards(0x99);
+	CHECK(cellular2_registered == 1 && strcmp(cellular2_operator, "228 01") == 0, "a second SIM: shown (%s)", cellular2_operator);
+	CHECK(imss2_client.transaction != sent, "and its IMS settings sent");
+	slots_answer(0, false);
+	CHECK(cellular2_registered == 1, "one answer without it: kept");
+	slots_answer(0, false);
+	CHECK(cellular2_registered == 0, "two: gone");
 }
 
 /*
@@ -645,6 +682,7 @@ static const struct {
 } scenarios[] = {
 	{ "sim2_ims_late", sim2_ims_late },
 	{ "sim_operator_roaming", sim_operator_roaming },
+	{ "sim2_slot_empty", sim2_slot_empty },
 	{ "qrtr_hello_again", qrtr_hello_again },
 	{ "intent_told_again", intent_told_again },
 	{ "data_too_long", data_too_long },
