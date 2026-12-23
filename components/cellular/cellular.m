@@ -68,6 +68,7 @@ MSHookMessageEx(Class cls, SEL sel, IMP mine, IMP *orig)
 #include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
+#include "../common/hakios_text.h"
 
 static int said;
 
@@ -478,7 +479,7 @@ second_context(void)
 			@try { [ctx setValue:@"hakios-sim-2" forKey:@"labelID"]; } @catch (NSException *e) {}
 		}
 		if ([ctx respondsToSelector:@selector(setLabel:)]) {
-			@try { [ctx setValue:@"副号" forKey:@"label"]; } @catch (NSException *e) {}
+			@try { [ctx setValue:HTEXT(@"副号", @"Secondary") forKey:@"label"]; } @catch (NSException *e) {}
 		}
 	}
 	if (ctx != nil) {
@@ -549,10 +550,10 @@ sim_slot_display_name(int slot)
 	if (sysctlbyname(key, op, &n, NULL, 0) == 0 && op[0] != 0) {
 		NSString *opStr = [NSString stringWithUTF8String:op];
 		if (opStr.length > 0) {
-			return [NSString stringWithFormat:@"卡 %d · %@", slot, opStr];
+			return [NSString stringWithFormat:HTEXT(@"卡 %d · %@", @"SIM %d · %@"), slot, opStr];
 		}
 	}
-	return (slot == 2) ? @"卡 2 · 副号" : @"卡 1 · 主号";
+	return (slot == 2) ? HTEXT(@"卡 2 · 副号", @"SIM 2 · Secondary") : HTEXT(@"卡 1 · 主号", @"SIM 1 · Primary");
 }
 
 static UIViewController *
@@ -604,7 +605,7 @@ static void cellular_mode_changed(void);
 - (id)currentDataSimValue:(id)specifier
 {
 	(void)specifier;
-	if (!data_switch_on()) return @"已关闭";
+	if (!data_switch_on()) return HTEXT(@"已关闭", @"Off");
 	return sim_slot_display_name(kernel_dds());
 }
 
@@ -622,8 +623,8 @@ static void cellular_mode_changed(void);
 		return;
 	}
 	int curV = kernel_voice_sim();
-	NSString *msg = [NSString stringWithFormat:@"当前拨号卡：%@", sim_slot_display_name(curV)];
-	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"默认语音号码"
+	NSString *msg = [NSString stringWithFormat:HTEXT(@"当前拨号卡：%@", @"Calls: %@"), sim_slot_display_name(curV)];
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:HTEXT(@"默认语音号码", @"Default Voice Number")
 	                                                               message:msg
 	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
 	void (^pickVoice)(int) = ^(int slot) {
@@ -640,7 +641,7 @@ static void cellular_mode_changed(void);
 	[sheet addAction:[UIAlertAction actionWithTitle:v2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
 		(void)a; pickVoice(2);
 	}]];
-	[sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[sheet addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	if (sheet.popoverPresentationController != nil && presenter.view != nil) {
 		sheet.popoverPresentationController.sourceView = presenter.view;
 		sheet.popoverPresentationController.sourceRect = CGRectMake(presenter.view.bounds.size.width / 2.0,
@@ -661,12 +662,12 @@ static void cellular_mode_changed(void);
 	BOOL on = data_switch_on();
 	NSString *msg;
 	if (fromCC) {
-		msg = [NSString stringWithFormat:@"当前数据卡：%@\n当前拨号卡：%@",
-		    on ? sim_slot_display_name(cur) : @"已关闭", sim_slot_display_name(curV)];
+		msg = [NSString stringWithFormat:HTEXT(@"当前数据卡：%@\n当前拨号卡：%@", @"Data: %@\nCalls: %@"),
+		    on ? sim_slot_display_name(cur) : HTEXT(@"已关闭", @"Off"), sim_slot_display_name(curV)];
 	} else {
-		msg = on ? [NSString stringWithFormat:@"当前数据卡：%@", sim_slot_display_name(cur)] : @"蜂窝数据当前已关闭";
+		msg = on ? [NSString stringWithFormat:HTEXT(@"当前数据卡：%@", @"Data: %@"), sim_slot_display_name(cur)] : HTEXT(@"蜂窝数据当前已关闭", @"Cellular data is off");
 	}
-	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:(fromCC ? @"双卡数据与拨号" : @"切换蜂窝数据卡")
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:(fromCC ? HTEXT(@"双卡数据与拨号", @"Data and Calls") : HTEXT(@"切换蜂窝数据卡", @"Cellular Data SIM"))
 	                                                               message:msg
 	                                                        preferredStyle:UIAlertControllerStyleActionSheet];
 	void (^pickSlot)(int) = ^(int slot) {
@@ -681,8 +682,8 @@ static void cellular_mode_changed(void);
 			cellular_mode_changed();
 		}
 	};
-	NSString *t1 = [NSString stringWithFormat:@"%@%@%@", fromCC ? @"数据：" : @"", sim_slot_display_name(1), (on && cur == 1) ? @"  ✓" : @""];
-	NSString *t2 = [NSString stringWithFormat:@"%@%@%@", fromCC ? @"数据：" : @"", sim_slot_display_name(2), (on && cur == 2) ? @"  ✓" : @""];
+	NSString *t1 = [NSString stringWithFormat:@"%@%@%@", fromCC ? HTEXT(@"数据：", @"Data: ") : @"", sim_slot_display_name(1), (on && cur == 1) ? @"  ✓" : @""];
+	NSString *t2 = [NSString stringWithFormat:@"%@%@%@", fromCC ? HTEXT(@"数据：", @"Data: ") : @"", sim_slot_display_name(2), (on && cur == 2) ? @"  ✓" : @""];
 	[sheet addAction:[UIAlertAction actionWithTitle:t1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
 		(void)a; pickSlot(1);
 	}]];
@@ -690,8 +691,8 @@ static void cellular_mode_changed(void);
 		(void)a; pickSlot(2);
 	}]];
 	if (fromCC) {
-		NSString *v1 = [NSString stringWithFormat:@"拨号：%@%@", sim_slot_display_name(1), (curV == 1) ? @"  ✓" : @""];
-		NSString *v2 = [NSString stringWithFormat:@"拨号：%@%@", sim_slot_display_name(2), (curV == 2) ? @"  ✓" : @""];
+		NSString *v1 = [NSString stringWithFormat:HTEXT(@"拨号：%@%@", @"Calls: %@%@"), sim_slot_display_name(1), (curV == 1) ? @"  ✓" : @""];
+		NSString *v2 = [NSString stringWithFormat:HTEXT(@"拨号：%@%@", @"Calls: %@%@"), sim_slot_display_name(2), (curV == 2) ? @"  ✓" : @""];
 		[sheet addAction:[UIAlertAction actionWithTitle:v1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
 			(void)a;
 			kernel_voice_sim_set(1, "Control Center: Voice SIM picker");
@@ -702,7 +703,7 @@ static void cellular_mode_changed(void);
 			kernel_voice_sim_set(2, "Control Center: Voice SIM picker");
 			cellular_mode_changed();
 		}]];
-		NSString *toggleTitle = on ? @"关闭蜂窝数据" : @"开启蜂窝数据";
+		NSString *toggleTitle = on ? HTEXT(@"关闭蜂窝数据", @"Turn Off Cellular Data") : HTEXT(@"开启蜂窝数据", @"Turn On Cellular Data");
 		[sheet addAction:[UIAlertAction actionWithTitle:toggleTitle
 		                                          style:on ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault
 		                                        handler:^(UIAlertAction *a) {
@@ -711,7 +712,7 @@ static void cellular_mode_changed(void);
 			cellular_mode_changed();
 		}]];
 	}
-	[sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[sheet addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	if (sheet.popoverPresentationController != nil && presenter.view != nil) {
 		sheet.popoverPresentationController.sourceView = presenter.view;
 		sheet.popoverPresentationController.sourceRect = CGRectMake(presenter.view.bounds.size.width / 2.0,
@@ -799,7 +800,7 @@ w_obj(id self, SEL _cmd)
 			NSMutableArray *toAdd = [NSMutableArray array];
 			if (!has_dds) {
 				id spec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
-				    psSpec, mk, @"蜂窝数据卡", [HakiosDDSSwitcher shared], NULL,
+				    psSpec, mk, HTEXT(@"蜂窝数据卡", @"Cellular Data SIM"), [HakiosDDSSwitcher shared], NULL,
 				    @selector(currentDataSimValue:), Nil, 2 /* PSLinkListCell */, Nil);
 				if (spec != nil) {
 					if ([spec respondsToSelector:sel_registerName("setIdentifier:")]) {
@@ -818,7 +819,7 @@ w_obj(id self, SEL _cmd)
 			}
 			if (!has_voice) {
 				id vspec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long long, Class))objc_msgSend)(
-				    psSpec, mk, @"默认语音号码", [HakiosDDSSwitcher shared], NULL,
+				    psSpec, mk, HTEXT(@"默认语音号码", @"Default Voice Number"), [HakiosDDSSwitcher shared], NULL,
 				    @selector(currentVoiceSimValue:), Nil, 2 /* PSLinkListCell */, Nil);
 				if (vspec != nil) {
 					if ([vspec respondsToSelector:sel_registerName("setIdentifier:")]) {
@@ -1013,7 +1014,7 @@ make_active_contexts(void)
 	id info = ((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid, @"hakios-sim-1", 1);
 	if (info == nil) return;
 	if ([info respondsToSelector:@selector(setLabelID:)]) kvc_try(info, @"labelID", @"hakios-sim-1");
-	if ([info respondsToSelector:@selector(setLabel:)]) kvc_try(info, @"label", @"主号");
+	if ([info respondsToSelector:@selector(setLabel:)]) kvc_try(info, @"label", HTEXT(@"主号", @"Primary"));
 	NSMutableArray *subs = [NSMutableArray arrayWithObject:info];
 	the_active = [[cx alloc] init];
 	set_typed(the_active, "_subscriptions", @"subscriptions", subs);
@@ -1047,7 +1048,7 @@ make_subscription(void)
 	if ([the_context respondsToSelector:@selector(setLabelID:)]) kvc_try(the_context, @"labelID", @"hakios-sim-1");
 	if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) kvc_try(the_context, @"userDataPreferred", @YES);
 	if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) kvc_try(the_context, @"userDefaultVoice", @YES);
-	if ([the_context respondsToSelector:@selector(setLabel:)]) kvc_try(the_context, @"label", @"主号");
+	if ([the_context respondsToSelector:@selector(setLabel:)]) kvc_try(the_context, @"label", HTEXT(@"主号", @"Primary"));
 	NSMutableArray *all_ctx = [NSMutableArray arrayWithObject:the_context];
 	the_info = [[info_cls alloc] init];
 	kvc_try(the_info, @"subscriptions", all_ctx);
@@ -1315,13 +1316,13 @@ refresh_subscription_state(void)
 			id info1 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid1, @"hakios-sim-1", 1) autorelease];
 			if (info1 != nil) {
 				if ([info1 respondsToSelector:@selector(setLabelID:)]) kvc_try(info1, @"labelID", @"hakios-sim-1");
-				if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", @"主号");
+				if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", HTEXT(@"主号", @"Primary"));
 				NSMutableArray *subs = [NSMutableArray arrayWithObject:info1];
 				if ([uuid2 isKindOfClass:[NSUUID class]]) {
 					id info2 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid2, @"hakios-sim-2", 2) autorelease];
 					if (info2 != nil) {
 						if ([info2 respondsToSelector:@selector(setLabelID:)]) kvc_try(info2, @"labelID", @"hakios-sim-2");
-						if ([info2 respondsToSelector:@selector(setLabel:)]) kvc_try(info2, @"label", @"副号");
+						if ([info2 respondsToSelector:@selector(setLabel:)]) kvc_try(info2, @"label", HTEXT(@"副号", @"Secondary"));
 						[subs addObject:info2];
 					}
 				}

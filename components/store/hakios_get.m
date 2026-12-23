@@ -30,6 +30,7 @@
 #import <fcntl.h>
 #import <poll.h>
 #import "hakios_store_ui.h"
+#include "../common/hakios_text.h"
 
 #define INSTALLER_SOCKET "/var/run/com.ioshyper.installerd.sock"
 #define LOOKUP_COUNTRY @"cn"
@@ -176,7 +177,7 @@ hakios_installer_talk(NSString *request, void (^line)(NSString *), void (^finish
 			err = errno;
 		}
 		if (s < 0 || err != 0) {
-			failure = [NSString stringWithFormat:@"无法连接安装服务 (%s)", strerror(err)];
+			failure = [NSString stringWithFormat:HTEXT(@"无法连接安装服务 (%s)", @"Could not reach the installer (%s)"), strerror(err)];
 			say_get(@"%@: %@", verb, failure);
 			if (s >= 0) {
 				close(s);
@@ -1405,7 +1406,7 @@ run_get(NSString *bid, NSString *item, NSString *name)
 		if ([why isEqualToString:@"needlogin"]) {
 			hakios_account_present_signin();
 		} else if (why != nil) {
-			hakios_alert([NSString stringWithFormat:@"无法获取“%@”", label], why);
+			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), label], why);
 		}
 	});
 	}] resume];
@@ -1426,8 +1427,8 @@ get_item(NSString *item, NSString *name)
 
 		if (![bid isKindOfClass:NSString.class] || bid.length == 0) {
 			say_get(@"item %@: no bundle ID from the lookup (%@)", item, e.localizedDescription ?: @"empty answer");
-			hakios_alert([NSString stringWithFormat:@"无法获取“%@”", name.length ? name : item],
-			    @"在商店中未找到此应用。");
+			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), name.length ? name : item],
+			    HTEXT(@"在商店中未找到此应用。", @"This app was not found in the store."));
 			return;
 		}
 		run_get(bid, item, name.length ? name : first[@"trackName"]);
@@ -1482,7 +1483,7 @@ take_one(id purchase)
 		get_item(item, name);
 	} else {
 		say_get(@"nothing to get from %@", [purchase description]);
-		hakios_alert(@"无法获取此应用", @"App Store 未返回该应用的标识信息。");
+		hakios_alert(HTEXT(@"无法获取此应用", @"Couldn’t Get This App"), HTEXT(@"App Store 未返回该应用的标识信息。", @"The App Store did not say which app this is."));
 	}
 }
 
@@ -1914,7 +1915,10 @@ hakios_get_install(void)
 	running = [NSMutableSet set];
 	live_queries = [NSHashTable weakObjectsHashTable];
 	observer_imps = [NSMutableDictionary dictionary];
-	install_zh_ui_hooks();
+	/* Chinese names for the few texts the store leaves in English: only on a Chinese phone */
+	if (hakios_text_chinese()) {
+		install_zh_ui_hooks();
+	}
 	/* (the watchdog's thread starts once launching is over: see install_state_hooks) */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		watch_main();

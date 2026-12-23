@@ -16,6 +16,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "hakios_store_ui.h"
+#include "../common/hakios_text.h"
 
 #define TAG_AVATAR 0x4b41
 
@@ -322,15 +323,15 @@ redeem_image(void)
 	_fields.layer.cornerRadius = 12;
 	_fields.layer.cornerCurve = kCACornerCurveContinuous;
 	_fields.clipsToBounds = YES;
-	_email = [self field:@"Apple 账户（邮箱或手机号）"];
+	_email = [self field:HTEXT(@"Apple 账户（邮箱或手机号）", @"Email or Phone Number")];
 	_email.keyboardType = UIKeyboardTypeEmailAddress;
 	_email.textContentType = UITextContentTypeUsername;
 	_email.returnKeyType = UIReturnKeyNext;
-	_password = [self field:@"密码"];
+	_password = [self field:HTEXT(@"密码", @"Password")];
 	_password.secureTextEntry = YES;
 	_password.textContentType = UITextContentTypePassword;
 	_password.returnKeyType = UIReturnKeyGo;
-	_code = [self field:@"6 位验证码"];
+	_code = [self field:HTEXT(@"6 位验证码", @"Verification Code")];
 	_code.keyboardType = UIKeyboardTypeNumberPad;
 	_code.textContentType = UITextContentTypeOneTimeCode;
 	_code.hidden = YES;
@@ -343,7 +344,7 @@ redeem_image(void)
 	_forgot = [UIButton buttonWithType:UIButtonTypeSystem];
 	_forgot.titleLabel.font = [UIFont systemFontOfSize:17];
 	_forgot.tintColor = rgb(0x0088FE);
-	[_forgot setTitle:@"忘记密码？" forState:UIControlStateNormal];
+	[_forgot setTitle:HTEXT(@"忘记密码？", @"Forgot Password?") forState:UIControlStateNormal];
 	[_forgot addTarget:self action:@selector(forgot) forControlEvents:UIControlEventTouchUpInside];
 
 	_continue = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -351,7 +352,7 @@ redeem_image(void)
 	_continue.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
 	[_continue setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
 	[_continue setTitleColor:[UIColor colorWithWhite:1 alpha:0.6] forState:UIControlStateHighlighted];
-	[_continue setTitle:@"继续" forState:UIControlStateNormal];
+	[_continue setTitle:HTEXT(@"继续", @"Continue") forState:UIControlStateNormal];
 	[_continue addTarget:self action:@selector(go) forControlEvents:UIControlEventTouchUpInside];
 	_spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
 	_spin.color = UIColor.whiteColor;
@@ -369,10 +370,10 @@ redeem_image(void)
 	NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
 
 	ps.lineSpacing = 1.25;
-	_title.text = _asksCode ? @"双重认证" : @"登录 Apple 账户";
+	_title.text = _asksCode ? HTEXT(@"双重认证", @"Two-Factor Authentication") : HTEXT(@"登录 Apple 账户", @"Sign In to Apple Account");
 	_subtitle.attributedText = [[NSAttributedString alloc] initWithString:_asksCode
-	    ? @"请输入发送到你其他 Apple 设备的验证码。"
-	    : @"输入你的 Apple 账户和密码以在 App Store 下载应用。" attributes:@{ NSParagraphStyleAttributeName: ps }];
+	    ? HTEXT(@"请输入发送到你其他 Apple 设备的验证码。", @"Enter the verification code sent to your other Apple devices.")
+	    : HTEXT(@"输入你的 Apple 账户和密码以在 App Store 下载应用。", @"Enter your Apple Account and password to download apps from the App Store.") attributes:@{ NSParagraphStyleAttributeName: ps }];
 	_email.hidden = _password.hidden = _asksCode;
 	_line.hidden = _asksCode;
 	_code.hidden = !_asksCode;
@@ -516,10 +517,10 @@ redeem_image(void)
 		[self showTexts];
 		[_code becomeFirstResponder];
 	} else {
-		NSString *why = answer.length > 6 ? [answer substringFromIndex:6] : @"安装服务未响应，请稍后重试。";
+		NSString *why = answer.length > 6 ? [answer substringFromIndex:6] : HTEXT(@"安装服务未响应，请稍后重试。", @"The installer gave no answer. Try again later.");
 
 		hakios_say(@"account: sign-in failed");
-		hakios_alert(@"无法登录", why);
+		hakios_alert(HTEXT(@"无法登录", @"Couldn’t Sign In"), why);
 	}
 }
 @end
@@ -616,7 +617,7 @@ launch_bundle_id(NSString *bid)
 	_titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
 	_titleLabel.textColor = UIColor.labelColor;
 	_titleLabel.textAlignment = NSTextAlignmentCenter;
-	_titleLabel.text = _updatesMode ? @"应用更新" : @"已安装应用";
+	_titleLabel.text = _updatesMode ? HTEXT(@"应用更新", @"App Updates") : HTEXT(@"已安装应用", @"Installed Apps");
 	[self.view addSubview:_titleLabel];
 
 	_table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
@@ -664,12 +665,12 @@ launch_bundle_id(NSString *bid)
 	if (!_updatesMode) {
 		[_items setArray:apps];
 		[_table reloadData];
-		_emptyLabel.text = @"当前没有已安装的用户应用";
+		_emptyLabel.text = HTEXT(@"当前没有已安装的用户应用", @"No apps installed");
 		_emptyLabel.hidden = _items.count > 0;
 		return;
 	}
 	if (apps.count == 0) {
-		_emptyLabel.text = @"当前没有可检查更新的应用";
+		_emptyLabel.text = HTEXT(@"当前没有可检查更新的应用", @"No apps to check for updates");
 		_emptyLabel.hidden = NO;
 		return;
 	}
@@ -736,7 +737,7 @@ launch_bundle_id(NSString *bid)
 			[strong->_spin stopAnimating];
 			[strong->_items setArray:found];
 			[strong->_table reloadData];
-			strong->_emptyLabel.text = @"所有应用均已是最新版本";
+			strong->_emptyLabel.text = HTEXT(@"所有应用均已是最新版本", @"All apps are up to date");
 			strong->_emptyLabel.hidden = strong->_items.count > 0;
 		});
 	});
@@ -763,10 +764,10 @@ launch_bundle_id(NSString *bid)
 		cell.detailTextLabel.text = prog;
 		cell.detailTextLabel.textColor = UIColor.systemBlueColor;
 	} else if (_updatesMode) {
-		cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ -> %@（点击更新）", it[@"ver"], it[@"newVer"]];
+		cell.detailTextLabel.text = [NSString stringWithFormat:HTEXT(@"%@ -> %@（点击更新）", @"%@ -> %@ (tap to update)"), it[@"ver"], it[@"newVer"]];
 		cell.detailTextLabel.textColor = rgb(0x8A8A8E);
 	} else {
-		cell.detailTextLabel.text = [NSString stringWithFormat:@"版本 %@ · %@", it[@"ver"], bid];
+		cell.detailTextLabel.text = [NSString stringWithFormat:HTEXT(@"版本 %@ · %@", @"Version %@ · %@"), it[@"ver"], bid];
 		cell.detailTextLabel.textColor = rgb(0x8A8A8E);
 	}
 	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -786,7 +787,7 @@ launch_bundle_id(NSString *bid)
 	if (_progress[bid] != nil) {
 		return;
 	}
-	_progress[bid] = @"正在准备下载更新...";
+	_progress[bid] = HTEXT(@"正在准备下载更新...", @"Preparing to download the update…");
 	[_table reloadRowsAtIndexPaths:@[ indexPath ] withRowAnimation:UITableViewRowAnimationNone];
 
 	__block NSString *errMsg = nil;
@@ -797,7 +798,7 @@ launch_bundle_id(NSString *bid)
 			dispatch_async(dispatch_get_main_queue(), ^{
 				HKAppsListController *strong = me;
 				if (strong != nil) {
-					strong->_progress[bid] = [@"进度 " stringByAppendingString:rest];
+					strong->_progress[bid] = [HTEXT(@"进度 ", @"Progress ") stringByAppendingString:rest];
 					[strong->_table reloadData];
 				}
 			});
@@ -818,12 +819,12 @@ launch_bundle_id(NSString *bid)
 			if ([errMsg isEqualToString:@"needlogin"]) {
 				hakios_account_present_signin();
 			} else {
-				hakios_alert(@"更新失败", errMsg);
+				hakios_alert(HTEXT(@"更新失败", @"Couldn’t Update"), errMsg);
 			}
 		} else {
-			strong->_progress[bid] = @"已更新完成";
+			strong->_progress[bid] = HTEXT(@"已更新完成", @"Updated");
 			[strong->_table reloadData];
-			hakios_alert(@"更新完成", [NSString stringWithFormat:@"“%@”已更新到最新版本。", it[@"name"]]);
+			hakios_alert(HTEXT(@"更新完成", @"Updated"), [NSString stringWithFormat:HTEXT(@"“%@”已更新到最新版本。", @"“%@” is now the latest version."), it[@"name"]]);
 		}
 	});
 }
@@ -850,7 +851,7 @@ launch_bundle_id(NSString *bid)
 static NSArray<NSString *> *
 list_rows(void)
 {
-	return @[ @"应用更新", @"已安装应用", @"通知设置", @"重置解密模型", @"退出登录并清除数据" ];
+	return @[ HTEXT(@"应用更新", @"App Updates"), HTEXT(@"已安装应用", @"Installed Apps"), HTEXT(@"通知设置", @"Notifications"), HTEXT(@"重置解密模型", @"Reset Decryption Data"), HTEXT(@"退出登录并清除数据", @"Sign Out and Clear Data") ];
 }
 
 - (UILabel *)label:(CGFloat)size weight:(UIFontWeight)weight color:(UIColor *)color
@@ -872,7 +873,7 @@ list_rows(void)
 
 	_ring = [[HKAppleRing alloc] initWithSize:28 colourful:YES];
 	_header = [self label:17 weight:UIFontWeightMedium color:UIColor.labelColor];
-	_header.text = @"Apple 账户";
+	_header.text = HTEXT(@"Apple 账户", @"Apple Account");
 	_close = round_button(@"xmark", 45);
 	[_close addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
 
@@ -929,7 +930,7 @@ list_rows(void)
 	    redeem_image(),
 	    [UIImage systemImageNamed:@"arrow.triangle.2.circlepath" withConfiguration:cfg] ?: [UIImage systemImageNamed:@"person.2" withConfiguration:cfg]
 	];
-	NSArray *titles = @[ @"账户管理", @"兑换代码", @"切换账号" ];
+	NSArray *titles = @[ HTEXT(@"账户管理", @"Manage Account"), HTEXT(@"兑换代码", @"Redeem Code"), HTEXT(@"切换账号", @"Switch Account") ];
 	for (NSUInteger i = 0; i < 3; i++) {
 		HKCard *b = [[HKCard alloc] init];
 		UIImageView *icon = [[UIImageView alloc] initWithImage:icons[i]];
@@ -958,7 +959,7 @@ list_rows(void)
 	_gear.tintColor = UIColor.systemBlueColor;
 	_gear.userInteractionEnabled = NO;
 	_settingsText = [self label:17 weight:UIFontWeightRegular color:UIColor.systemBlueColor];
-	_settingsText.text = @"App Store 设置";
+	_settingsText.text = HTEXT(@"App Store 设置", @"App Store Settings");
 	_settingsText.userInteractionEnabled = NO;
 	[_settings addSubview:_gear];
 	[_settings addSubview:_settingsText];
@@ -986,10 +987,10 @@ list_rows(void)
 {
 	if (acct_email != nil) {
 		_name.text = acct_name.length ? acct_name : acct_email;
-		_detail.text = acct_name.length ? acct_email : @"已登录 · 点击切换或重新登录";
+		_detail.text = acct_name.length ? acct_email : HTEXT(@"已登录 · 点击切换或重新登录", @"Signed in · Tap to switch or sign in again");
 	} else {
-		_name.text = @"登录 Apple 账户";
-		_detail.text = acct_known ? @"登录以下载和更新应用" : @"账户信息、下载与设置";
+		_name.text = HTEXT(@"登录 Apple 账户", @"Sign In to Apple Account");
+		_detail.text = acct_known ? HTEXT(@"登录以下载和更新应用", @"Sign in to get and update apps") : HTEXT(@"账户信息、下载与设置", @"Account info, downloads and settings");
 	}
 	[self.view setNeedsLayout];
 }
@@ -1105,12 +1106,12 @@ list_rows(void)
 
 - (void)confirmClearModel
 {
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"重置解密模型"
-	    message:@"将清理本地解密模型与下载临时缓存，下次下载应用时会自动重新初始化。确定继续吗？"
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:HTEXT(@"重置解密模型", @"Reset Decryption Data")
+	    message:HTEXT(@"将清理本地解密模型与下载临时缓存，下次下载应用时会自动重新初始化。确定继续吗？", @"This clears the decryption data and the download cache on this phone. They are set up again at the next download. Continue?")
 	    preferredStyle:UIAlertControllerStyleAlert];
 
-	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-	[ac addAction:[UIAlertAction actionWithTitle:@"立即重置" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"立即重置", @"Reset") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
 		__block NSString *err = nil;
 		hakios_installer_talk(@"CLEARMODEL", ^(NSString *line) {
 			if ([line hasPrefix:@"error "]) {
@@ -1118,9 +1119,9 @@ list_rows(void)
 			}
 		}, ^(NSString *unreachable) {
 			if (unreachable != nil || err != nil) {
-				hakios_alert(@"重置失败", unreachable ?: err);
+				hakios_alert(HTEXT(@"重置失败", @"Couldn’t Reset"), unreachable ?: err);
 			} else {
-				hakios_alert(@"已完成重置", @"解密模型与下载缓存已清空，现在可以直接重试下载应用。");
+				hakios_alert(HTEXT(@"已完成重置", @"Reset Done"), HTEXT(@"解密模型与下载缓存已清空，现在可以直接重试下载应用。", @"The decryption data and the download cache are cleared. You can download apps again now."));
 			}
 		});
 	}]];
@@ -1129,12 +1130,12 @@ list_rows(void)
 
 - (void)confirmLogout
 {
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"退出登录并清除数据"
-	    message:@"将注销当前 App Store 登录凭证并清空下载缓存（不影响系统设置中的 iCloud 与已安装应用）。确定退出吗？"
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:HTEXT(@"退出登录并清除数据", @"Sign Out and Clear Data")
+	    message:HTEXT(@"将注销当前 App Store 登录凭证并清空下载缓存（不影响系统设置中的 iCloud 与已安装应用）。确定退出吗？", @"This signs out of the App Store and clears the download cache. iCloud in Settings and your installed apps are not affected. Sign out?")
 	    preferredStyle:UIAlertControllerStyleAlert];
 
-	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-	[ac addAction:[UIAlertAction actionWithTitle:@"退出并清除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"退出并清除", @"Sign Out and Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
 		__block NSString *err = nil;
 		__weak HKProfileController *me = self;
 		hakios_installer_talk(@"LOGOUT", ^(NSString *line) {
@@ -1149,7 +1150,7 @@ list_rows(void)
 			[NSUserDefaults.standardUserDefaults removeObjectForKey:@"HakiosAccountName"];
 			[NSNotificationCenter.defaultCenter postNotificationName:AccountChanged object:nil];
 			if (unreachable != nil || err != nil) {
-				hakios_alert(@"清理提示", unreachable ?: err);
+				hakios_alert(HTEXT(@"清理提示", @"Couldn’t Clear Everything"), unreachable ?: err);
 			} else {
 				[me openSignIn];
 			}
