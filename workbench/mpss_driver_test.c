@@ -92,6 +92,11 @@ void hakios_cell_session(bool up __unused, uint32_t ip __unused, uint32_t mask _
     uint32_t dns1 __unused, uint32_t dns2 __unused, uint32_t mtu __unused) { }
 bool hakios_ipa_data_setup(void) { return false; }
 void hakios_ipa_data_stop(bool leaving __unused) { }
+bool hakios_ipa_data_ready(void) { return false; }
+bool hakios_ipa_transmit(uint8_t mux __unused, const void *packet __unused, size_t length __unused) { return false; }
+void hakios_ipa55_watch(const char *when __unused) { }
+void hakios_adsp_voice(bool on __unused) { }
+void hakios_adsp_voice_speaker(bool on __unused) { }
 bool hakios_board_has(uint32_t feature __unused) { return true; }
 void loader_return(void) { }
 
@@ -554,10 +559,130 @@ rmtfs_no_pieces(void)
 	free(datagram);
 }
 
+/*
+ * SIM 2 registers after SIM 1 (issue #19): its IMS settings go out at its own registration, once each time it registers,
+ * and SIM 1 is not asked anything again. Before its IMS services are there nothing is sent, and nothing counted as sent.
+ */
+static void
+sim2_ims_late(void)
+{
+	struct hakios_nas_state state = { .subscription = 1, .registered = true, .mcc = 460, .mnc = 1 };
+	uint16_t sim1, sim2;
+
+	phone();
+	boot_args = "ims=1 modem_dsds=1";
+	sim1 = imss_client.transaction;
+	sim2 = imss2_client.transaction;
+	nas_sub2_changed(NULL, &state);
+	CHECK(imss2_client.transaction == sim2, "no IMS service yet: nothing sent");
+	CHECK(!sim2_ims_asked, "and not taken for sent");
+
+	imss_client.port = imss2_client.port = imsa2_probe.port = qrtr_open(imss_receive, NULL, NULL);
+	imss_client.number = imss2_client.number = imsa2_probe.number = 0x50;
+	nas_sub2_changed(NULL, &state);
+	CHECK((uint16_t)(imss2_client.transaction - sim2) == 4, "SIM 2's four settings: %u", imss2_client.transaction - sim2);
+	sim2 = imss2_client.transaction;
+	nas_sub2_changed(NULL, &state);
+	CHECK(imss2_client.transaction == sim2, "once for a registration");
+
+	state.registered = false;
+	nas_sub2_changed(NULL, &state);
+	CHECK(imss2_client.transaction == sim2, "not while it is not registered");
+	state.registered = true;
+	nas_sub2_changed(NULL, &state);
+	CHECK((uint16_t)(imss2_client.transaction - sim2) == 4, "registered again: sent again");
+	CHECK(imss_client.transaction == sim1, "SIM 1 not asked again");
+}
+
+/* the slot status: a China Mobile card (8986 00) in logical slot 1, in logical slot 2 `issuer`'s, or none */
+static void
+slots_answer(uint8_t issuer, bool second)
+{
+	uint8_t m[7 + 3 + 1 + 2 * 20] = { 2, 1, 0, UIM_GET_SLOT_STATUS & 0xff, UIM_GET_SLOT_STATUS >> 8, 3 + 1 + 2 * 20, 0, 0x10, 1 + 2 * 20, 0, 2 };
+
+	for (unsigned slot = 0; slot < 2; slot++) {
+		uint8_t *s = m + 11 + slot * 20;
+
+		s[0] = 2;                       /* a card is there */
+		s[4] = 1;                       /* the slot is active */
+		s[8] = (uint8_t)(slot + 1);
+		s[9] = 10;
+		s[10] = 0x98;                   /* 89 86 .. in BCD, the low half first */
+		s[11] = 0x68;
+		s[12] = slot == 0 ? 0x00 : issuer;
+	}
+	if (!second) {
+		m[11 + 20] = 1;                 /* absent (its ICCID all zeros, as long as before) */
+		m[11 + 20 + 9] = 0;
+		m[5] -= 10; m[8] -= 10;         /* (and that left out) */
+	}
+	uim_slot_status(m, second ? sizeof(m) : sizeof(m) - 10);
+}
+
+static void two_cards(uint8_t issuer) { slots_answer(issuer, true); }
+
+/*
+ * One SIM, dual SIM on: NAS answers for the empty second slot as registered with SIM 1's network, without a signal, and the
+ * status bar had a second row with no bars. No second line, no IMS settings for it; a second SIM put in is there at once, and
+ * gone only when two answers say so.
+ */
+static void
+sim2_slot_empty(void)
+{
+	uint16_t sent;
+
+	phone();
+	boot_args = "ims=1 modem_dsds=1";
+	imss2_client.port = imsa2_probe.port = qrtr_open(imss_receive, NULL, NULL);
+	imss2_client.number = imsa2_probe.number = 0x50;
+	nas_sub2.state = (struct hakios_nas_state){ .subscription = 1, .registered = true, .mcc = 228, .mnc = 1 };
+	slots_answer(0, false);
+	sent = imss2_client.transaction;
+	nas_sub2_changed(NULL, &nas_sub2.state);
+	CHECK(cellular2_registered == 0 && cellular2_operator[0] == 0, "no second SIM shown: %d %s", cellular2_registered, cellular2_operator);
+	CHECK(imss2_client.transaction == sent, "nothing sent for it");
+
+	two_cards(0x99);
+	CHECK(cellular2_registered == 1 && strcmp(cellular2_operator, "228 01") == 0, "a second SIM: shown (%s)", cellular2_operator);
+	CHECK(imss2_client.transaction != sent, "and its IMS settings sent");
+	slots_answer(0, false);
+	CHECK(cellular2_registered == 1, "one answer without it: kept");
+	slots_answer(0, false);
+	CHECK(cellular2_registered == 0, "two: gone");
+}
+
+/*
+ * A China Unicom SIM on China Mobile's network (460-00: the operators let each other's customers roam) keeps its own
+ * operator's name (issue #19), also when the card is read after the registration; a SIM of another country is named by
+ * the network, as before.
+ */
+static void
+sim_operator_roaming(void)
+{
+	phone();
+	boot_args = "modem_dsds=1";
+	nas_sub2.state = (struct hakios_nas_state){ .subscription = 1, .registered = true, .mcc = 460, .mnc = 0 };
+	nas_sub2_changed(NULL, &nas_sub2.state);
+	CHECK(strcmp(cellular2_operator, "中国移动") == 0, "no card read yet: the network's name (%s)", cellular2_operator);
+	two_cards(0x10);                        /* 8986 01: China Unicom */
+	CHECK(strcmp(cellular2_operator, "中国联通") == 0, "the SIM's operator: %s", cellular2_operator);
+	CHECK(sim_home[0] == 'M' && sim_home[1] == 'U', "each slot its own: %d %d", sim_home[0], sim_home[1]);
+	nas_sub2.state.mnc = 1;
+	nas_sub2_changed(NULL, &nas_sub2.state);
+	CHECK(strcmp(cellular2_operator, "中国联通") == 0, "at home the same: %s", cellular2_operator);
+	two_cards(0x99);                        /* 8986 99: nobody's */
+	nas_sub2.state.mnc = 0;
+	nas_sub2_changed(NULL, &nas_sub2.state);
+	CHECK(strcmp(cellular2_operator, "中国移动") == 0, "an issuer not known: the network's name (%s)", cellular2_operator);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "sim2_ims_late", sim2_ims_late },
+	{ "sim_operator_roaming", sim_operator_roaming },
+	{ "sim2_slot_empty", sim2_slot_empty },
 	{ "qrtr_hello_again", qrtr_hello_again },
 	{ "intent_told_again", intent_told_again },
 	{ "data_too_long", data_too_long },

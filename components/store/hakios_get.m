@@ -30,12 +30,12 @@
 #import <fcntl.h>
 #import <poll.h>
 #import "hakios_store_ui.h"
+#include "../common/hakios_text.h"
 
 #define INSTALLER_SOCKET "/var/run/com.ioshyper.installerd.sock"
-#define LOOKUP_COUNTRY @"cn"
 
 static void install_retry(void);        /* the 429 retry for the catalog (below, before GET) */
-#define ITEMS_KEY @"HakiosStoreItems"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
+#define ITEMS_KEY @"HakiosStoreItems2"      /* App Store defaults: bundle ID -> item ID ("" = not in the store) */
 
 #define STATUS_INSTALLED   0x4ULL
 #define STATUS_PLACEHOLDER 0x80ULL
@@ -176,7 +176,7 @@ hakios_installer_talk(NSString *request, void (^line)(NSString *), void (^finish
 			err = errno;
 		}
 		if (s < 0 || err != 0) {
-			failure = [NSString stringWithFormat:@"无法连接安装服务 (%s)", strerror(err)];
+			failure = [NSString stringWithFormat:HTEXT(@"无法连接安装服务 (%s)", @"Could not reach the installer (%s)"), strerror(err)];
 			say_get(@"%@: %@", verb, failure);
 			if (s >= 0) {
 				close(s);
@@ -880,25 +880,71 @@ w_launch_h(id self, SEL cmd, id app, id handler)
 
 /* ---- the apps installed before: which of them are store apps, and their item IDs */
 
+/*
+ * Apple's public lookup answers for one country's store: the phone's region first, then the United States, then China, until WANTED
+ * apps are found. (It was China's alone: an app not sold there had no size, so its ring stood still, and no item ID.) An answer
+ * that does not come within LIMIT seconds ends it. DONE gets what was found, nil when nothing answered.
+ */
+static void
+lookup_next(NSURLSession *session, NSString *query, NSArray<NSString *> *countries, NSMutableDictionary *found, NSUInteger wanted,
+    void (^done)(NSArray<NSDictionary *> *apps, NSError *e))
+{
+	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?%@&country=%@", query, countries[0]]];
+
+	[[session dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
+		BOOL answered = [results isKindOfClass:NSArray.class];
+
+		(void)r;
+		for (NSDictionary *one in answered ? results : @[]) {
+			NSString *bid = [one isKindOfClass:NSDictionary.class] ? one[@"bundleId"] : nil;
+
+			if ([bid isKindOfClass:NSString.class] && found[bid] == nil) {
+				found[bid] = one;
+			}
+		}
+		if (answered && found.count < wanted && countries.count > 1) {
+			lookup_next(session, query, [countries subarrayWithRange:NSMakeRange(1, countries.count - 1)], found, wanted, done);
+			return;
+		}
+		done(answered || found.count ? found.allValues : nil, e);
+		[session finishTasksAndInvalidate];
+	}] resume];
+}
+
+static void
+lookup_apps(NSString *query, NSUInteger wanted, NSTimeInterval limit, void (^done)(NSArray<NSDictionary *> *apps, NSError *e))
+{
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	NSMutableOrderedSet<NSString *> *countries = [NSMutableOrderedSet orderedSet];
+	NSString *here = NSLocale.currentLocale.countryCode.lowercaseString;
+
+	if (here.length == 2) {
+		[countries addObject:here];
+	}
+	[countries addObjectsFromArray:@[ @"us", @"cn" ]];
+	cfg.timeoutIntervalForRequest = cfg.timeoutIntervalForResource = limit;
+	lookup_next([NSURLSession sessionWithConfiguration:cfg], query, countries.array, [NSMutableDictionary dictionary], wanted, done);
+}
+
 static void
 lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 {
 	NSString *list = [bids componentsJoinedByString:@","];
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@",
-	    [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet], LOOKUP_COUNTRY]];
+	NSString *query = [@"bundleId=" stringByAppendingString:
+	    [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
 
-	[[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
+	lookup_apps(query, bids.count, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
 		NSMutableDictionary *found = [NSMutableDictionary dictionary];
 
-		if (![results isKindOfClass:NSArray.class]) {
+		if (results == nil) {
 			say_get(@"lookup of %lu bundle(s) failed: %@", (unsigned long)bids.count, e.localizedDescription ?: @"no answer");
 			done(nil);
 			return;
 		}
 		for (NSDictionary *one in results) {
-			if ([one isKindOfClass:NSDictionary.class] && [one[@"bundleId"] isKindOfClass:NSString.class] && one[@"trackId"]) {
+			if (one[@"trackId"]) {
 				found[one[@"bundleId"]] = [one[@"trackId"] description];
 			}
 		}
@@ -908,7 +954,7 @@ lookup_items(NSArray<NSString *> *bids, void (^done)(NSDictionary *found))
 			}
 		}
 		done(found);
-	}] resume];
+	});
 }
 
 static void
@@ -1126,8 +1172,13 @@ static int auth_diag_lines;
 		}
 	} @catch (id e) {
 	}
-	/* Ensure CN amp-api requests (Today, charts, search, app detail descriptions) use Simplified Chinese */
-	{
+	/*
+	 * The China store's pages (Today, charts, search, descriptions) in Simplified Chinese on a Chinese phone. No other store's:
+	 * one that has no Chinese answers in its own first language (the Swiss store in German, whatever the phone's language).
+	 */
+	NSString *front = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"], *path = m.URL.path ?: @"";
+
+	if (hakios_text_chinese() && ([path containsString:@"/cn/"] || [path hasSuffix:@"/cn"] || [front hasPrefix:@"143465-"])) {
 		NSURLComponents *comps = [NSURLComponents componentsWithURL:m.URL resolvingAgainstBaseURL:NO];
 		if (comps != nil) {
 			NSMutableArray<NSURLQueryItem *> *items = comps.queryItems != nil ? [comps.queryItems mutableCopy] : [NSMutableArray array];
@@ -1317,21 +1368,11 @@ run_get(NSString *bid, NSString *item, NSString *name)
 	 * (a167) the size first: without it installerd's download part stays at 5 % ("GET BID 0"), and the ring with it.
 	 * Apple's public lookup has fileSizeBytes; no answer within 6 s = go without.
 	 */
-	NSURL *lookup = [NSURL URLWithString:item.length
-	    ? [NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%@&country=%@", item, LOOKUP_COUNTRY]
-	    : [NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=%@", bid, LOOKUP_COUNTRY]];
-	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-
-	cfg.timeoutIntervalForRequest = 6;
-	cfg.timeoutIntervalForResource = 6;
-	[[[NSURLSession sessionWithConfiguration:cfg] dataTaskWithURL:lookup completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
-		NSDictionary *first = [results isKindOfClass:NSArray.class] && results.count ? results[0] : nil;
-		id bytes = [first isKindOfClass:NSDictionary.class] ? first[@"fileSizeBytes"] : nil;
+	lookup_apps([NSString stringWithFormat:item.length ? @"id=%@" : @"bundleId=%@", item.length ? item : bid], 1, 6,
+	    ^(NSArray<NSDictionary *> *results, NSError *e) {
+		id bytes = results.firstObject[@"fileSizeBytes"];
 		long long size = [bytes respondsToSelector:@selector(longLongValue)] ? [bytes longLongValue] : 0;
 
-		(void)r;
 		say_get(@"%@ (%@, item %@, %lld bytes%@) -> installerd", bid, label, item ?: @"-", size,
 		    e != nil ? @", size lookup failed" : @"");
 		hakios_installer_talk([NSString stringWithFormat:@"GET %@ %lld", bid, size], ^(NSString *line) {
@@ -1405,33 +1446,28 @@ run_get(NSString *bid, NSString *item, NSString *name)
 		if ([why isEqualToString:@"needlogin"]) {
 			hakios_account_present_signin();
 		} else if (why != nil) {
-			hakios_alert([NSString stringWithFormat:@"无法获取“%@”", label], why);
+			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), label], why);
 		}
 	});
-	}] resume];
+	});
 }
 
 /* the item ID or the bundle ID may be missing: Apple's public lookup has the other */
 static void
 get_item(NSString *item, NSString *name)
 {
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%@&country=%@",
-	    item, LOOKUP_COUNTRY]];
-
-	[[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-		NSDictionary *j = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-		NSArray *results = [j isKindOfClass:NSDictionary.class] ? j[@"results"] : nil;
-		NSDictionary *first = [results isKindOfClass:NSArray.class] && results.count ? results[0] : nil;
-		NSString *bid = [first isKindOfClass:NSDictionary.class] ? first[@"bundleId"] : nil;
+	lookup_apps([@"id=" stringByAppendingString:item], 1, 30, ^(NSArray<NSDictionary *> *results, NSError *e) {
+		NSDictionary *first = results.firstObject;
+		NSString *bid = first[@"bundleId"];
 
 		if (![bid isKindOfClass:NSString.class] || bid.length == 0) {
 			say_get(@"item %@: no bundle ID from the lookup (%@)", item, e.localizedDescription ?: @"empty answer");
-			hakios_alert([NSString stringWithFormat:@"无法获取“%@”", name.length ? name : item],
-			    @"在商店中未找到此应用。");
+			hakios_alert([NSString stringWithFormat:HTEXT(@"无法获取“%@”", @"Couldn’t Get “%@”"), name.length ? name : item],
+			    HTEXT(@"在商店中未找到此应用。", @"This app was not found in the store."));
 			return;
 		}
 		run_get(bid, item, name.length ? name : first[@"trackName"]);
-	}] resume];
+	});
 }
 
 static void
@@ -1482,7 +1518,7 @@ take_one(id purchase)
 		get_item(item, name);
 	} else {
 		say_get(@"nothing to get from %@", [purchase description]);
-		hakios_alert(@"无法获取此应用", @"App Store 未返回该应用的标识信息。");
+		hakios_alert(HTEXT(@"无法获取此应用", @"Couldn’t Get This App"), HTEXT(@"App Store 未返回该应用的标识信息。", @"The App Store did not say which app this is."));
 	}
 }
 
@@ -1914,7 +1950,10 @@ hakios_get_install(void)
 	running = [NSMutableSet set];
 	live_queries = [NSHashTable weakObjectsHashTable];
 	observer_imps = [NSMutableDictionary dictionary];
-	install_zh_ui_hooks();
+	/* Chinese names for the few texts the store leaves in English: only on a Chinese phone */
+	if (hakios_text_chinese()) {
+		install_zh_ui_hooks();
+	}
 	/* (the watchdog's thread starts once launching is over: see install_state_hooks) */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		watch_main();

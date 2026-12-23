@@ -45,6 +45,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <unistd.h>
 #include <zlib.h>
 #include "zipread.h"
+#include "../common/hakios_text.h"
 
 extern char **environ;
 int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
@@ -641,7 +642,7 @@ static int fakesign(NSString *app, NSString *tmp)
 						int d = atomic_fetch_add(&done, 1) + 1;
 						dispatch_async(progQ, ^{
 							int pct = 35 + (int)((long long)d * 35 / (long long)total);
-							prog(pct, "正在签名");
+							prog(pct, HTEXTC("正在签名", "Signing"));
 						});
 					}
 				} else {
@@ -749,7 +750,7 @@ static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 	(void)owner_name;
 
 	if (access(LDID, X_OK) == 0) {
-		prog(35, "正在签名");
+		prog(35, HTEXTC("正在签名", "Signing"));
 		int signedCount = fakesign(app, tmp);
 		fprintf(stderr, "installerd: %d Mach-O file(s) signed ad hoc in %s\n", signedCount, appName.UTF8String);
 		if (signedCount <= 0) {
@@ -761,7 +762,7 @@ static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 		fprintf(stderr, "installerd: no %s: %s keeps its own signatures (the kernel takes any)\n", LDID, appName.UTF8String);
 	}
 
-	prog(70, "正在安装");
+	prog(70, HTEXTC("正在安装", "Installing"));
 	NSString *container = container_of(bid);
 	BOOL update = container != nil;
 	if (container == nil) {
@@ -787,7 +788,7 @@ static int install_unpacked(NSString *tmp, NSString *bidHint, int unpackErr)
 	chown_tree(container, 33, 33);
 	chmod(container.fileSystemRepresentation, 0755);
 
-	prog(90, "正在注册");
+	prog(90, HTEXTC("正在注册", "Registering"));
 	if (register_app(dest, bid) != 0) {
 		printf("error The app is in place but iOS did not take it (LaunchServices)\n");
 		return 1;
@@ -813,7 +814,7 @@ static int install(NSString *ipa)
 	}
 	fprintf(stderr, "installerd: %s %s\n", bid.UTF8String, [info[@"CFBundleShortVersionString"] description].UTF8String);
 
-	prog(5, "正在解压");
+	prog(5, HTEXTC("正在解压", "Unpacking"));
 	NSString *tmp = [NSString stringWithFormat:@"/var/tmp/installerd-%d", getpid()];
 	[fm removeItemAtPath:tmp error:nil];
 	[fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
@@ -1086,10 +1087,11 @@ static int clear_model(void)
 	return 0;
 }
 
-/* run a tool with periodic progress heartbeats so UI never looks frozen */
+/* run a tool with periodic progress heartbeats so UI never looks frozen; when RESULT (may be nil) appears is said in the log */
 static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSString *tmpdir,
-    int pStart, int pEnd, const char *label, NSString **output)
+    int pStart, int pEnd, const char *label, NSString *result, NSString **output)
 {
+	NSDate *began = [NSDate date];
 	pid_t pid = start_to_file(args, logFile, tmpdir, nil);
 	if (pid < 0) {
 		if (output) *output = @"could not start the tool";
@@ -1102,6 +1104,10 @@ static int run_with_progress(NSArray<NSString *> *args, NSString *logFile, NSStr
 		if (w == pid || (w < 0 && errno != EINTR)) break;
 		usleep(500000);
 		ticks++;
+		if (result != nil && access(result.fileSystemRepresentation, F_OK) == 0) {
+			say("get: unpacking began after %.1f s", -began.timeIntervalSinceNow);
+			result = nil;
+		}
 		if (ticks % 4 == 0 && cur < pEnd) {
 			cur++;
 			printf("progress %d %s\n", cur, label);
@@ -1136,12 +1142,19 @@ static int get_app(NSString *bid, long long size)
 	[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
 	NSString *log = [dir stringByAppendingPathComponent:@".ipatool.out"];
 
-	/* 1. download (0-55 %): the parts land in TMPDIR = dir, so what has arrived is the size of the folder */
-	printf("progress 1 正在下载\n");
+	/*
+	 * 1. download (1-74 %; the parts of the ring are what each step takes for an app of 1 GB: 111, 30 and 8 s). The parts land in
+	 * TMPDIR = dir, so what has arrived is the size of the folder. ipatool asks the store first, takes the file in parts, joins
+	 * them (its folder of parts goes away) and writes the package once more with its licence: each said in the log with its time.
+	 */
+	NSDate *began = [NSDate date];
+	BOOL first_said = NO, parts_seen = NO, parts_done = NO;
+	long long received = 0;
+	printf("progress 1 %s\n", HTEXTC("正在下载", "Downloading"));
 	pid_t pid = start_to_file(@[ ipatool, @"download", @"--bundle-identifier", bid, @"--output", dir, @"--purchase",
 		@"--non-interactive", @"--format", @"json" ], log, dir, nil);
 	if (pid < 0) {
-		printf("error 无法启动下载工具 ipatool\n");
+		printf("error %s\n", HTEXTC("无法启动下载工具 ipatool", "Could not start ipatool, the download tool"));
 		return 1;
 	}
 	int st = 0, last = -1;
@@ -1149,14 +1162,29 @@ static int get_app(NSString *bid, long long size)
 		pid_t w = waitpid(pid, &st, WNOHANG);
 		if (w == pid || (w < 0 && errno != EINTR)) break;
 		long long got = 0;
+		BOOL parts_now = NO;
 		NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
 		for (NSString *n in en) {
 			if ([n hasPrefix:@".ipatool"]) continue;
+			if ([n hasSuffix:@".ipatool-parts"]) parts_now = YES;
 			got += [en.fileAttributes fileSize];
 		}
-		int pct = size > 0 ? (int)MIN(55, 1 + got * 54 / size) : 5;
-		if (pct != last) {
-			printf("progress %d 正在下载\n", pct);
+		double after = -began.timeIntervalSinceNow;
+		if (!first_said && got > 0) {
+			first_said = YES;
+			say("get: the store answered, first bytes after %.1f s", after);
+		}
+		if (parts_now) {
+			parts_seen = YES;
+			received = MAX(received, got);
+		} else if (parts_seen && !parts_done) {
+			parts_done = YES;
+			say("get: received and joined after %.1f s (%lld MB)", after, received >> 20);
+		}
+		/* (no size from the catalog: it still moves, slower and slower) */
+		int pct = size > 0 ? (int)MIN(74, 1 + got * 73 / size) : (int)(1 + 73 * got / (got + (400ll << 20)));
+		if (pct > last) {       /* (never back: joining the parts and writing the package remove files) */
+			printf("progress %d %s\n", pct, HTEXTC("正在下载", "Downloading"));
 			last = pct;
 		}
 		usleep(400000);
@@ -1176,7 +1204,8 @@ static int get_app(NSString *bid, long long size)
 	/* 2. the decryption model, the first time (from the Mac's enrollment snapshot and this IPA) */
 	if (!have_model()) {
 		if (![fm fileExistsAtPath:ENROLLMENT]) {
-			printf("error 尚无解密模型：未找到 Mac 导出的 enrollment.snapshot 凭证文件\n");
+			printf("error %s\n", HTEXTC("尚无解密模型：未找到 Mac 导出的 enrollment.snapshot 凭证文件",
+			    "Cannot decrypt apps yet: enrollment.snapshot, made on a Mac, was not found"));
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
@@ -1185,28 +1214,29 @@ static int get_app(NSString *bid, long long size)
 		NSString *slog = [dir stringByAppendingPathComponent:@".unfairplay-setup.out"];
 		NSString *so = nil;
 		int sr = run_with_progress(@[ ufp, @"setup", @"--enrollment", ENROLLMENT, @"--ipa", enc, @"--model-dir", MODEL_DIR ],
-		    slog, dir, 56, 64, "正在准备解密", &so);
+		    slog, dir, 74, 78, HTEXTC("正在准备解密", "Preparing to decrypt"), nil, &so);
 		say("unfairplay setup: rc=%d %s", sr, reason_of(so).UTF8String);
 		if (sr != 0 || !have_model()) {
 			[fm removeItemAtPath:MODEL_DIR error:nil];
-			printf("error 解密环境初始化失败：%s\n", reason_of(so).UTF8String);
+			printf("error %s%s\n", HTEXTC("解密环境初始化失败：", "Could not set up decryption: "), reason_of(so).UTF8String);
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
 	}
 
-	/* 3. decrypt & unpack directly (65-78 %), zero intermediate decrypted.ipa; fallback to --output if running old binary */
+	/* 3. decrypt & unpack directly (75-93 %), zero intermediate decrypted.ipa; fallback to --output if running old binary */
 	NSString *unpackDir = [dir stringByAppendingPathComponent:@"unpacked"];
 	NSString *report = [dir stringByAppendingPathComponent:@".unfairplay-report.json"];
 	NSString *dlog = [dir stringByAppendingPathComponent:@".unfairplay-decrypt.out"];
 	NSString *dout = nil;
 	int dr = run_with_progress(@[ ufp, @"decrypt", @"--input", enc, @"--extract-dir", unpackDir, @"--report", report, @"--model", MODEL_DIR,
-		@"--force" ], dlog, dir, 65, 78, "正在解密并展开", &dout);
+		@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密并展开", "Decrypting and unpacking"),
+	    [unpackDir stringByAppendingPathComponent:@"Payload"], &dout);
 	say("unfairplay decrypt(extract-dir): rc=%d %s", dr, reason_of(dout).UTF8String);
 	if (dr == 0 && [fm fileExistsAtPath:[unpackDir stringByAppendingPathComponent:@"Payload"]]) {
 		[fm removeItemAtPath:enc error:nil];
-		g_prog_base = 78;
-		g_prog_span = 22;
+		g_prog_base = 94;
+		g_prog_span = 6;
 		int ir = install_unpacked(unpackDir, bid, 0);
 		say("install %s (direct): rc=%d", bid.UTF8String, ir);
 		[fm removeItemAtPath:dir error:nil];
@@ -1217,22 +1247,22 @@ static int get_app(NSString *bid, long long size)
 		NSString *dec = [dir stringByAppendingPathComponent:@"decrypted.ipa"];
 		dout = nil;
 		dr = run_with_progress(@[ ufp, @"decrypt", @"--input", enc, @"--output", dec, @"--report", report, @"--model", MODEL_DIR,
-			@"--force" ], dlog, dir, 65, 74, "正在解密", &dout);
+			@"--force" ], dlog, dir, 75, 93, HTEXTC("正在解密", "Decrypting"), nil, &dout);
 		say("unfairplay decrypt(fallback): rc=%d %s", dr, reason_of(dout).UTF8String);
 		if (dr != 0 || ![fm fileExistsAtPath:dec]) {
-			printf("error 应用解密失败：%s\n", reason_of(dout).UTF8String);
+			printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
 			[fm removeItemAtPath:dir error:nil];
 			return 1;
 		}
 		[fm removeItemAtPath:enc error:nil];
-		g_prog_base = 75;
-		g_prog_span = 25;
+		g_prog_base = 94;
+		g_prog_span = 6;
 		int ir = install(dec);
 		say("install %s: rc=%d", bid.UTF8String, ir);
 		[fm removeItemAtPath:dir error:nil];
 		return ir;
 	}
-	printf("error 应用解密失败：%s\n", reason_of(dout).UTF8String);
+	printf("error %s%s\n", HTEXTC("应用解密失败：", "Could not decrypt the app: "), reason_of(dout).UTF8String);
 	[fm removeItemAtPath:dir error:nil];
 	return 1;
 }
