@@ -149,6 +149,8 @@ run backlight_test -I"$SRC" "$HERE/backlight_test.c"
 run colour_test -I"$SRC" "$HERE/colour_test.c" -lm
 run haptic_feel_test -I"$SRC/board" "$HERE/haptic_feel_test.c" -lm
 run light_colour_test -I"$HERE/../userland/userland/src" "$HERE/light_colour_test.c" -lm
+# (what the join never calls is left out by the linker)
+run peach_join_test -ffunction-sections -Wl,--gc-sections -I"$SRC/board" "$HERE/peach_join_test.c" "$SRC/board/PeachWmi.c"
 run awdl_send_test -I"$SRC/board" "$HERE/awdl_send_test.c" "$SRC/board/awdl_wire.c"
 run awdl_watch_test -I"$SRC/board" "$HERE/awdl_watch_test.c" "$SRC"/board/awdl_{apple80211,core,data,radio,schedule,services,tx,wire}.c
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
