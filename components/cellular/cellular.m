@@ -1026,7 +1026,7 @@ w_obj(id self, SEL _cmd)
 		Class psSpec = objc_getClass("PSSpecifier");
 		SEL mk = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
 		SEL mkGrp = sel_registerName("groupSpecifierWithID:name:");
-		if ((!has_5g || !has_sim_grp || (dsds && (!has_dds || !has_voice))) && psSpec != Nil && [psSpec respondsToSelector:mk]) {
+		if ((!has_5g || (dsds && (!has_sim_grp || !has_dds || !has_voice))) && psSpec != Nil && [psSpec respondsToSelector:mk]) {
 			if (insertIdx == NSNotFound || insertIdx > arr.count) {
 				insertIdx = arr.count > 2 ? 2 : arr.count;
 			}
@@ -1096,7 +1096,7 @@ w_obj(id self, SEL _cmd)
 					if (simInsertIdx != NSNotFound && simInsertIdx >= insertIdx) simInsertIdx++;
 				}
 			}
-			if (!has_sim_grp) {
+			if (dsds && !has_sim_grp) {
 				NSMutableArray *simSpecs = [NSMutableArray array];
 				id grp = [psSpec respondsToSelector:mkGrp] ?
 				    ((id (*)(id, SEL, id, id))objc_msgSend)(psSpec, mkGrp, @"HAKIOS_SIM_LINES_GROUP", HTEXT(@"SIM 卡与本机号码", @"SIMs & Numbers")) : nil;
@@ -1143,7 +1143,7 @@ w_obj(id self, SEL _cmd)
 					[mut insertObject:sp atIndex:spos++];
 				}
 			}
-			if (myNumberIdx >= 0) {
+			if (dsds && myNumberIdx >= 0) {
 				NSInteger delIdx = -1;
 				for (NSInteger j = 0; j < (NSInteger)mut.count; j++) {
 					id sp = mut[(NSUInteger)j];

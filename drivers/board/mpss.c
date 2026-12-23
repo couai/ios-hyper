@@ -6454,6 +6454,11 @@ sysctl_cellular_5g_mode SYSCTL_HANDLER_ARGS
 	return 0;
 }
 
+/* calls iOS has asked the modem to dial: the Phone app looks here before it asks a second time (inject_calls.m) */
+static volatile int voice_dials;
+SYSCTL_INT(_kern_hakios, OID_AUTO, voice_dials, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&voice_dials, 0,
+    "calls iOS asked the modem to dial");
+
 static int
 sysctl_cellular_voice_sim SYSCTL_HANDLER_ARGS
 {
@@ -9450,7 +9455,7 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void 
 		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) {
 			dcm_sub = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
 		}
-		if (h == IMS_HANDLE_BASE + 1 || dcm_sub == 2) {
+		if ((h == IMS_HANDLE_BASE + 1 || dcm_sub == 2) && option("modem_dsds")) {
 			slot = 1;
 		}
 		struct ims_pdn *p = &ims_pdns[slot];
@@ -11159,6 +11164,7 @@ voice_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			t[at++] = 0x10; t[at++] = 4; t[at++] = 0;
 			t[at++] = (uint8_t)type; t[at++] = (uint8_t)(type >> 8); t[at++] = (uint8_t)(type >> 16); t[at++] = (uint8_t)(type >> 24);
 		}
+		voice_dials++;
 		tell("mpss: voice: DIAL asked by iOS on SIM%d (%zu digits)\n", use2 ? 2 : 1, n);
 		voice_request_on(use2 ? &voice2_probe : &voice_probe, 0x20, t, at);
 		return 0;
@@ -11966,7 +11972,7 @@ cellular_voice_sim_apply(void)
 	}
 	tell("mpss: voice: SWITCHING DEFAULT VOICE SIM %d -> %d\n", cellular_voice_sim_applied, want);
 	cellular_voice_sim_applied = want;
-	/* Do not tear down SIM1's IMS PDN when switching voice slot; single imsdcm only serves sub0 */
+	/* (each SIM has its own IMS connection: neither is closed when the SIM for calls changes) */
 	voice_sim_retry_at = now_us() + 2000000ull;
 }
 
@@ -12013,10 +12019,11 @@ cellular_5g_mode_apply(void)
 		return;
 	}
 	tell("mpss: 5g_mode: SWITCHING %d -> %d (0=5G, 1=5G-NSA, 2=4G)\n", cellular_5g_mode_applied, want);
-	if (nas_opened && nas.connected) {
+	/* (not connected or not bound yet: the client keeps the mode and sends it once it is) */
+	if (nas_opened) {
 		(void)hakios_nas_client_set_5g(&nas, nr_mode_for_sim(1));
 	}
-	if (nas_sub2_opened && nas_sub2.connected) {
+	if (nas_sub2_opened) {
 		(void)hakios_nas_client_set_5g(&nas_sub2, nr_mode_for_sim(2));
 	}
 	cellular_5g_mode_applied = want;

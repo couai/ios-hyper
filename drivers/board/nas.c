@@ -403,6 +403,7 @@ nas_send_bind(struct hakios_nas_client *client, uint8_t tlv_len)
 	if (client == NULL || client->port == NULL || !client->connected) return;
 	client->bind_len = tlv_len;
 	client->bind_state = 1;
+	client->bind_waits = 0;
 	client->transaction++;
 	if (client->transaction == 0) client->transaction++;
 	if (tlv_len == 1) {
@@ -442,14 +443,19 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 		} else if (res != 0 && client->subscription == 0) {
 			/* Fallback for modems that reject BindSubscription(sub=0): allow normal sub0 operation */
 			client->bind_state = 2;
-			(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+			if (client->nr_disable_mode != 0) {
+				(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+			}
 			(void)hakios_nas_client_poll(client);
 		} else if (res == 0) {
 			/* Strictly after BindSubscription succeeds: apply configured NR5G SA/NSA policy
 			 * (0 = 5G SA+NSA, 1 = SA disabled / NSA+LTE, 3 = LTE-only) and trigger registration. */
-			(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
 			if (client->subscription != 0) {
+				(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
 				(void)hakios_nas_client_register(client);
+			} else if (client->nr_disable_mode != 0) {
+				/* (SIM 1: the modem's own setting is left alone unless another one was chosen) */
+				(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
 			}
 			(void)hakios_nas_client_poll(client);
 		}
@@ -570,6 +576,14 @@ hakios_nas_client_poll(struct hakios_nas_client *client)
 	const uint16_t messages[4] = {0x24, 0x4f, 0x20, 0x4d};
 	int error;
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	if (client->subscription == 0 && client->bind_state == 1 && ++client->bind_waits >= 3) {
+		/* no answer to SIM 1's bind: SIM 1 is what an unbound client gets, so go on without it */
+		hakios_say("nas[sub0]: BindSubscription not answered: going on without it\n");
+		client->bind_state = 2;
+		if (client->nr_disable_mode != 0) {
+			(void)hakios_nas_client_set_5g(client, client->nr_disable_mode);
+		}
+	}
 	if (client->bind_state != 2) return -1;
 	for (unsigned i = 0; i < 4; i++) {
 		client->transaction++;

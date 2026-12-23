@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* CallKit's methods, as the library sends them (CallKit is in callservicesd already; nothing is linked) */
@@ -895,7 +896,6 @@ calls_start(void)
 }
 
 static void speaker_notes(void);
-static dispatch_queue_t manager_q;
 
 static void *
 calls_start_thread(void *arg)
@@ -1442,6 +1442,7 @@ tu_yes(id self, SEL _cmd)
 }
 
 static IMP tu_dial1_was, tu_dial2_was;
+static unsigned tu_dials;       /* dials that went through TUCallCenter in this app */
 
 static id
 tu_fix_request(id req)
@@ -1474,6 +1475,7 @@ tu_fix_request(id req)
 static id
 tu_dial1_fn(id self, SEL _cmd, id req)
 {
+	tu_dials++;
 	say("tu-dial: -[TUCallCenter dialWithRequest:] (%s)", req ? object_getClassName(req) : "nil");
 	tu_fix_request(req);
 	return ((id (*)(id, SEL, id))tu_dial1_was)(self, _cmd, req);
@@ -1482,31 +1484,47 @@ tu_dial1_fn(id self, SEL _cmd, id req)
 static void
 tu_dial2_fn(id self, SEL _cmd, id req, id completion)
 {
+	tu_dials++;
 	say("tu-dial: -[TUCallCenter dialWithRequest:completion:] (%s)", req ? object_getClassName(req) : "nil");
 	tu_fix_request(req);
 	((void (*)(id, SEL, id, id))tu_dial2_was)(self, _cmd, req, completion);
 }
 
+static int
+kernel_int(const char *name, int otherwise)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+
+	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : otherwise;
+}
+
 static id
 make_fallback_sender_identity(void)
 {
-	static id cached;
+	static id kept[2];
+	int slot = kernel_int("kern.hakios.cellular_voice_sim", 1) == 2 ? 2 : 1;
+	id cached = kept[slot - 1];
+	NSString *country = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] lowercaseString] ?: @"us";
+	NSString *name = slot == 2 ? @"SIM 2" : @"SIM 1", *small = slot == 2 ? @"2" : @"1";
+
 	if (cached != nil) return cached;
 	Class siCls = objc_getClass("TUSenderIdentity");
 	Class hCls = objc_getClass("TUHandle");
 	if (siCls == Nil) return nil;
-	NSUUID *u = [[NSUUID alloc] initWithUUIDString:@"00000000-0000-0000-0000-000000000001"];
+	NSUUID *u = [[NSUUID alloc] initWithUUIDString:slot == 2 ? @"00000000-0000-0000-0000-000000000002" : @"00000000-0000-0000-0000-000000000001"];
 	id handle = hCls ? ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([hCls alloc],
 	    sel_registerName("initWithType:value:"), 2, @"") : nil;
 	SEL s4 = sel_registerName("initWithUUID:accountUUID:localizedName:localizedShortName:handle:");
 	SEL s5 = sel_registerName("initWithUUID:accountUUID:ISOCountryCode:localizedName:localizedShortName:localizedServiceName:handle:");
 	if ([siCls instancesRespondToSelector:s5]) {
 		cached = ((id (*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)([siCls alloc], s5,
-		    u, u, @"cn", @"SIM 1", @"1", @"Cellular", handle);
+		    u, u, country, name, small, @"Cellular", handle);
 	} else if ([siCls instancesRespondToSelector:s4]) {
 		cached = ((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)([siCls alloc], s4,
-		    u, u, @"SIM 1", @"1", handle);
+		    u, u, name, small, handle);
 	}
+	kept[slot - 1] = cached;
 	return cached;
 }
 
@@ -1725,14 +1743,31 @@ mp_send_action_fn(id self, SEL _cmd, SEL action, id target, id event)
 			break;
 		}
 	}
+	int dials_before = kernel_int("kern.hakios.voice_dials", -1);
+	unsigned tu_before = tu_dials;
+
 	((void (*)(id, SEL, SEL, id, id))ui_send_action_was)(self, _cmd, action, target, event);
 
-	if (strstr(act, "callButtonPressed") != NULL || strstr(cls, "CallButton") != NULL || strstr(act, "dial") != NULL) {
+	if (strstr(act, "callButtonPressed") != NULL || strstr(cls, "CallButton") != NULL) {
 		NSString *digits = mp_current_digits();
 		say("mp-dial-tap: act=%s digits_len=%lu", act, (unsigned long)(digits ? digits.length : 0));
-		if (digits.length > 0) {
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		if (digits.length > 0 && dials_before >= 0) {
+			static bool waiting;
+
+			if (waiting) return;
+			waiting = true;
+			/* only a tap that led to nothing is helped: no dial in this app, none at the modem, no call */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 				Class ccCls = objc_getClass("TUCallCenter");
+				id center = ccCls ? [ccCls performSelector:sel_registerName("sharedInstance")] : nil;
+				id now = [center respondsToSelector:sel_registerName("currentCalls")] ?
+				    ((id (*)(id, SEL))objc_msgSend)(center, sel_registerName("currentCalls")) : nil;
+
+				waiting = false;
+				if (tu_dials != tu_before || kernel_int("kern.hakios.voice_dials", -1) != dials_before || [now count] != 0) {
+					say("mp-dial-fallback: not needed, the call is on its way");
+					return;
+				}
 				Class drCls = objc_getClass("TUDialRequest");
 				Class pmCls = objc_getClass("TUCallProviderManager");
 				Class hCls = objc_getClass("TUHandle");
