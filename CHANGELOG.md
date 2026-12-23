@@ -110,6 +110,11 @@ tags yet, so the current work is one section.
 - App Store pages in the phone's language
 - No second row of signal bars with one SIM
 - The App Store's progress ring moves during the whole download
+- Apps installed through Sileo, such as Filza, get their Home Screen icon
+- Shorter App Store installs: the package is no longer written twice
+- Two SIMs: each SIM has its own connection for calls (SIM 2's calls still fail on some starts)
+- A 4G/5G switch in Settings > Cellular
+- Bluetooth music in full quality: stereo instead of low-bitrate mono, on the Xiaomi 17 Pro Max
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
