@@ -4600,9 +4600,7 @@ rmtfs_share(bool in)
 			printf("mpss: %u: refused (%d, %#llx): asked again with %u owner(s) as the sources (%#x %#x %#x)\n", step, result, answer,
 			    sources, owners[o][0], owners[o][1], owners[o][2]);
 			page->more[0] = sources * 4;
-			for (vm_offset_t line = memory; line < memory + PAGE_SIZE; line += 64) {
-				__asm__ volatile ("dc civac, %0" : : "r" (line));
-			}
+			hakios_cache_flush(memory, memory + PAGE_SIZE);
 			settle();
 			answer = ~0ull;
 			result = scm("to share the buffer with the modem again", SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240,
@@ -4685,7 +4683,7 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 		if (file == 4 || rmtfs_files[file].data == NULL) {
 			char path[65];
 
-			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path), value != NULL ? value : "",
+			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path), value != NULL ? (const char *)value : "",
 			    value != NULL ? size : 0));
 			result = QMI_RESULT_FAILURE;
 			error = QMI_ERR_INTERNAL;
@@ -5712,7 +5710,7 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 		    found, found == 1 ? "" : "s");
 	} else if (message == SERVREG_PFR) {
 		value = qmi_tlv(m, length, 1, &size);
-		printf("mpss: servreg: the modem reports a failure of \"%s\"\n", printable(wanted, sizeof(wanted), value ? value : "",
+		printf("mpss: servreg: the modem reports a failure of \"%s\"\n", printable(wanted, sizeof(wanted), value ? (const char *)value : "",
 		    value ? size : 0));
 	} else {
 		printf("mpss: servreg: a request this does not know (%#x)\n", message);
@@ -6291,6 +6289,8 @@ static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the dat
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
 static uint32_t nas_polls, nas_changes, nas_sub2_polls, nas_sub2_changes;
 static void call_probe_again(void);    /* (2026-12-15) late_registration_ims */
+static void call_probe_sim2(void);
+static bool sim2_ims_asked;             /* SIM 2's IMS settings sent since it registered */
 static bool ims_option(void);
 static volatile bool nas_boot_done;     /* step_nas's wait for the registration is over */
 static volatile bool voice_ims_registered;      /* (defined with the IMSA's code below) */
@@ -6529,10 +6529,38 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_no_service, CTLFLAG_RD | CTLFLAG_LOC
 static volatile bool wds_registered;      /* NAS says the modem is registered (set by nas_changed) */
 static void probe_dump(const char *who, const uint8_t *m, size_t length);
 
-static void
-cn_carrier_normalize(char *buf, size_t size, uint16_t mcc, uint16_t mnc)
+/*
+ * (2026-12-23, issue #19) The Chinese operator each subscription's SIM is from, by its ICCID (89 86, then two digits), 0 when not
+ * known or not one of them: a China Unicom SIM on China Mobile's network (460-00: the operators let each other's customers
+ * roam) was shown as China Mobile. Only the operator is kept, not the ICCID.
+ */
+static char sim_home[2];
+
+static char
+cn_home_of_iccid(const char *iccid)
 {
-	if (strcmp(buf, "CMCC") == 0 || (mcc == 460 && (mnc == 0 || mnc == 2 || mnc == 7 || mnc == 8))) {
+	static const struct { char digits[3], home; } issuers[] = {
+		{ "00", 'M' }, { "02", 'M' }, { "04", 'M' }, { "07", 'M' }, { "08", 'M' }, { "01", 'U' }, { "06", 'U' }, { "09", 'U' },
+		{ "03", 'T' }, { "11", 'T' }, { "15", 'B' },
+	};
+
+	if (strncmp(iccid, "8986", 4) != 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(issuers) / sizeof(issuers[0]); i++) {
+		if (strncmp(iccid + 4, issuers[i].digits, 2) == 0) {
+			return issuers[i].home;
+		}
+	}
+	return 0;
+}
+
+static void
+cn_carrier_normalize(char *buf, size_t size, uint16_t mcc, uint16_t mnc, char home)
+{
+	if (mcc == 460 && home != 0) {
+		snprintf(buf, size, "%s", home == 'M' ? "中国移动" : home == 'U' ? "中国联通" : home == 'T' ? "中国电信" : "中国广电");
+	} else if (strcmp(buf, "CMCC") == 0 || (mcc == 460 && (mnc == 0 || mnc == 2 || mnc == 7 || mnc == 8))) {
 		snprintf(buf, size, "中国移动");
 	} else if (mcc == 460 && mnc == 11) {
 		snprintf(buf, size, "中国电信");
@@ -6575,7 +6603,7 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 		}
 	}
 	if (state->registered) {
-		cn_carrier_normalize(cellular_operator, sizeof(cellular_operator), state->mcc, state->mnc);
+		cn_carrier_normalize(cellular_operator, sizeof(cellular_operator), state->mcc, state->mnc, sim_home[0]);
 	}
 	cellular_bars = state->bars;
 	cellular_dbm = state->has_signal ? state->dbm : 0;
@@ -6625,7 +6653,7 @@ nas_sub2_changed(__unused void *context, const struct hakios_nas_state *state)
 		}
 	}
 	if (state->registered) {
-		cn_carrier_normalize(cellular2_operator, sizeof(cellular2_operator), state->mcc, state->mnc);
+		cn_carrier_normalize(cellular2_operator, sizeof(cellular2_operator), state->mcc, state->mnc, sim_home[1]);
 		wms2_rearm_on_reg();
 	}
 	cellular2_bars = state->bars;
@@ -6634,6 +6662,15 @@ nas_sub2_changed(__unused void *context, const struct hakios_nas_state *state)
 	if (cellular_dds_applied == 2) {
 		wds_registered = state->registered;
 		wds_advance();
+	}
+	/*
+	 * (2026-12-23, issue #19) SIM 2's IMS settings and questions went out only when SIM 1 registered (call_probe_again). SIM 2
+	 * registers later: IMS was never set up on it, and its calls rang nowhere. Now at each registration of its own, once.
+	 */
+	if (!state->registered) {
+		sim2_ims_asked = false;
+	} else if (!sim2_ims_asked && !cellular2_ims_reg && ims_option()) {
+		call_probe_sim2();
 	}
 	tell("mpss: nas2(sub1): %s%s%s (%u-%u, cs=%u ps=%u); signal %s%d dBm (%s): %u bars\n",
 	    state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
@@ -6651,17 +6688,17 @@ void
 hakios_cell_nas_summary(char *out, size_t size)
 {
 	int n = snprintf(out, size, "NAS %s%s, %s %d dBm, %d bars, network \"%s\", %u changes, asked %u answered %u, data session %s; 5G on this "
-	    "cell %u, kept from it %u (255: not told); SIM %s; IMS(up=%u reg=%u prof=%u)%s",
+	    "cell %u, kept from it %u (255: not told); SIM %s; IMS(up=%u reg1=%u prof=%u)%s",
 	    nas_opened ? "" : "(closed) ", nas.connected ? (cellular_registered ? "registered" : "NOT REGISTERED") : "NOT THERE",
 	    radio_name((uint8_t)cellular_radio), cellular_dbm, cellular_bars, cellular_operator, nas_changes, nas_polls, nas.answers,
 	    wds_registered ? "allowed" : "not allowed", hakios_nas_nr_available, hakios_nas_nr_restricted, sim_absent ? "out" : "in",
 	    (unsigned)ims_up, (unsigned)voice_ims_registered, (unsigned)ims_profile_id,
 	    modem_dead ? "; THE MODEM CRASHED" : "");
 	if (nas_sub2_opened && n > 0 && (size_t)n < size) {
-		snprintf(out + n, size - (size_t)n, "; DDS=%d/%d SIM2(b=%u:%u/%u l=%u cs=%u ps=%u) %s %s %d dBm %d bars \"%s\" WMS2(b=%u:%u/%u l=%u rx=%u)",
+		snprintf(out + n, size - (size_t)n, "; DDS=%d/%d SIM2(b=%u:%u/%u l=%u cs=%u ps=%u ims=%d 5g=%d) %s %s %d dBm %d bars \"%s\" WMS2(b=%u:%u/%u l=%u rx=%u)",
 		    cellular_dds, cellular_dds_applied,
 		    nas_sub2.bind_state, nas_sub2.bind_result, nas_sub2.bind_error, nas_sub2.bind_len,
-		    nas_sub2.state.last_cs, nas_sub2.state.last_ps,
+		    nas_sub2.state.last_cs, nas_sub2.state.last_ps, cellular2_ims_reg, nas_sub2.state.nr_offered || nas_sub2.state.nr_up,
 		    cellular2_registered ? "reg" : "no-reg", radio_name((uint8_t)cellular2_radio),
 		    cellular2_dbm, cellular2_bars, cellular2_operator,
 		    wms2_bind_state, wms2_bind_res, wms2_bind_err, wms2_bind_len, wms2_rx_count);
@@ -7814,6 +7851,7 @@ uim_slot_status(const uint8_t *m, size_t length)
 	uint16_t size = 0;
 	const uint8_t *v;
 	static unsigned without_eid;
+	char home[2] = { 0, 0 };
 
 	if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 1) {
 		unsigned at = 1;
@@ -7826,11 +7864,31 @@ uim_slot_status(const uint8_t *m, size_t length)
 			if (at + 10 + n > size) {
 				break;
 			}
+			unsigned logical = v[at + 8];
+
+			if (card == 2 && state == 1 && n > 0 && (logical == 1 || logical == 2)) {
+				char iccid[24];
+
+				bcd_digits(v + at + 10, n, iccid, sizeof(iccid));
+				home[logical - 1] = cn_home_of_iccid(iccid);
+			}
 			if (card == 2 && state == 1 && n > 0 && cellular_iccid[0] == 0) {
 				bcd_digits(v + at + 10, n, cellular_iccid, sizeof(cellular_iccid));
 				tell("mpss: uim: the SIM's ICCID is %s (physical slot %u)\n", cellular_iccid[0] ? "known" : "NOT READABLE", slot + 1);
 			}
 			at += 10 + n;
+		}
+		if (home[0] != sim_home[0]) {
+			sim_home[0] = home[0];
+			if (nas.state.registered) {
+				nas_changed(NULL, &nas.state);  /* (its name again) */
+			}
+		}
+		if (home[1] != sim_home[1]) {
+			sim_home[1] = home[1];
+			if (nas_sub2.state.registered) {
+				nas_sub2_changed(NULL, &nas_sub2.state);
+			}
 		}
 	}
 	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 1) {
@@ -11204,7 +11262,7 @@ call_probe_open(void)
  * {13: 0, 27: 5}, {13: 0, 23: 0}, {10: 1 VoLTE, 11: 0 video, 14: 1 VoWiFi}. ims_settings_off=1: not sent.
  */
 static void
-imss_settings_send(void)
+imss_settings_send(bool sim1, bool sim2)
 {
 	static const uint8_t s26[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 0, 5, 0, 0, 0 };
 	static const uint8_t s27[] = { 0x13, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 4, 0, 5, 0, 0, 0 };
@@ -11214,14 +11272,15 @@ imss_settings_send(void)
 	if (option("ims_settings_off")) {
 		return;
 	}
-	if (imss_client.port != NULL && imss_client.number != 0) {
+	if (sim1 && imss_client.port != NULL && imss_client.number != 0) {
 		probe_request(&imss_client, 0x8f, s26, sizeof(s26));
 		probe_request(&imss_client, 0x8f, s27, sizeof(s27));
 		probe_request(&imss_client, 0x8f, s23, sizeof(s23));
 		probe_request(&imss_client, 0x8f, svc, sizeof(svc));
 		tell("mpss: imss: IMS settings sent as HyperOS before registering (26/27 = 5, 23 = 0, VoLTE 1 video 0 VoWiFi 1)\n");
 	}
-	if (imss2_client.port != NULL && imss2_client.number != 0) {
+	if (sim2 && imss2_client.port != NULL && imss2_client.number != 0) {
+		sim2_ims_asked = cellular2_registered != 0;
 		probe_request(&imss2_client, 0x8f, s26, sizeof(s26));
 		probe_request(&imss2_client, 0x8f, s27, sizeof(s27));
 		probe_request(&imss2_client, 0x8f, s23, sizeof(s23));
@@ -11230,10 +11289,19 @@ imss_settings_send(void)
 	}
 }
 
+/* SIM 2's IMS settings and questions alone (nas_sub2_changed): nothing until its services are there, then at the next change */
+static void
+call_probe_sim2(void)
+{
+	imss_settings_send(false, true);
+	probe_request(&imsa2_probe, 0x20, NULL, 0);
+	probe_request(&imsa2_probe, 0x21, NULL, 0);
+}
+
 static void
 call_probe_again(void)
 {
-	imss_settings_send();	/* build-ims5.sh */
+	imss_settings_send(true, true);	/* build-ims5.sh */
 	if (!option("ims_nas2e_off") && nas_probe.port != NULL && nas_probe.number != 0) {	/* build-ims6.sh */
 		static const uint8_t n2e[] = { 0x2e, 4, 0, 0, 0, 0, 0 };
 
