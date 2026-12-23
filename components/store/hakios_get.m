@@ -1127,8 +1127,13 @@ static int auth_diag_lines;
 		}
 	} @catch (id e) {
 	}
-	/* Ensure CN amp-api requests (Today, charts, search, app detail descriptions) use Simplified Chinese */
-	{
+	/*
+	 * The China store's pages (Today, charts, search, descriptions) in Simplified Chinese on a Chinese phone. No other store's:
+	 * one that has no Chinese answers in its own first language (the Swiss store in German, whatever the phone's language).
+	 */
+	NSString *front = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"], *path = m.URL.path ?: @"";
+
+	if (hakios_text_chinese() && ([path containsString:@"/cn/"] || [path hasSuffix:@"/cn"] || [front hasPrefix:@"143465-"])) {
 		NSURLComponents *comps = [NSURLComponents componentsWithURL:m.URL resolvingAgainstBaseURL:NO];
 		if (comps != nil) {
 			NSMutableArray<NSURLQueryItem *> *items = comps.queryItems != nil ? [comps.queryItems mutableCopy] : [NSMutableArray array];
