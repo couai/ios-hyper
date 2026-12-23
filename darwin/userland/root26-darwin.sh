@@ -317,7 +317,9 @@ fi
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
 [ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
-if [ "${BUNDLE_IPATOOL:-1}" != 0 ] && [ -f "$OBJ/system-extra/usr/local/bin/ipatool" ]; then
+# ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
+# this root are more than the 64 MB the loader takes (issue #20)
+if [ "${BUNDLE_IPATOOL:-0}" != 0 ] && [ -f "$OBJ/system-extra/usr/local/bin/ipatool" ]; then
 	install -m 0755 "$OBJ/system-extra/usr/local/bin/ipatool" "$T/bin/ipatool"
 fi
 
