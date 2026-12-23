@@ -109,6 +109,7 @@ tags yet, so the current work is one section.
 - AirDrop does not work yet while Wi-Fi is on 5 GHz
 - App Store pages in the phone's language
 - No second row of signal bars with one SIM
+- The App Store's progress ring moves during the whole download
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
