@@ -1639,9 +1639,9 @@ sender_identity_for_slot(int slot)
 	Class siCls = objc_getClass("TUSenderIdentity");
 	Class hCls = objc_getClass("TUHandle");
 	if (siCls == Nil) return nil;
-	NSString *country = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] lowercaseString] ?: @"cn";
-	NSString *name = slot == 2 ? @"副号" : @"主号";
-	NSString *small = slot == 2 ? @"副" : @"主";
+	NSString *country = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] lowercaseString] ?: @"us";
+	NSString *name = slot == 2 ? @"SIM 2" : @"SIM 1";
+	NSString *small = slot == 2 ? @"2" : @"1";
 	NSUUID *u = [[NSUUID alloc] initWithUUIDString:slot == 2 ? @"00000000-0000-0000-0000-000000000002" : @"00000000-0000-0000-0000-000000000001"];
 	id handle = hCls ? ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([hCls alloc],
 	    sel_registerName("initWithType:value:"), 2, @"") : nil;
@@ -1649,7 +1649,7 @@ sender_identity_for_slot(int slot)
 	SEL s5 = sel_registerName("initWithUUID:accountUUID:ISOCountryCode:localizedName:localizedShortName:localizedServiceName:handle:");
 	if ([siCls instancesRespondToSelector:s5]) {
 		cached = ((id (*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)([siCls alloc], s5,
-		    u, u, country, name, small, @"蜂窝网络", handle);
+		    u, u, country, name, small, @"Cellular", handle);
 	} else if ([siCls instancesRespondToSelector:s4]) {
 		cached = ((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)([siCls alloc], s4,
 		    u, u, name, small, handle);
@@ -1975,7 +1975,7 @@ static BOOL mp_dial_with_tu_request(id req)
 
 static IMP dialer_dial_req_was, uiapp_open_url_was;
 static IMP dialer_multi_sim_was, dialer_enable_sim_was, dialer_sel_si_was;
-static IMP keypad_handle_si_was, caui_current_was, tab_show_was;
+static IMP keypad_handle_si_was;
 
 static void
 mp_dialer_dial_req_fn(id self, SEL _cmd, id req)
@@ -2051,58 +2051,10 @@ mp_keypad_handle_si_fn(id self, SEL _cmd, id si)
 	}
 }
 
-static id
-mp_caui_current_fn(id self, SEL _cmd)
-{
-	(void)self;
-	(void)_cmd;
-	/* Classic 5-tab Phone UI (Favorites, Recents, Contacts, Keypad, Voicemail) */
-	return nil;
-}
-
-static void
-mp_tab_show_fn(id self, SEL _cmd, BOOL fav, BOOL rec, BOOL con, BOOL key, BOOL vm, BOOL prewarm, BOOL hosted)
-{
-	if (!prewarm && !hosted) {
-		fav = YES;
-		rec = YES;
-		con = YES;
-		key = YES;
-		vm = YES;
-	}
-	if (tab_show_was) {
-		((void (*)(id, SEL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL, BOOL))tab_show_was)(
-		    self, _cmd, fav, rec, con, key, vm, prewarm, hosted);
-	}
-}
-
 static void
 mp_ui_hooks_try(void)
 {
-	static bool did_caui, did_tab, did_dialer, did_keypad, did_app;
-	if (!did_caui) {
-		Class c = objc_getClass("CAUILayoutManager");
-		if (c != Nil) {
-			Method m = class_getInstanceMethod(c, sel_registerName("current"));
-			if (m) {
-				caui_current_was = method_setImplementation(m, (IMP)mp_caui_current_fn);
-				did_caui = true;
-				say("mp-ui: hooked -[CAUILayoutManager current] -> classic 5-tab");
-			}
-		}
-	}
-	if (!did_tab) {
-		Class c = objc_getClass("PhoneTabBarController");
-		if (c != Nil) {
-			Method m = class_getInstanceMethod(c,
-			    sel_registerName("showFavoritesTab:recentsTab:contactsTab:keypadTab:voicemailTab:prewarm:hostedInRemoteViewController:"));
-			if (m) {
-				tab_show_was = method_setImplementation(m, (IMP)mp_tab_show_fn);
-				did_tab = true;
-				say("mp-ui: hooked -[PhoneTabBarController showFavoritesTab:...]");
-			}
-		}
-	}
+	static bool did_dialer, did_keypad, did_app;
 	if (!did_dialer) {
 		Class c = objc_getClass("DialerController");
 		if (c != Nil) {

@@ -210,7 +210,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `surf_clear` | surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) |
-| `surf_pageable` | surf_pageable=0: keep large surface allocations inside KMA_DATA_SHARED |
+| `surf_pageable` | surf_pageable=1: large surfaces outside KMA_DATA_SHARED, mapped in the kernel only while it uses them (a mapping a frame: off until its cost at 120 Hz has been measured) |
 | `surf_sync` | surf_sync=0: a lock does not wait for the GPU, as before |
 | `surftrace` | surftrace=N: log the first N surfaces created (default 24). |
 | `surftrace_of` | surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for surftrace (then up to N of theirs), and what becomes of them is said as well: the ports made for them and who looks them up from a port (another program, which shows it: the window server for a layer). |

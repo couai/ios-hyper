@@ -2564,6 +2564,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 {
 	struct qrtr_control hello = { .command = QRTR_HELLO };
 	int found = -1, error;
+	uint32_t drops = 0;
 
 	switch (control->command) {
 	case QRTR_HELLO:
@@ -2574,7 +2575,6 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		printf("wifi: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
 		break;
 	case QRTR_NEW_SERVER:
-		uint32_t drops = 0;
 		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {

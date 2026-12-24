@@ -3930,6 +3930,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 	struct qrtr_control hello = { .command = QRTR_HELLO };
 	int found = -1, error;
 	uint32_t opening;
+	uint32_t drops = 0;
 
 	switch (control->command) {
 	case QRTR_HELLO:
@@ -3952,7 +3953,6 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		qrtr_announce_all(header->from_node);    /* (the name service's part: what we offer) */
 		break;
 	case QRTR_NEW_SERVER:
-		uint32_t drops = 0;
 		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {

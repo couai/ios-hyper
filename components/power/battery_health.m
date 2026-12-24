@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>

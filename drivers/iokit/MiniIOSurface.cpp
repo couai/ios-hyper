@@ -202,8 +202,9 @@ static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
-/* boot-arg surf_pageable=0: keep large surface allocations inside KMA_DATA_SHARED */
-static TUNABLE(uint32_t, gSurfacePageable, "surf_pageable", 1);
+/* boot-arg surf_pageable=1: large surfaces outside KMA_DATA_SHARED, mapped in the kernel only while it uses them (a mapping a
+ * frame: off until its cost at 120 Hz has been measured) */
+static TUNABLE(uint32_t, gSurfacePageable, "surf_pageable", 0);
 
 static inline bool
 minisurf_use_pageable(uint32_t cfg_pageable, vm_size_t bytes)

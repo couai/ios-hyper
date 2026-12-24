@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * mtlb_llvm35_upgrade.c — Zero-dependency pure-C11 lossless upgrader from legacy
  * Apple Metal AIR 1.x / LLVM 3.5 bitcode (MTLB v2.1 / v2.2) to modern LLVM 5.0+
@@ -1562,6 +1563,9 @@ static int cmp_u64(const void *a, const void *b) {
 
 int mtlb_upgrade_llvm35(const uint8_t *data, size_t len, uint8_t **out_buf, size_t *out_len) {
     if (!data || len < 88 || memcmp(data, "MTLB", 4) != 0) return 0;
+    /* the container's version, at 6 and 8: 2.1 and 2.2 hold LLVM 3.5 bitcode. Later ones (iOS 27's are 2.9) are left at once:
+     * reading one whole takes some 30 ms a megabyte, at every start of every app. */
+    if (rd16(data + 6) != 2 || rd16(data + 8) > 2) return 0;
 
     uint64_t fn_off   = rd64(data + 24), fn_sz   = rd64(data + 32);
     uint64_t pub_off  = rd64(data + 40), pub_sz  = rd64(data + 48);

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 #ifndef RW_BATTERY_HEALTH_CORE_H
 #define RW_BATTERY_HEALTH_CORE_H
 
