@@ -119,6 +119,7 @@ tags yet, so the current work is one section.
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again
+- Mobile data: more room for fast bursts, and the log says more when the modem crashes
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
