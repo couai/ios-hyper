@@ -373,7 +373,8 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	} else if (message == 0x20 && signal) {
 		next.legacy_reads = true;
 	}
-	if (signal && (next.nr_up || (next.nr_offered && radio == 8))) {
+	/* (2026-12-24, issue #19: with 4G only chosen, an offer is not 5G; a leg that is really measured still is) */
+	if (signal && (next.nr_up || (next.nr_offered && !next.nr_off && radio == 8))) {
 		radio = 12;
 	}
 	if (signal && level >= -150 && level <= -30) {
@@ -470,6 +471,7 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 		return;
 	}
 	if (client->bind_state != 2) return;
+	client->state.nr_off = client->nr_disable_mode == 3;    /* (here: the state belongs to the transport's thread) */
 	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
 		client->changed(client->context, &client->state);
 }

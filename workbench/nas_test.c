@@ -184,6 +184,8 @@ answer(uint8_t message, const struct tlv *tlvs, unsigned count)
 
 #define APPLY(state, message, ...) hakios_nas_apply(state, frame, answer(message, (const struct tlv[]){ __VA_ARGS__ }, \
 	sizeof((const struct tlv[]){ __VA_ARGS__ }) / sizeof(struct tlv)))
+#define RECEIVE(client, message, ...) nas_receive(client, 0, 7, frame, answer(message, (const struct tlv[]){ __VA_ARGS__ }, \
+	sizeof((const struct tlv[]){ __VA_ARGS__ }) / sizeof(struct tlv)))
 #define LTE_90  { 0x14, 6, { 0xc4, 0xf6, 0xa6, 0xff, 0, 0 } }           /* RSSI -60, RSRQ -10, RSRP -90 */
 #define NR_NONE { 0x17, 4, { 0x00, 0x80, 0, 0 } }                       /* the NR leg's strength: none (0x8000) */
 #define NR_81   { 0x17, 4, { 0xaf, 0xff, 0, 0 } }                       /* -81 dBm */
@@ -349,6 +351,28 @@ bind_and_mode(void)
 	CHECK(sent_modes == 1 && sent_questions == 1, "then sent once (modes %u, questions %u)", sent_modes, sent_questions);
 }
 
+/* 4G only chosen: a cell that offers 5G is LTE, a measured leg is still 5G; 5G again once it is allowed */
+static void
+offered_but_switched_off(void)
+{
+	static struct hakios_nas_client one;
+	struct { uint8_t mode, radio; } steps[] = { { 0, 12 }, { 3, 8 }, { 1, 12 }, { 3, 8 } };
+
+	CHECK(hakios_nas_client_open(&one, &modem, NULL, NULL) == 0, "open");
+	nas_server(&one, true, 3, 1, 1, 0, 7);
+	bind_answer(&one, 0);
+	registered_on_lte(&one.state);
+	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		(void)hakios_nas_client_set_5g(&one, steps[i].mode);
+		RECEIVE(&one, 0x4d, { 0x4e, 1, { 1 } }, { 0x4f, 1, { 0 } });
+		RECEIVE(&one, 0x4f, LTE_90, NR_NONE);
+		CHECK(one.state.radio_interface == steps[i].radio && one.state.dbm == -90, "mode %u: radio %u", steps[i].mode,
+		    one.state.radio_interface);
+	}
+	RECEIVE(&one, 0x4f, LTE_90, NR_81);
+	CHECK(one.state.radio_interface == 12, "a leg that is there is shown (radio %u)", one.state.radio_interface);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -357,6 +381,7 @@ main(int argc, char **argv)
 		{ "long_name", long_name }, { "utf16_chinese", utf16_chinese }, { "utf16_ascii", utf16_ascii },
 		{ "utf16_control", utf16_control }, { "latin1_not_utf16", latin1_not_utf16 }, { "utf16_cut_whole", utf16_cut_whole },
 		{ "plmn_ucs2", plmn_ucs2 }, { "lte_stays_lte", lte_stays_lte }, { "offered_is_5g", offered_is_5g },
+		{ "offered_but_switched_off", offered_but_switched_off },
 		{ "measured_leg", measured_leg }, { "no_radio_no_signal", no_radio_no_signal },
 		{ "bind_not_answered", bind_not_answered }, { "bind_refused", bind_refused }, { "bind_and_mode", bind_and_mode },
 	};
