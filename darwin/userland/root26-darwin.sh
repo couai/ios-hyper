@@ -743,7 +743,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF
