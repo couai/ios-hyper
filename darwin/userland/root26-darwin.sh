@@ -107,6 +107,10 @@ pac_strip "$OBJ/hakios-reboot-hyperos"
 $DYN -fobjc-arc -framework Foundation -framework UIKit -o "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/SwitchToHyperOS.m"
 pac_strip "$OBJ/SwitchToHyperOS"
 "$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/SwitchToHyperOS"
+# Apple USB Mode 1 usbmuxd TCP-over-USB multiplexer (/dev/hakios-usbmux -> 127.0.0.1:62078 etc.)
+$DYN -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
+pac_strip "$OBJ/hakios-usbmuxd"
+"$LDID" -S "$OBJ/hakios-usbmuxd"
 # ... and Control Center's Rear Display button (components/rear/rear_module.m), a module bundle
 $DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
 	-framework ControlCenterUIKit -o "$OBJ/RearDisplayModule" "$RN/../components/rear/rear_module.m"
@@ -167,6 +171,8 @@ with zipfile.ZipFile(out_ipa, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
     zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@3x.png', make_icon_png(180))
 PY
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
+cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
+chmod 755 "$T/bin/hakios-usbmuxd"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
@@ -482,6 +488,7 @@ with open(sys.argv[1], 'wb') as f:
 print('  job com.apple.mobile.lockdown: at load and kept alive, with libhakios-name.dylib')
 PY
 		echo "/hakios/lib/libhakios-name.dylib lockdownd" >> "$T/etc/inject.conf"
+		[ -f "$OBJ/libhakios-lockdown.dylib" ] && echo "/hakios/lib/libhakios-lockdown.dylib lockdownd remotepairingdeviced" >> "$T/etc/inject.conf"
 	else
 		rm -f "$J/com.apple.mobile.lockdown.plist"
 		echo "root26-darwin.sh: no $OBJ/libhakios-name.dylib (darwin/userland/inj26.sh): no job com.apple.mobile.lockdown" >&2
@@ -891,6 +898,19 @@ cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
 # daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
 # with notweaks=1)
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# Auto-enable SM8850 Apple USB Mode 1 (0x05AC:0x12A8) + hakios-usbmuxd after boot settles
+cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
+#!/hakios/bin/sh
+export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
+mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
+touch /private/var/hakios/lockdown_loopback_selftest
+sleep 6
+# (refused: another board, or the boot-arg usb=0)
+sysctl -w kern.hakios.usb_enable=2 || exit 0
+exec /hakios/bin/hakios-usbmuxd
+USBEOF
+chmod 755 "$T/bin/usb-autostart.sh"
+{ echo "/hakios/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
 # the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
 # launchd only with the boot-arg awdl=1
