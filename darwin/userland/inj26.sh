@@ -226,6 +226,11 @@ xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
 	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/appstore_corner_fix.c"
+# lockdownd pairing & USB service routing fix (for Apple USB Mode 1 / iTunes / 3uTools)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
+	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
+	-Wl,-undefined,dynamic_lookup \
+	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
 # ScreenTimeAgent DMFConnection reconnect storm fix & UsageTrackingAgent activity fix
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
 	-framework Foundation -lobjc \
