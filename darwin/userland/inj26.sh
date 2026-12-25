@@ -195,7 +195,19 @@ $DYN -I"$OBJ/files-gen" -fno-exceptions -fno-rtti -fobjc-weak -dynamiclib -insta
 # (2026-11-28, DIAGNOSTIC) Files' Recently Deleted: every trash / remove call and its end, in Files and fileproviderd
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-trashprobe.dylib -framework Foundation -lobjc -o "$O/libhakios-trashprobe.dylib" "$RN/../components/files/inject_trashprobe.m"
 # (ios-hyper) the libraries added after the first generation, with the options they are built with on the phone
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib -o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.c"
+AA_DIR=${XNUDEPS:-/root/xnu-12377-hakios-deps}/external/anisette-deps
+if [ -f "$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" ] && [ -f "$AA_DIR/arm64e/libmbedcrypto_arm64e.a" ]; then
+	xnu-clang++ -arch arm64e -isysroot "$SDK" -mios-version-min=16.0 --ld-path="$DARWIN_LD" -O2 -std=c++20 \
+		-fobjc-arc -DAPPLE_AUTH_STATIC_DEFINE \
+		-I"$AA_DIR/apple-auth/include" -I"$AA_DIR/arm64e/aa_inc" \
+		-dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib \
+		-framework CoreFoundation -framework Foundation -framework Security -lobjc \
+		-Wl,-undefined,dynamic_lookup \
+		-o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.mm" \
+		"$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" "$AA_DIR/arm64e/libmbedcrypto_arm64e.a"
+else
+	$DYN -dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib -o "$O/libhakios-assistantd.dylib" "$RN/../components/siri/inject_assistantd.c"
+fi
 # (ios-hyper) the speaker chains: Apple's N104 files from YOUR unpacked IPSW, edited by mktune.py (never in the repository)
 mkdir -p "$OBJ/audiotune-gen"
 python3 -I "$RN/../components/audiotune/mktune.py" "$IOS/rootfs/Library/Audio/Tunings/N104/VAD" "$OBJ/audiotune-gen/audiotune_files.h"
@@ -214,6 +226,14 @@ xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
 	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/appstore_corner_fix.c"
+# ScreenTimeAgent DMFConnection reconnect storm fix & UsageTrackingAgent activity fix
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
+	-framework Foundation -lobjc \
+	-o "$O/libhakios-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
+# sirittsd offline Chinese Vocalizer voice path remap + Osprey skip + AudioSession fallback
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
+	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
+	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
