@@ -225,10 +225,10 @@ sap_ctx_get_locked(id self, bool is_v1, bool create)
 }
 
 static void
-sap_ctx_erase(id self)
+sap_ctx_erase(const void *self)
 {
 	std::lock_guard<std::mutex> lk(g_sap_mu);
-	g_sap_sessions.erase((__bridge const void *)self);
+	g_sap_sessions.erase(self);
 }
 
 static NSError *
@@ -278,21 +278,23 @@ hk_v0_invalidate(id self, SEL _cmd)
 	}
 }
 
+/* self is a plain pointer in the two dealloc hooks: as an id, ARC keeps a reference over the original dealloc and
+ * releases it afterwards, on freed memory, and assistantd dies (2026-12-25, three times in one run) */
 static void
-hk_v1_dealloc(id self, SEL _cmd)
+hk_v1_dealloc(void *self, SEL _cmd)
 {
 	sap_ctx_erase(self);
 	if (g_v1_dealloc_orig != NULL) {
-		((void (*)(id, SEL))g_v1_dealloc_orig)(self, _cmd);
+		((void (*)(void *, SEL))g_v1_dealloc_orig)(self, _cmd);
 	}
 }
 
 static void
-hk_v0_dealloc(id self, SEL _cmd)
+hk_v0_dealloc(void *self, SEL _cmd)
 {
 	sap_ctx_erase(self);
 	if (g_v0_dealloc_orig != NULL) {
-		((void (*)(id, SEL))g_v0_dealloc_orig)(self, _cmd);
+		((void (*)(void *, SEL))g_v0_dealloc_orig)(self, _cmd);
 	}
 }
 
