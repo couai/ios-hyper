@@ -176,6 +176,7 @@ void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t b
 void hakios_gpu_report(const char *why);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
+void hakios_usbmux_init(void);
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */
