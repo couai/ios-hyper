@@ -231,7 +231,7 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/db/m2v\n' >> "$T/etc/var.skel"
 mkdir -p "$T/var/hakios_sapd"
 printf 'http://127.0.0.1:6969\n' > "$T/var/hakios_sapd/anisette_url.txt"
-printf 'd\t755\t0\t0\t/private/var/hakios_sapd\nd\t700\t0\t0\t/private/var/hakios_sapd/adi\nF\t644\t0\t0\t/private/var/hakios_sapd/anisette_url.txt\t/private/var/hakios_sapd/anisette_url.txt\nd\t755\t501\t501\t/private/var/hakios\nd\t755\t501\t501\t/private/var/hakios/fairplay\n' >> "$T/etc/var.skel"
+printf 'd\t755\t0\t0\t/private/var/hakios_sapd\nd\t700\t0\t0\t/private/var/hakios_sapd/adi\nF\t644\t0\t0\t/private/var/hakios_sapd/anisette_url.txt\t/var/hakios_sapd/anisette_url.txt\nd\t755\t501\t501\t/private/var/hakios\nd\t755\t501\t501\t/private/var/hakios/fairplay\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
 cat > "$T/etc/inject.conf" <<'CONF'
@@ -1073,7 +1073,7 @@ if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then
 	mkdir -p "$T/var/hakios"
 	install -m 0600 "$ENROLLMENT_SNAPSHOT" "$T/var/hakios/enrollment.snapshot"
 	printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
-	printf 'f\t600\t0\t0\t/private/var/hakios/enrollment.snapshot\t/var/hakios/enrollment.snapshot\n' >> $T/etc/var.skel
+	printf 'F\t600\t0\t0\t/private/var/hakios/enrollment.snapshot\t/var/hakios/enrollment.snapshot\n' >> $T/etc/var.skel
 fi
 # (ios-hyper) settings iOS itself changes later are put in place only where the phone has none yet ("F": /private/var is
 # kept on the flash between boots; "f" would put the image's copy back at every boot, init/init.c)

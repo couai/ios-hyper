@@ -133,6 +133,14 @@ tags yet, so the current work is one section.
   currents and has been tried on one phone only: use it at your own risk.** Without it nothing is written to the charger.
 - Settings: tap HyperOS to restart straight into HyperOS, without the boot menu. By jiuyan660.
 - An Android app (source) with a "Switch to iOS" button for HyperOS, also by jiuyan660
+- **Please update if you built `main` on 12-25 after Siri was added:** those builds lack ten parts, among them calls, sound tuning,
+  motion and App Store downloads. The build script had lost their lines; a check now catches that
+- **The App Store has Apple's own account page and sign-in**, with your initials on the button. A new row there, Decryption Key,
+  adds, replaces or resets `enrollment.snapshot` on the phone, without a new build
+- Downloads still use a separate sign-in: the window asks once, and now says why. One sign-in for both is being worked on
+- The App Store's account page no longer stays white for a minute at a normal start, and apps you got before show the cloud icon
+- The phone can make its own sign-in codes: a wrong path kept them from ever being asked for. Please read the warning in the
+  Apple ID guide before signing in
 
 ## 2026-12-24
 

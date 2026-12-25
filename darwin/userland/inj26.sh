@@ -213,7 +213,7 @@ FULLFSYNC_TMP=$(mktemp -d)
 xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 -dynamiclib -install_name /hakios/lib/libhakios-fullfsync.dylib \
 	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
-	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/appstore_corner_fix.c"
+	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/hakios_key.m" "$RN/../components/store/appstore_corner_fix.c"
 # lockdownd pairing & USB service routing fix (for Apple USB Mode 1 / iTunes / 3uTools)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
 	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
