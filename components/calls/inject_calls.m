@@ -1349,14 +1349,17 @@ ics_request_fullscreen_if_needed(void)
 	    ((BOOL (*)(id, SEL))objc_msgSend)(del, sel_registerName("isPresentingFullScreenCallUI"))) {
 		return;
 	}
+	/*
+	 * (2026-12-25) One of the two, not both. The second one's completion must be a real block: InCallService calls it without
+	 * looking (24A437), and with nil the call page crashed at the start of each call, leaving a call that could not be ended (#26).
+	 */
 	if ([del respondsToSelector:sel_registerName("bannerPresentationManagerShowFullscreenUI")]) {
 		say("ics: requesting fullscreen call UI via bannerPresentationManagerShowFullscreenUI");
 		((void (*)(id, SEL))objc_msgSend)(del, sel_registerName("bannerPresentationManagerShowFullscreenUI"));
-	}
-	if ([del respondsToSelector:sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:")]) {
+	} else if ([del respondsToSelector:sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:")]) {
 		say("ics: requesting fullscreen call UI via requestFullScreenSpringBoardPresentationWithCompletion:");
 		((void (*)(id, SEL, id))objc_msgSend)(del,
-		    sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:"), nil);
+		    sel_registerName("requestFullScreenSpringBoardPresentationWithCompletion:"), ^(__unused BOOL done) { });
 	}
 }
 
