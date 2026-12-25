@@ -104,9 +104,6 @@ pac_strip "$OBJ/bluetool"
 $DYN -o "$OBJ/hakios-reboot-hyperos" "$RN/../components/switch-os/ios/hakios_reboot_hyperos.c"
 pac_strip "$OBJ/hakios-reboot-hyperos"
 "$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/hakios-reboot-hyperos"
-$DYN -fobjc-arc -framework Foundation -framework UIKit -o "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/SwitchToHyperOS.m"
-pac_strip "$OBJ/SwitchToHyperOS"
-"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/SwitchToHyperOS"
 # Apple USB Mode 1 usbmuxd TCP-over-USB multiplexer (/dev/hakios-usbmux -> 127.0.0.1:62078 etc.)
 $DYN -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
 pac_strip "$OBJ/hakios-usbmuxd"
@@ -142,34 +139,6 @@ cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 cp "$OBJ/bluetool" "$T/bin/bluetool"
 cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
 chmod 4755 "$T/bin/hakios-reboot-hyperos"
-mkdir -p "$T/share/switch-os"
-python3 - "$OBJ/SwitchToHyperOS" "$RN/../components/switch-os/ios/Info.plist" "$T/share/switch-os/SwitchToHyperOS.ipa" <<'PY'
-import sys, zipfile, struct, zlib
-exe, plist, out_ipa = sys.argv[1:4]
-def make_icon_png(sz):
-    raw = bytearray()
-    for y in range(sz):
-        raw.append(0)
-        for x in range(sz):
-            dx, dy = (x - sz / 2.0) / (sz / 2.0), (y - sz / 2.0) / (sz / 2.0)
-            r = (dx * dx + dy * dy) ** 0.5
-            if 0.34 < r < 0.56 and not (dx > 0.15 and abs(dy) < 0.18):
-                raw.extend((255, 255, 255, 255))
-            else:
-                t = y / float(sz)
-                raw.extend((int(14 + 16 * t), int(116 + 38 * t), int(238 - 20 * t), 255))
-    def chunk(tag, data):
-        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
-    ihdr = struct.pack('>IIBBBBB', sz, sz, 8, 6, 0, 0, 0)
-    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b'')
-with zipfile.ZipFile(out_ipa, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-    zi = zipfile.ZipInfo('Payload/SwitchToHyperOS.app/SwitchToHyperOS')
-    zi.external_attr = 0o100755 << 16
-    zf.writestr(zi, open(exe, 'rb').read())
-    zf.write(plist, 'Payload/SwitchToHyperOS.app/Info.plist')
-    zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@2x.png', make_icon_png(120))
-    zf.writestr('Payload/SwitchToHyperOS.app/AppIcon60x60@3x.png', make_icon_png(180))
-PY
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
 cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
@@ -893,7 +862,7 @@ mkdir -p "$T/share/tweaks-icon"
 cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
 # (2026-12-20) and the picture of the GitHub row below it
 mkdir -p "$T/share/port-icon"
-cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
+cp "$RN/userland/port-icon/"*.png "$T/share/port-icon/"
 # (2026-12-17) the package manager's prefix: the programs its tweaks name listed for init's next boot, its packages' launch
 # daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
 # with notweaks=1)

@@ -126,6 +126,8 @@ tags yet, so the current work is one section.
 - The battery's level comes from its own gauge on the Xiaomi 17 Pro Max. By lakemonth.
 - Fast charging and wireless charging readings, off by default (`soccp=2`), also by lakemonth. **It sets charging voltages and
   currents and has been tried on one phone only: use it at your own risk.** Without it nothing is written to the charger.
+- Settings: tap HyperOS to restart straight into HyperOS, without the boot menu. By jiuyan660.
+- An Android app (source) with a "Switch to iOS" button for HyperOS, also by jiuyan660
 
 ## 2026-12-24
 
