@@ -23,6 +23,7 @@
 #include <sys/vnode.h>
 #include <sys/board/input.h>
 
+#include "board.h"
 #include "usbcdc/include/QcomXnuUsbDebug.h"
 
 extern void RedwoodUSBMuxStart(void);
@@ -287,10 +288,17 @@ static int
 hakios_usbmux_start_hw(bool want_apple)
 {
 	struct qcom_usb_debug_status ds;
+	uint32_t wanted = 1;
 	thread_t th;
 
 	if (usbmux_started) {
 		return 0;
+	}
+	/* boot-arg usb=0: iOS leaves the USB controller alone (default 1). The addresses are the SM8850's: no other SoC */
+	(void)PE_parse_boot_argn("usb", &wanted, sizeof(wanted));
+	if (wanted == 0 || !hakios_board_has(HAKIOS_HAS_MODEM_SM8850)) {
+		printf("usb: off (%s)\n", wanted == 0 ? "boot-arg usb=0" : "not an SM8850 board");
+		return ENOTSUP;
 	}
 	if (!qcom_usb_debug_init()) {
 		qcom_usb_debug_get_status(&ds);

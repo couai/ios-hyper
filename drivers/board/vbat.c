@@ -97,7 +97,7 @@ static LCK_GRP_DECLARE(vbat_lock_group, "hakios-vbat");
 static LCK_MTX_DECLARE(a94000_lock, &vbat_lock_group);
 static LCK_MTX_DECLARE(chg_state_lock, &vbat_lock_group);
 
-static uint32_t sc8585_want_ovpgate = 2; /* boot-arg ovpgate=0/1/2: default 2 (sc8581 safe OVP subset, never touches CHG_EN) */
+static uint32_t sc8585_want_ovpgate; /* boot-arg ovpgate=0/1/2: default 0, nothing written to the charger; 2 (sc8581 safe OVP subset, never touches CHG_EN) with soccp=2 */
 static bool sc8585_present;
 static bool sc8585_ovpgate_confirmed;
 static bool bq_live_valid;
@@ -1261,7 +1261,7 @@ vbat_find_usbin(void)
 void
 hakios_vbat_init(void)
 {
-	uint32_t wanted = 0;
+	uint32_t wanted = 0, soccp = 0;
 	thread_t thread;
 	bool found = false;
 
@@ -1274,6 +1274,9 @@ hakios_vbat_init(void)
 	 * cable in is charging, as before 2026-12-14 */
 	PE_parse_boot_argn("vbat_iin_charging", &iin_charging, sizeof(iin_charging));
 	iin_charging = iin_charging > 0x7fff ? 0x7fff : iin_charging;
+	/* the battery's level only reads: the charger's limits are changed for fast charging alone (soccp=2), or when asked */
+	PE_parse_boot_argn("soccp", &soccp, sizeof(soccp));
+	sc8585_want_ovpgate = soccp >= 2 ? 2 : 0;
 	PE_parse_boot_argn("ovpgate", &sc8585_want_ovpgate, sizeof(sc8585_want_ovpgate));
 	if (hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0) {
 		say("vbat: disabled: the SoC file's spmi { } does not say where the arbiter is\n");
