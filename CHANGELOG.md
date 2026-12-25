@@ -118,9 +118,21 @@ tags yet, so the current work is one section.
 
 ## 2026-12-25
 
+- **Siri answers**, by voice, in English and Chinese. By jiuyan660. It needs a new system image (the voices are in it) and
+  `external/redwood/build.sh`. Your requests go to Apple as on an iPhone, and Siri proves itself to Apple's servers with a
+  made-up device: **what Apple makes of that for your Apple Account is not known; leave Siri off if you do not want the risk.**
+- Settings > Apps opens, Screen Time records the use of apps again (on by default, `ENABLE_SCREENTIME=0` leaves it out), and the
+  Maps widget draws its map. Also by jiuyan660.
 - **The call page opens again.** Since the merge of 12-24 it crashed as soon as a call started, and the call could not be ended on
   the screen. Please update if you built `main` since then.
 - **Screenshots have their preview and Markup.** The app that shows them had no access to the GPU and stopped at once.
+- **A computer sees the phone over the cable** (Xiaomi 17 Pro Max), as it does an iPhone: pairing, iTunes, Finder, 3uTools. By
+  jiuyan660. It starts by itself; the boot argument `usb=0` switches it off, and the loader's live log over USB is there only then.
+- The battery's level comes from its own gauge on the Xiaomi 17 Pro Max. By lakemonth.
+- Fast charging and wireless charging readings, off by default (`soccp=2`), also by lakemonth. **It sets charging voltages and
+  currents and has been tried on one phone only: use it at your own risk.** Without it nothing is written to the charger.
+- Settings: tap HyperOS to restart straight into HyperOS, without the boot menu. By jiuyan660.
+- An Android app (source) with a "Switch to iOS" button for HyperOS, also by jiuyan660
 
 ## 2026-12-24
 

@@ -93,7 +93,7 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 
 ## Not yet
 
-- Siri and Apple Intelligence.
+- Apple Intelligence.
 - USB to a computer while iOS runs.
 - The battery percentage is an estimate from the battery's voltage.
 - Pedometer (step counting), NFC reader.

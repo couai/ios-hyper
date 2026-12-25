@@ -100,6 +100,14 @@ pac_strip "$OBJ/icloud_label"
 $DYN -framework CoreFoundation -framework IOKit -o "$OBJ/bluetool" "$RN/../components/bluetooth/bluetool.c"
 pac_strip "$OBJ/bluetool"
 "$LDID" -S"$RN/../components/bluetooth/bluetool.entitlements" "$OBJ/bluetool"
+# (popsicle) one-tap switch back to HyperOS (writes IOSHNEXTand wish via kern.hakios.switch_hyperos and reboots)
+$DYN -o "$OBJ/hakios-reboot-hyperos" "$RN/../components/switch-os/ios/hakios_reboot_hyperos.c"
+pac_strip "$OBJ/hakios-reboot-hyperos"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/hakios-reboot-hyperos"
+# Apple USB Mode 1 usbmuxd TCP-over-USB multiplexer (/dev/hakios-usbmux -> 127.0.0.1:62078 etc.)
+$DYN -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
+pac_strip "$OBJ/hakios-usbmuxd"
+"$LDID" -S "$OBJ/hakios-usbmuxd"
 # ... and Control Center's Rear Display button (components/rear/rear_module.m), a module bundle
 $DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
 	-framework ControlCenterUIKit -o "$OBJ/RearDisplayModule" "$RN/../components/rear/rear_module.m"
@@ -129,7 +137,11 @@ cp "$OBJ/reard" "$T/bin/reard"
 cp "$OBJ/locsim" "$T/bin/locsim"
 cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 cp "$OBJ/bluetool" "$T/bin/bluetool"
+cp "$OBJ/hakios-reboot-hyperos" "$T/bin/hakios-reboot-hyperos"
+chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
+cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
+chmod 755 "$T/bin/hakios-usbmuxd"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
@@ -445,6 +457,7 @@ with open(sys.argv[1], 'wb') as f:
 print('  job com.apple.mobile.lockdown: at load and kept alive, with libhakios-name.dylib')
 PY
 		echo "/hakios/lib/libhakios-name.dylib lockdownd" >> "$T/etc/inject.conf"
+		[ -f "$OBJ/libhakios-lockdown.dylib" ] && echo "/hakios/lib/libhakios-lockdown.dylib lockdownd remotepairingdeviced" >> "$T/etc/inject.conf"
 	else
 		rm -f "$J/com.apple.mobile.lockdown.plist"
 		echo "root26-darwin.sh: no $OBJ/libhakios-name.dylib (darwin/userland/inj26.sh): no job com.apple.mobile.lockdown" >&2
@@ -488,7 +501,7 @@ PY
 # (2026-12-18) findmydeviced SIGABRT-loops 25-30x/10min without Apple FindMy hardware lock; disable with findmybeaconingd to save CPU/heat and avoid abnormal FindMy server pings.
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices \
     com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd \
-    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd; do
+    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd com.apple.managedappdistributiond; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
@@ -743,6 +756,8 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
+/hakios/lib/libhakios-sirittsd.dylib sirittsd
+/hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
@@ -849,11 +864,24 @@ mkdir -p "$T/share/tweaks-icon"
 cp "$RN/userland/tweaks-icon/"tweak*.png "$T/share/tweaks-icon/"
 # (2026-12-20) and the picture of the GitHub row below it
 mkdir -p "$T/share/port-icon"
-cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
+cp "$RN/userland/port-icon/"*.png "$T/share/port-icon/"
 # (2026-12-17) the package manager's prefix: the programs its tweaks name listed for init's next boot, its packages' launch
 # daemons started, both again whenever a package changes them (components/tweaks/jbsetup.c; nothing without a prefix or
 # with notweaks=1)
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# Auto-enable SM8850 Apple USB Mode 1 (0x05AC:0x12A8) + hakios-usbmuxd after boot settles
+cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
+mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
+touch /private/var/hakios/lockdown_loopback_selftest
+sleep 6
+# (refused: another board, or the boot-arg usb=0)
+sysctl -w kern.hakios.usb_enable=2 || exit 0
+exec /hakios/bin/hakios-usbmuxd
+USBEOF
+chmod 755 "$T/bin/usb-autostart.sh"
+{ echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
 # the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
 # launchd only with the boot-arg awdl=1
@@ -875,6 +903,57 @@ PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.airplayd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  AirPlay: airplayd with its sound plug-in"
 fi
+# ScreenTimeAgent: enabled by default together with libhakios-screentime.dylib, which stops the
+# DMFConnection -> com.apple.dmd busy reconnect loop (dropping CPU from ~98% to 0.0%).
+# Set ENABLE_SCREENTIME=0 to disable.
+if [ "${ENABLE_SCREENTIME:-1}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" "$T/LaunchDaemons/com.apple.ScreenTimeAgent.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  ScreenTime: com.apple.ScreenTimeAgent registered via jbsetup job (with libhakios-screentime.dylib)"
+fi
+# Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
+# com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'
+# await AppDistributor.shouldShowAppInstallationSettings(), leaving Settings > Apps blank.
+cat > "$T/bin/settings-apps-fix.sh" <<'APPSFIXEOF'
+#!/hakios/bin/sh
+# waits for /var/jb and its launchctl (iOS 27 has no /bin/launchctl)
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
+LCTL=""
+i=0
+while [ $i -lt 30 ]; do
+	for c in /var/jb/usr/bin/launchctl /var/jb/bin/launchctl /bin/launchctl; do
+		if [ -x "$c" ]; then
+			LCTL="$c"
+			break
+		fi
+	done
+	[ -n "$LCTL" ] && break
+	sleep 2
+	i=$((i + 1))
+done
+if [ -n "$LCTL" ]; then
+	sleep 3
+	"$LCTL" remove com.apple.managedappdistributiond 2>/dev/null && echo "settings-apps: managedappdistributiond off" || echo "settings-apps: managedappdistributiond was not running"
+	killall -9 managedappdistributiond 2>/dev/null || true
+	if [ -f /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist ]; then
+		if ! "$LCTL" list 2>/dev/null | grep -q 'com\.apple\.ScreenTimeAgent$'; then
+			"$LCTL" load /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist 2>/dev/null || true
+		fi
+	fi
+fi
+APPSFIXEOF
+chmod 755 "$T/bin/settings-apps-fix.sh"
+{ echo "/hakios/bin/sh /hakios/bin/settings-apps-fix.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (popsicle, 11-23) our own tweaks for iOS 27 (TWEAKS27=DIR of .debs, default ~/port/tweaks27/debs): installed by dpkg at
 # boot when their version is new (darwin/userland/tweaks-install.sh)
 TWEAKS27=${TWEAKS27:-}
