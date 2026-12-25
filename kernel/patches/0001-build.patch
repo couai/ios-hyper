@@ -67,7 +67,7 @@ diff --git a/SETUP/kextsymboltool/kextsymboltool.c b/SETUP/kextsymboltool/kextsy
 diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 --- a/bsd/conf/Makefile.arm64
 +++ b/bsd/conf/Makefile.arm64
-@@ -5,6 +5,21 @@
+@@ -5,6 +5,22 @@
  # Inline assembly doesn't interact well with LTO
  fbt_arm.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
  
@@ -86,7 +86,8 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 +QcomUsbScreenshot.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
 +QcomXnuUsbDebug.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
 +hakios_usbmux.o_CFLAGS_ADD += $(USBCDC_CFLAGS)
-+ kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
++
+ kern_csr.o_INCFLAGS += -I$(SRCROOT)/osfmk
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/files b/bsd/conf/files
@@ -190,7 +191,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +238,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +246,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -205,7 +206,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +471,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +479,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -213,7 +214,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +495,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +503,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -270,7 +271,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
-@@ -111,8 +125,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
