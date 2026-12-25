@@ -948,7 +948,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `soccp` | ovpgate=0/1/2: default 0, nothing written to the charger; 2 (sc8581 safe OVP subset, never touches CHG_EN) with soccp=2 |
 | `vbat` | popsicle's battery level from its voltage (boot-arg vbat=1), ported 2026-11-23 from the 16.5 kernel's hakios.buttons.c (vbat=1 there), on board/spmi.h. |
 | `vbat_iin_charging` | vbat_iin_charging: the input current's code from which charge goes in; 0 = on the cable is charging |
-| `vbat_load_mv` | vbat_load_mv: calibrated for popsicle 4.5V cell (4092 mV -> 72%) |
+| `vbat_load_mv` | vbat_load_mv: the sag under load added back (see vbat_look) |
 
 ### `bsd/kern/kern_exec.c`
 

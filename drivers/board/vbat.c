@@ -132,7 +132,7 @@ static int adc_live_volt_mv;
 #define CABLE_LOOK_MS           1000            /* how often the cable is looked at between two looks at the battery */
 
 static struct hakios_spmi arb;
-static uint32_t load_mv = 25;           /* boot-arg vbat_load_mv: calibrated for popsicle 4.5V cell (4092 mV -> 72%) */
+static uint32_t load_mv = 105;          /* boot-arg vbat_load_mv: the sag under load added back (see vbat_look) */
 static uint32_t iin_charging = VBAT_IIN_CHARGING;  /* boot-arg vbat_iin_charging: the input current's code from which charge goes in; 0 = on the cable is charging */
 static uint16_t adc_channel;
 static vm_offset_t adc_write;
