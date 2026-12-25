@@ -863,7 +863,7 @@ cp "$RN/userland/port-icon/"github*.png "$T/share/port-icon/"
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # Auto-enable SM8850 Apple USB Mode 1 (0x05AC:0x12A8) + hakios-usbmuxd after boot settles
 cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
-#!/hakios/bin/sh
+#!/var/jb/bin/sh
 export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
 mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
 touch /private/var/hakios/lockdown_loopback_selftest
@@ -873,7 +873,7 @@ sysctl -w kern.hakios.usb_enable=2 || exit 0
 exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
-{ echo "/hakios/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
 # the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
 # launchd only with the boot-arg awdl=1
