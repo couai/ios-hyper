@@ -118,6 +118,11 @@ tags yet, so the current work is one section.
 
 ## 2026-12-25
 
+- **Siri answers**, by voice, in English and Chinese. By jiuyan660. It needs a new system image (the voices are in it) and
+  `external/redwood/build.sh`. Your requests go to Apple as on an iPhone, and Siri proves itself to Apple's servers with a
+  made-up device: **what Apple makes of that for your Apple Account is not known; leave Siri off if you do not want the risk.**
+- Settings > Apps opens, Screen Time records the use of apps again (on by default, `ENABLE_SCREENTIME=0` leaves it out), and the
+  Maps widget draws its map. Also by jiuyan660.
 - **The call page opens again.** Since the merge of 12-24 it crashed as soon as a call started, and the call could not be ended on
   the screen. Please update if you built `main` since then.
 - **Screenshots have their preview and Markup.** The app that shows them had no access to the GPU and stopped at once.

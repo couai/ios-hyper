@@ -16,6 +16,8 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <apple_auth/core.hpp>
+#include <CommonCrypto/CommonDigest.h>
+#include <uuid/uuid.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -156,7 +158,31 @@ hk_mach_msg(mach_msg_header_t *msg, mach_msg_option_t option, mach_msg_size_t se
 static CFStringRef
 hk_IDSCopyLocalDeviceUniqueID(void)
 {
-	return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("HAKIOS-LOCAL-IDS-DEVICE-0001"));
+	/* one id per phone, always the same on it: a UUID made from the hash of the phone's own UniqueDeviceID (never
+	 * that id itself); a random one for this run when MobileGestalt gives none */
+	static CFStringRef cached;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		CFStringRef (*answer)(CFStringRef) = (CFStringRef (*)(CFStringRef))dlsym(
+		    dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY), "MGCopyAnswer");
+		NSString *udid = answer != NULL ? (__bridge_transfer NSString *)answer(CFSTR("UniqueDeviceID")) : nil;
+		uuid_t u;
+
+		if ([udid isKindOfClass:NSString.class] && udid.length > 0) {
+			NSData *d = [[@"ios-hyper.siri.ids:" stringByAppendingString:udid] dataUsingEncoding:NSUTF8StringEncoding];
+			unsigned char h[CC_SHA256_DIGEST_LENGTH];
+
+			CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+			memcpy(u, h, sizeof(u));
+			u[6] = (u[6] & 0x0f) | 0x50;
+			u[8] = (u[8] & 0x3f) | 0x80;
+		} else {
+			uuid_generate_random(u);
+		}
+		cached = (CFStringRef)CFBridgingRetain([[NSUUID alloc] initWithUUIDBytes:u].UUIDString);
+	});
+	return CFStringCreateCopy(kCFAllocatorDefault, cached);
 }
 
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
@@ -510,9 +536,9 @@ hk_cs_start_recording(id self, SEL _cmd, NSDictionary *settings, NSError **error
 
 /* Without on-device endpointer assets, Siri enables server-side endpointing which waits ~5.6 s of
  * trailing silence after the last partial recognition before finalizing. Triggering stopSpeechWithOptions:nil
- * after 850 ms of stable partial results cuts response latency to ~1 s without interrupting long utterances
+ * after 1.5 s of stable partial results answers sooner, and leaves room for a pause while speaking (850 ms did not)
  * or affecting keyboard dictation (ADDictationConnection is untouched). */
-static const int64_t kAutoEndpointDelayNs = 850LL * NSEC_PER_MSEC;
+static const int64_t kAutoEndpointDelayNs = 1500LL * NSEC_PER_MSEC;
 static _Atomic uint64_t g_ep_gen = 0;
 static IMP g_ad_partial_orig = NULL;
 static IMP g_ad_recognized_orig = NULL;

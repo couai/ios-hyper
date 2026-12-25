@@ -926,7 +926,8 @@ fi
 # await AppDistributor.shouldShowAppInstallationSettings(), leaving Settings > Apps blank.
 cat > "$T/bin/settings-apps-fix.sh" <<'APPSFIXEOF'
 #!/hakios/bin/sh
-# 等待 /var/jb 挂载完成并找到可用的 launchctl（iOS 27 原生无 /bin/launchctl）
+# waits for /var/jb and its launchctl (iOS 27 has no /bin/launchctl)
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LCTL=""
 i=0
 while [ $i -lt 30 ]; do
@@ -942,7 +943,7 @@ while [ $i -lt 30 ]; do
 done
 if [ -n "$LCTL" ]; then
 	sleep 3
-	"$LCTL" remove com.apple.managedappdistributiond 2>/dev/null || true
+	"$LCTL" remove com.apple.managedappdistributiond 2>/dev/null && echo "settings-apps: managedappdistributiond off" || echo "settings-apps: managedappdistributiond was not running"
 	killall -9 managedappdistributiond 2>/dev/null || true
 	if [ -f /hakios/LaunchDaemons/com.apple.ScreenTimeAgent.plist ]; then
 		if ! "$LCTL" list 2>/dev/null | grep -q 'com\.apple\.ScreenTimeAgent$'; then
