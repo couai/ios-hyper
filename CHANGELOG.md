@@ -147,6 +147,8 @@ tags yet, so the current work is one section.
 - Wi-Fi: up to 128 networks of a scan are kept instead of 32. In crowded places the list was full at every scan and the weakest
   networks, mostly 5 GHz ones, were left out. Each channel is now listened to for two beacons instead of one, so a scan
   takes a few seconds longer (#32).
+- The Home Screen no longer restarts by itself on some starts: the saved device settings were thrown away whenever the loader had
+  picked another memory address
 
 ## 2026-12-24
 
