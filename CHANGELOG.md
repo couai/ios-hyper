@@ -180,6 +180,7 @@ tags yet, so the current work is one section.
 - App Store shows Update for installed apps
 - Family icon on the App Store account page matches the others
 - App Store download circle moves from the start
+- Wi-Fi: networks with an odd announcement are no longer left out of the list (a possible fix for 5 GHz at 160 MHz, #32)
 - AirPods and Bluetooth headsets control playback: play, pause, next and previous song (by lakemonth, #35)
 
 ## 2026-12-24
