@@ -142,6 +142,12 @@ tags yet, so the current work is one section.
 - The phone can make its own sign-in codes: a wrong path kept them from ever being asked for. Please read the warning in the
   Apple ID guide before signing in
 
+## 2026-12-26
+
+- Wi-Fi: up to 128 networks of a scan are kept instead of 32. In crowded places the list was full at every scan and the weakest
+  networks, mostly 5 GHz ones, were left out. Each channel is now listened to for two beacons instead of one, so a scan
+  takes a few seconds longer (#32).
+
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again
