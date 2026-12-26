@@ -2290,7 +2290,7 @@ hm_m2v_missing(const char *class, const char *selector)
  * the screenshot was taken (PencilKit's PKMetalResourceHandler: no function "paint_kernel", setComputeFunction: with nil). The
  * other one is Markup in Photos and Files. */
 /* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (siri_look=1). */
-#define HM_SHOWN        "cameracaptured,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.MapKit.SnapshotService,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"\
+#define HM_SHOWN        "cameracaptured,com.apple.photos.ImageConversionService,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.MapKit.SnapshotService,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"\
         "ScreenshotServicesService,MarkupPrivateExtension,SpringBoard,Siri,SystemVoiceAssistant,IntelligentLight,Camera," HM_POSTERS
 
 /*
