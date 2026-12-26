@@ -227,6 +227,12 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
 	-framework Foundation -lobjc \
 	-o "$O/libhakios-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
+# spaceattributiond sleeps in place of being started again every 10 s (components/storage/space_idle.m)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spaceidle.dylib -framework Foundation -lobjc -o "$O/libhakios-spaceidle.dylib" "$RN/../components/storage/space_idle.m"
+# PerfPowerServices / powerlogHelperd curated operator whitelist + CPU watchdog (battery usage graphs)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-powerlog.dylib \
+	-framework Foundation -framework CoreFoundation -lobjc \
+	-o "$O/libhakios-powerlog.dylib" "$RN/../components/power/inject_powerlog.m"
 # sirittsd: the voice of the system image instead of Apple's online ones, a valid audio session
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
