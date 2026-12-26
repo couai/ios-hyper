@@ -507,6 +507,119 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+/*
+ * (2026-12-26) A video's encoder. Camera asks for HEVC, which here is Apple's software encoder (below, meant for photographs): at
+ * 1920x1080 its first picture came 7.6 s after the recording began, the graph gave up on it 10 s after the stop, and the video was
+ * lost with cameracaptured. Videos are H.264 instead, by the encoder screen recording has (components/video/src/vtparavirt.c),
+ * where that library is loaded. The settings are AVFoundation's, by name; photographs do not come this way.
+ * The file /private/var/tmp/camera-hevc leaves them as they were asked for.
+ */
+typedef id (*compressor_init_fn)(id, SEL, CFDictionaryRef, bool, bool, double, bool, int, id);
+static compressor_init_fn original_compressor_init;
+
+static CFDictionaryRef
+h264_settings(CFDictionaryRef asked)
+{
+	CFTypeRef codec = CFDictionaryGetValue(asked, CFSTR("AVVideoCodecKey")), inner;
+
+	if (codec == NULL || !CFEqual(codec, CFSTR("hvc1")) || access("/private/var/tmp/camera-hevc", F_OK) == 0) {
+		return NULL;
+	}
+	bool (*in_guest)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "VTParavirtualizationIsRunningInGuest");
+
+	if (in_guest == NULL || !in_guest()) {
+		say("hakios: cameracaptured: no paravirtual encoder here: a video stays HEVC\n");
+		return NULL;
+	}
+	CFMutableDictionaryRef settings = CFDictionaryCreateMutableCopy(NULL, 0, asked);
+
+	CFDictionarySetValue(settings, CFSTR("AVVideoCodecKey"), CFSTR("avc1"));
+	inner = CFDictionaryGetValue(asked, CFSTR("AVVideoCompressionPropertiesKey"));
+	if (inner != NULL && CFGetTypeID(inner) == CFDictionaryGetTypeID()) {
+		CFMutableDictionaryRef properties = CFDictionaryCreateMutableCopy(NULL, 0, inner);
+		CFTypeRef rate = CFDictionaryGetValue(properties, CFSTR("AverageBitRate"));
+		double bits;
+
+		/* (HEVC's profile is none of H.264's; and H.264 wants more bits for the same picture) */
+		if (CFDictionaryContainsKey(properties, CFSTR("ProfileLevel"))) {
+			CFDictionarySetValue(properties, CFSTR("ProfileLevel"), CFSTR("H264_High_AutoLevel"));
+		}
+		CFDictionarySetValue(properties, CFSTR("AllowFrameReordering"), kCFBooleanFalse);
+		if (rate != NULL && CFGetTypeID(rate) == CFNumberGetTypeID() && CFNumberGetValue(rate, kCFNumberDoubleType, &bits)) {
+			CFNumberRef more;
+
+			bits *= 1.8;
+			more = CFNumberCreate(NULL, kCFNumberDoubleType, &bits);
+			CFDictionarySetValue(properties, CFSTR("AverageBitRate"), more);
+			CFRelease(more);
+		}
+		CFDictionarySetValue(settings, CFSTR("AVVideoCompressionPropertiesKey"), properties);
+		CFRelease(properties);
+	}
+	return settings;
+}
+
+static id
+compressor_init(id self, SEL sel, CFDictionaryRef asked, bool over_capture, bool stereo, double rate, bool delayed, int lossy, id cameras)
+{
+	CFDictionaryRef settings = asked != NULL && CFGetTypeID(asked) == CFDictionaryGetTypeID() ? h264_settings(asked) : NULL;
+	id made = original_compressor_init(self, sel, settings != NULL ? settings : asked, over_capture, stereo, rate, delayed, lossy, cameras);
+
+	if (settings != NULL) {
+		say("hakios: cameracaptured: a video as H.264 (the paravirtual encoder), not HEVC\n");
+		CFRelease(settings);
+	}
+	return made;
+}
+
+/*
+ * The start of a recording brings its own settings, attached to its first picture ("RecordingVideoSettings"), and where they are
+ * not the node's they take their place: so those too, before the node sees them. (-_createCompressionSession itself is called
+ * directly, not by message: it cannot be replaced.) The others in there, by name, are its companion tracks' settings.
+ */
+static void (*original_compressor_render)(id, SEL, void *, id);
+
+static void
+compressor_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	CFTypeRef asked = sample_buffer != NULL ? CMGetAttachment(sample_buffer, CFSTR("RecordingVideoSettings"), NULL) : NULL;
+
+	if (asked != NULL && CFGetTypeID(asked) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef settings = h264_settings(asked);
+
+		if (settings != NULL) {
+			CMSetAttachment(sample_buffer, CFSTR("RecordingVideoSettings"), settings, kCMAttachmentMode_ShouldPropagate);
+			CFRelease(settings);
+			say("hakios: cameracaptured: a recording's video encoder is H.264\n");
+		}
+	}
+	original_compressor_render(self, sel, sample_buffer, input);
+}
+
+/* the frame rate is a float or a double in d0: passed on untouched as a double, it is right either way */
+static void
+video_encoder(void)
+{
+	static const char name[] = "initWithCompressionSettings:overCaptureEnabled:stereoVideoCompressionEnabled:maxVideoFrameRate:"
+	    "delayedCompressorCleanupEnabled:maxLossyCompressionLevel:cameraInfoByPortType:";
+	static const char *const known[] = { "@@:@BBfBi@", "@@:@BBdBi@", "@@:@BBfBI@", "@@:@BBdBI@" };
+	Class cls = objc_getClass("BWVideoCompressorNode");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+	IMP was;
+
+	if (replace("BWVideoCompressorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)compressor_render, &was)) {
+		original_compressor_render = (void (*)(id, SEL, void *, id))was;
+	}
+	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+		if (types_are(m, known[i])) {
+			original_compressor_init = (compressor_init_fn)method_getImplementation(m);
+			method_setImplementation(m, (IMP)compressor_init);
+			return;
+		}
+	}
+	say("hakios: cameracaptured: the video compressor's init is %s: videos stay HEVC\n", m ? method_getTypeEncoding(m) : "not here");
+}
+
 static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
 
 static void
@@ -550,6 +663,7 @@ camera_init(void)
 	    (IMP)no_prewarm, NULL);
 	preview_path();
 	register_hevc_encoder();
+	video_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 

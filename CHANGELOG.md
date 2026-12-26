@@ -158,6 +158,9 @@ tags yet, so the current work is one section.
   Leave the switches on that page alone: they are Apple's own and could start Apple's sign-up with your Apple ID.
 - Wi-Fi: some routers make the Wi-Fi chip announce a block-ack session right after the phone joins. The driver took that notice for
   an error and Wi-Fi went down. It is accepted now. Found and fixed by lakemonth.
+- Camera: videos are saved again. Camera asked for HEVC, which here is Apple's software encoder: its first picture came seconds
+  after the recording began, and the file was never finished. Videos are now H.264, by the encoder screen recording uses.
+  The file `/private/var/tmp/camera-hevc` turns this off.
 
 ## 2026-12-24
 
