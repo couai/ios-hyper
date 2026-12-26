@@ -243,6 +243,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-installer.dylib SpringBoard
 /hakios/lib/libhakios-homescreen.dylib SpringBoard
 /hakios/lib/libhakios-tweakprefs.dylib Preferences
+/hakios/lib/libhakios-sirilook.dylib SpringBoard Preferences Siri SystemVoiceAssistant
+/hakios/lib/libhakios-sirilook-settings.dylib Preferences
 /hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
 /hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences

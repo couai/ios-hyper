@@ -142,6 +142,20 @@ tags yet, so the current work is one section.
 - The phone can make its own sign-in codes: a wrong path kept them from ever being asked for. Please read the warning in the
   Apple ID guide before signing in
 
+## 2026-12-26
+
+- Wi-Fi: up to 128 networks of a scan are kept instead of 32. In crowded places the list was full at every scan and the weakest
+  networks, mostly 5 GHz ones, were left out. Each channel is now listened to for two beacons instead of one, so a scan
+  takes a few seconds longer (#32).
+- The Home Screen no longer restarts by itself on some starts: the saved device settings were thrown away whenever the loader had
+  picked another memory address
+- New option, off by default: `siri_look=1` (build with `BOOT_ARGS_EXTRA="siri_look=1"`) gives Siri iOS 27's own Apple Intelligence
+  look: the light around the screen, the new icon in Settings and the new Siri page. **It is the look only.** Siri answers as
+  before; rewriting, summaries and the smarter Siri do not work, because Apple's models are locked and do not open on this phone.
+  Leave the switches on that page alone: they are Apple's own and could start Apple's sign-up with your Apple ID.
+- Wi-Fi: some routers make the Wi-Fi chip announce a block-ack session right after the phone joins. The driver took that notice for
+  an error and Wi-Fi went down. It is accepted now. Found and fixed by lakemonth.
+
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again
