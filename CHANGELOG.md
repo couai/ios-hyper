@@ -179,6 +179,7 @@ tags yet, so the current work is one section.
   applies to the status bar in apps too.
 - App Store shows Update for installed apps
 - Family icon on the App Store account page matches the others
+- App Store download circle moves from the start
 - AirPods and Bluetooth headsets control playback: play, pause, next and previous song (by lakemonth, #35)
 
 ## 2026-12-24
