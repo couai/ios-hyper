@@ -93,7 +93,7 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 
 ## Not yet
 
-- Apple Intelligence.
+- Apple Intelligence. Its look can be switched on (`siri_look=1`, off by default), without the features behind it.
 - Pedometer (step counting), NFC reader.
 - CarPlay, Touch ID
 - Dual SIM support
