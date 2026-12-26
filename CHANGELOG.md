@@ -167,6 +167,8 @@ tags yet, so the current work is one section.
 - OpenGL games run faster: the GPU puts each picture on the screen itself (Minecraft: about 48 to 60 frames a second on a Xiaomi
   17 Pro Max). `gl_direct=0` turns this off.
 - Photos: the helper that converts pictures no longer crashes
+- The Dynamic Island and the status bar sit 2 points higher, closer to the camera (by lakemonth, #33). A height you set yourself now
+  applies to the status bar in apps too.
 
 ## 2026-12-24
 

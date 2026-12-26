@@ -9,6 +9,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach-o/dyld.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
@@ -319,6 +320,32 @@ static const char *const sb_y_classes[2] = { "STUIStatusBar", "_UIStatusBar" };
 typedef struct { double a, b, c, d, tx, ty; } sb_xform_t;
 #define SB_DEFAULT_Y_SHIFT (-2.0)
 
+/* The settings file is out of reach of an app's sandbox, so SpringBoard, which reads it, leaves the points as this
+ * notification's state for the apps to take: hundredths of a point, from SB_Y_ZERO (state 0: nobody said). */
+#define SB_Y_STATE  "com.ioshyper.statusbar.y"
+#define SB_Y_ZERO   1000000.0
+
+static double
+statusbar_y_shared(double points)
+{
+	static int token = -1;     /* kept: the state lives as long as a registration does */
+	const char *name = getprogname();
+	uint64_t state = 0;
+
+	if (token == -1 && notify_register_check(SB_Y_STATE, &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return points;
+	}
+	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
+		if (points > -100 && points < 100) {
+			notify_set_state(token, (uint64_t)(SB_Y_ZERO + points * 100.0 + 0.5));
+		}
+	} else if (notify_get_state(token, &state) == NOTIFY_STATUS_OK && state != 0) {
+		points = ((double)state - SB_Y_ZERO) / 100.0;
+	}
+	return points;
+}
+
 static double
 statusbar_y_shift(void)
 {
@@ -345,6 +372,7 @@ statusbar_y_shift(void)
 			if (st) { CFRelease(st); }
 			CFRelease(url);
 		}
+		cached = statusbar_y_shared(cached);
 	}
 	return cached;
 }
