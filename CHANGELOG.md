@@ -149,6 +149,12 @@ tags yet, so the current work is one section.
   takes a few seconds longer (#32).
 - The Home Screen no longer restarts by itself on some starts: the saved device settings were thrown away whenever the loader had
   picked another memory address
+- New option, off by default: `siri_look=1` (build with `BOOT_ARGS_EXTRA="siri_look=1"`) gives Siri iOS 27's own Apple Intelligence
+  look: the light around the screen, the new icon in Settings and the new Siri page. **It is the look only.** Siri answers as
+  before; rewriting, summaries and the smarter Siri do not work, because Apple's models are locked and do not open on this phone.
+  Leave the switches on that page alone: they are Apple's own and could start Apple's sign-up with your Apple ID.
+- Wi-Fi: some routers make the Wi-Fi chip announce a block-ack session right after the phone joins. The driver took that notice for
+  an error and Wi-Fi went down. It is accepted now. Found and fixed by lakemonth.
 
 ## 2026-12-24
 
@@ -1210,7 +1216,3 @@ The first generation ran Darwin 16.5 on the first phone and in QEMU. Its workspa
 something: the UEFI port, the Wi-Fi compatibility layer and the QEMU scripts. Its kernel is superseded
 by `kernel/`. The notes on how Darwin 26 and 27 were brought to the home screen on Renoir, written before
 the restructuring, are in [docs/darwin26-boot.md](Documentation/darwin26-boot.md).
-- New option, off by default: `siri_look=1` (build with `BOOT_ARGS_EXTRA="siri_look=1"`) gives Siri iOS 27's own Apple Intelligence
-  look: the light around the screen, the new icon in Settings and the new Siri page. **It is the look only.** Siri answers as
-  before; rewriting, summaries and the smarter Siri do not work, because Apple's models are locked and do not open on this phone.
-  Leave the switches on that page alone: they are Apple's own and could start Apple's sign-up with your Apple ID.
