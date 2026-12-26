@@ -64,7 +64,7 @@
 #define LYRICS_DIR      "/var/mobile/Media/RearLyrics"
 #define NO_LYRICS_FILE  "/var/mobile/Library/Preferences/com.ioshyper.rear.no-lyrics"
 #define LYRIC_OFFSET_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.lyric-offset"
-#define NO_NET_LYRICS_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.no-net-lyrics"
+#define NET_LYRICS_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics" /* its presence: lyrics are looked up online */
 #define DCIM_DIR        "/var/mobile/Media/DCIM/100APPLE"
 #define PREFS           @"/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
 #define STYLE_FILE      "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
@@ -127,6 +127,28 @@ sysctl_get(const char *name, int fallback)
 	int v = fallback;
 	size_t n = sizeof(v);
 	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : fallback;
+}
+
+/* The phone's language, from the owner's settings: this program is root's, whose own have none. Read once: iOS restarts its interface when
+ * the language changes, this program at the next start. */
+static bool
+chinese(void)
+{
+	static bool zh;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSDictionary *global = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/.GlobalPreferences.plist"];
+		NSArray *languages = global[@"AppleLanguages"];
+		id first = [languages isKindOfClass:[NSArray class]] ? languages.firstObject : nil;
+		zh = [first isKindOfClass:[NSString class]] && [first hasPrefix:@"zh"];
+	});
+	return zh;
+}
+
+static NSString *
+L(NSString *english, NSString *simplified)
+{
+	return chinese() ? simplified : english;
 }
 
 static bool
@@ -460,12 +482,12 @@ static NSString *
 eta_string(Telemetry t, bool compact)
 {
 	int mins = estimate_minutes(t);
-	if (mins < 0) { return t.charging ? @"正在计算充满时间…" : @"续航估算中…"; }
-	if (t.charging && mins == 0) { return @"已充满"; }
+	if (mins < 0) { return t.charging ? L(@"Working out the time…", @"正在计算充满时间…") : L(@"Working out the time…", @"续航估算中…"); }
+	if (t.charging && mins == 0) { return L(@"Fully charged", @"已充满"); }
 	int h = mins / 60, m = mins % 60;
-	if (compact) { return h > 0 ? [NSString stringWithFormat:@"约%d时%d分", h, m] : [NSString stringWithFormat:@"约%d分", m]; }
-	if (t.charging) { return h > 0 ? [NSString stringWithFormat:@"预计 %d 小时 %d 分钟充满", h, m] : [NSString stringWithFormat:@"预计 %d 分钟充满", m]; }
-	return h > 0 ? [NSString stringWithFormat:@"预计剩余 %d 小时 %d 分钟", h, m] : [NSString stringWithFormat:@"预计剩余 %d 分钟", m];
+	if (compact) { return h > 0 ? [NSString stringWithFormat:L(@"About %d h %d min", @"约%d时%d分"), h, m] : [NSString stringWithFormat:L(@"About %d min", @"约%d分"), m]; }
+	if (t.charging) { return h > 0 ? [NSString stringWithFormat:L(@"Full in %d h %d min", @"预计 %d 小时 %d 分钟充满"), h, m] : [NSString stringWithFormat:L(@"Full in %d min", @"预计 %d 分钟充满"), m]; }
+	return h > 0 ? [NSString stringWithFormat:L(@"%d h %d min left", @"预计剩余 %d 小时 %d 分钟"), h, m] : [NSString stringWithFormat:L(@"%d min left", @"预计剩余 %d 分钟"), m];
 }
 
 /* ---- MediaRemote with smooth local clock & command grace ---- */
@@ -783,7 +805,7 @@ blit_cached_music_bg(CGContextRef ctx, UIImage *blur, bool aod)
 		UIGraphicsPushContext(bctx);
 		CGContextSetInterpolationQuality(bctx, kCGInterpolationHigh);
 		[blur drawInRect:CGRectMake(0, 0, SEEN_W, SEEN_H)];
-		/* Multi-zone Rec.709 luminance sampling (adapted from REAREye PanelColorSampler.kt):
+		/* Multi-zone Rec.709 luminance sampling (the idea: REAREye):
 		 * text zone and bottom controls zone adapt independently on split-tone covers! */
 		const uint8_t *raw_bytes = (const uint8_t *)g_bg_cache_px;
 		double text_lum = bg_zone_lum(raw_bytes, SAFE_LEFT, SAFE_RIGHT, 70, 395, 16);
@@ -915,7 +937,7 @@ parse_lrc(NSString *raw, bool *enhanced_out)
 	[out sortUsingComparator:^NSComparisonResult(HKLyricLine *a, HKLyricLine *b) {
 		return a.time < b.time ? NSOrderedAscending : (a.time > b.time ? NSOrderedDescending : NSOrderedSame);
 	}];
-	/* Match REAREye LyricParser.correctTime(): shift earlier duplicate timestamps halfway back */
+	/* As REAREye does: shift earlier duplicate timestamps halfway back */
 	for (NSUInteger i = 0; i + 1 < out.count; i++) {
 		if (fabs(out[i].time - out[i + 1].time) < 0.001) {
 			double prev_t = (i > 0) ? out[i - 1].time : 0.0;
@@ -1063,6 +1085,14 @@ net_lrc_ctx_key(NSString *artist, NSString *album, double dur)
 	return [NSString stringWithFormat:@"%@\t%@\t%ld", artist ?: @"", album ?: @"", (long)llround(dur)];
 }
 
+/* The string `key` of a reply's object, nil where either is something else. */
+static NSString *
+text_in(id object, NSString *key)
+{
+	id text = [object isKindOfClass:[NSDictionary class]] ? object[key] : nil;
+	return [text isKindOfClass:[NSString class]] ? text : nil;
+}
+
 static NSData *
 http_get_sync(NSString *urlStr, double timeoutSec)
 {
@@ -1106,10 +1136,11 @@ lyric_contains_probe(NSArray<HKLyricLine *> *lines, NSString *normProbe, double 
 	return false;
 }
 
+/* Only where the owner asked for it (NET_LYRICS_FILE): it sends the song's artist, album and current line to music.163.com. */
 static void
 maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album, double dur, double elapsed)
 {
-	if (access(NO_LYRICS_FILE, F_OK) == 0 || access(NO_NET_LYRICS_FILE, F_OK) == 0) { return; }
+	if (access(NO_LYRICS_FILE, F_OK) == 0 || access(NET_LYRICS_FILE, F_OK) != 0) { return; }
 	if (artist.length == 0 && album.length == 0) { return; }
 	NSString *ctxKey = net_lrc_ctx_key(artist, album, dur);
 	if ([ctxKey isEqualToString:g_net_lrc_ctx] && g_net_lrc != nil) { return; }
@@ -1163,7 +1194,8 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 			bool bestEnh = false;
 			if (sd.length > 0) {
 				NSDictionary *json = [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil];
-				NSArray *songs = [json isKindOfClass:[NSDictionary class]] ? json[@"result"][@"songs"] : nil;
+				NSDictionary *result = [json isKindOfClass:[NSDictionary class]] ? json[@"result"] : nil;
+				NSArray *songs = [result isKindOfClass:[NSDictionary class]] ? result[@"songs"] : nil;
 				if ([songs isKindOfClass:[NSArray class]] && songs.count > 0) {
 					NSString *normP = norm_match_str(qProbe);
 					NSString *normAlb = norm_match_str(qAlbum);
@@ -1176,7 +1208,7 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 						double ddiff = (dur > 1.0 && sdur > 1.0) ? fabs(dur - sdur) : 0.0;
 						if (dur > 5.0 && sdur > 1.0 && ddiff > 15.0) { continue; }
 						double score = ddiff;
-						NSString *salb = norm_match_str([sg[@"album"][@"name"] isKindOfClass:[NSString class]] ? sg[@"album"][@"name"] : @"");
+						NSString *salb = norm_match_str(text_in(sg[@"album"], @"name") ?: @"");
 						if (normAlb.length > 0 && [salb isEqualToString:normAlb]) { score -= 4.0; }
 						[ranked addObject:@{ @"song": sg, @"score": @(score), @"ddiff": @(ddiff) }];
 					}
@@ -1195,8 +1227,8 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 						if (ld.length == 0) { continue; }
 						NSDictionary *lj = [NSJSONSerialization JSONObjectWithData:ld options:0 error:nil];
 						if (![lj isKindOfClass:[NSDictionary class]]) { continue; }
-						NSString *yrc = [lj[@"yrc"][@"lyric"] isKindOfClass:[NSString class]] ? lj[@"yrc"][@"lyric"] : nil;
-						NSString *lrc = [lj[@"lrc"][@"lyric"] isKindOfClass:[NSString class]] ? lj[@"lrc"][@"lyric"] : nil;
+						NSString *yrc = text_in(lj[@"yrc"], @"lyric");
+						NSString *lrc = text_in(lj[@"lrc"], @"lyric");
 						bool enh = false;
 						NSArray<HKLyricLine *> *parsed = (yrc.length > 0) ? parse_netease_yrc(yrc, &enh) : nil;
 						NSString *rawSave = nil;
@@ -1348,7 +1380,7 @@ current_lyric_line(NSString *title, NSString *artist, double elapsed, HKLyricLin
 		double t = elapsed + lyric_offset_secs() + 0.12;
 		NSInteger idx = lrc_bsearch(lines, t);
 		if (idx < 0) {
-			/* Before first lyric line (intro): signal caller to show "歌手：xxx" (REAREye LyricParser) */
+			/* Before first lyric line (intro): signal caller to show "歌手：xxx" */
 			if (before_first_out && lines[0].time > 2.0) { *before_first_out = true; }
 			if (next_out) { *next_out = lines[0]; }
 			if (next2_out && lines.count > 1) { *next2_out = lines[1]; }
@@ -1394,7 +1426,7 @@ lerp_color(UIColor *a, UIColor *b, CGFloat t)
 }
 
 /* Multi-line text wrapper + smooth feathered LinearGradient sweep
- * (technique borrowed from killerprojecte/REAREye WordLyricRenderer.kt:
+ * (the idea: killerprojecte/REAREye:
  *  whole-row gradient sweep with 0.28*fontSize feather edge + subtle lit glow). */
 static NSArray<NSString *> *
 wrap_lyric_rows(NSString *text, UIFont *font, CGFloat maxW, NSUInteger maxRowsCap)
@@ -1764,7 +1796,7 @@ static void draw_fullbleed_ambient_bg(CGContextRef ctx, UIColor *base, UIColor *
 	CGGradientRelease(grad); CGColorSpaceRelease(rgb);
 }
 static NSString *clock_text(NSDate *now) { static NSDateFormatter *f; if (!f) { f = [NSDateFormatter new]; f.dateFormat = @"HH:mm"; } return [f stringFromDate:now]; }
-static NSString *date_text(NSDate *now) { static NSDateFormatter *df; if (!df) { df = [NSDateFormatter new]; df.locale = [NSLocale localeWithLocaleIdentifier:@"zh_Hans_CN"]; df.dateFormat = @"M月d日 EEEE"; } return [df stringFromDate:now]; }
+static NSString *date_text(NSDate *now) { static NSDateFormatter *df; if (!df) { df = [NSDateFormatter new]; bool zh = chinese(); df.locale = [NSLocale localeWithLocaleIdentifier:zh ? @"zh_Hans_CN" : @"en_US"]; df.dateFormat = zh ? @"M\u6708d\u65e5 EEEE" : @"EEEE, MMMM d"; } return [df stringFromDate:now]; }
 
 static void draw_play_icon(CGFloat cx, CGFloat cy, CGFloat sz, UIColor *c) {
 	UIBezierPath *p = [UIBezierPath bezierPath];
@@ -1873,12 +1905,12 @@ draw_music(CGContextRef ctx, int shift, bool aod)
 	UIColor *msub = dk ? [UIColor colorWithWhite:1 alpha:(aod ? 0.52 : 0.62)] : [UIColor colorWithWhite:0.08 alpha:0.52];
 
 	if (!has_song()) {
-		centred(@"音乐控制", [UIFont systemFontOfSize:48 weight:UIFontWeightBold], mfg, USE_CX, 240);
+		centred(L(@"Music", @"音乐控制"), [UIFont systemFontOfSize:48 weight:UIFontWeightBold], mfg, USE_CX, 240);
 		draw_play_icon(USE_CX, 380, 56, mfg);
 		return drew_blur;
 	}
 
-	NSString *title = info_string(@"Title") ?: @"未知曲目";
+	NSString *title = info_string(@"Title") ?: L(@"Unknown song", @"未知曲目");
 	NSString *artist = info_string(@"Artist") ?: @"";
 	double elapsed = live_elapsed();
 	double lrc_elapsed = elapsed + lyric_offset_secs();
@@ -1913,7 +1945,7 @@ draw_music(CGContextRef ctx, int shift, bool aod)
 		draw_text_swept_multiline(ctx, title, lx, y0, MUSIC_W, tsz, UIFontWeightBold, 2, lit, unlit, 1.0, false);
 		CGFloat iy = y0 + th + gapA;
 		if (ah > 0) {
-			draw_lyric_line_clean([@"歌手：" stringByAppendingString:artist], lx, iy, MUSIC_W, 32, UIFontWeightSemibold, msub, 1);
+			draw_lyric_line_clean([L(@"Artist: ", @"歌手：") stringByAppendingString:artist], lx, iy, MUSIC_W, 32, UIFontWeightSemibold, msub, 1);
 			iy += ah + gapN;
 		} else { iy += gapN; }
 		if (nh > 0) {
@@ -2001,7 +2033,7 @@ draw_music(CGContextRef ctx, int shift, bool aod)
 
 static NSString *cp_mode_label(Telemetry t) {
 	if (!t.charging) { return nil; }
-	switch (t.cp_mode) { case 4: return @"4:1 快充"; case 2: return @"2:1 快充"; case 9: return @"QC 快充"; case 10: return @"无线充电"; default: return t.vbus_mv >= 7500 ? @"PD 快充" : @"USB 充电"; }
+	switch (t.cp_mode) { case 4: return L(@"4:1 fast", @"4:1 快充"); case 2: return L(@"2:1 fast", @"2:1 快充"); case 9: return L(@"QC fast", @"QC 快充"); case 10: return L(@"Wireless", @"无线充电"); default: return t.vbus_mv >= 7500 ? L(@"PD fast", @"PD 快充") : L(@"USB", @"USB 充电"); }
 }
 
 static void
@@ -2025,12 +2057,12 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 		centred(@"%", [UIFont systemFontOfSize:44 weight:UIFontWeightSemibold], accent, SAFE_LEFT + 276, 190);
 		CGFloat mx = SAFE_LEFT + 320, mw = SAFE_RIGHT - mx;
 		fill_card(CGRectMake(mx, 94, mw, 140), 22, cardBg, cardBd);
-		centred(health > 0 ? [NSString stringWithFormat:@"健康 %d%%", health] : @"健康 --", [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], th_accent_green(), mx + mw / 2, 128);
-		centred(t.cycles > 0 ? [NSString stringWithFormat:@"循环 %d 次", t.cycles] : @"循环 --", [UIFont monospacedDigitSystemFontOfSize:21 weight:UIFontWeightSemibold], fg, mx + mw / 2, 166);
+		centred(health > 0 ? [NSString stringWithFormat:L(@"Health %d%%", @"健康 %d%%"), health] : L(@"Health --", @"健康 --"), [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], th_accent_green(), mx + mw / 2, 128);
+		centred(t.cycles > 0 ? [NSString stringWithFormat:L(@"%d cycles", @"循环 %d 次"), t.cycles] : L(@"Cycles --", @"循环 --"), [UIFont monospacedDigitSystemFontOfSize:21 weight:UIFontWeightSemibold], fg, mx + mw / 2, 166);
 		centred(eta_string(t, true), fit_font(eta_string(t, true), 20, UIFontWeightMedium, mw - 12), accent, mx + mw / 2, 204);
 
 		CGFloat cardY = 264, cardH = 106, gap = 12, cw = (SAFE_W - 2 * gap) / 3;
-		NSString *labels[3] = { @"电芯电压", @"平均电流", @"电池温度" };
+		NSString *labels[3] = { L(@"Cell voltage", @"电芯电压"), L(@"Average current", @"平均电流"), L(@"Temperature", @"电池温度") };
 		NSString *vals[3] = { t.vbat_mv > 0 ? [NSString stringWithFormat:@"%.2fV", t.vbat_mv / 1000.0] : @"--",
 		    t.avg_ma != 0 ? [NSString stringWithFormat:@"%dmA", t.avg_ma] : @"--", t.temp_c > 0 ? [NSString stringWithFormat:@"%d°C", t.temp_c] : @"--" };
 		UIColor *vc[3] = { fg, fg, t.temp_c >= 42 ? RED : (t.temp_c >= 38 ? th_accent_orange() : fg) };
@@ -2042,7 +2074,7 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 		}
 		/* Bottom capacity & ETA enlarged by +2/3: 21 pt -> 35 pt! */
 		if (t.full_uah > 0) {
-			NSString *capStr = [NSString stringWithFormat:@"容量 %d / %d mAh", t.full_uah / 1000, t.design_uah / 1000];
+			NSString *capStr = [NSString stringWithFormat:L(@"Capacity %d / %d mAh", @"容量 %d / %d mAh"), t.full_uah / 1000, t.design_uah / 1000];
 			centred(capStr, fit_font(capStr, 35, UIFontWeightSemibold, SAFE_W - 8), sub, USE_CX, 434);
 		}
 		NSString *etaStr = eta_string(t, false);
@@ -2051,21 +2083,27 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 	}
 
 	double watts = t.power_mw / 1000.0;
-	centred([NSString stringWithFormat:@"%.1f", watts], fit_font([NSString stringWithFormat:@"%.1f", watts], 136, UIFontWeightBold, 270), fg, SAFE_LEFT + 132, 160);
+	NSString *wattText = t.power_mw > 0 ? [NSString stringWithFormat:@"%.1f", watts] : @"--";
+	centred(wattText, fit_font(wattText, 136, UIFontWeightBold, 270), fg, SAFE_LEFT + 132, 160);
 	centred(@"W", [UIFont systemFontOfSize:42 weight:UIFontWeightSemibold], accent, SAFE_LEFT + 286, 186);
 	centred(eta_string(t, false), fit_font(eta_string(t, false), 22, UIFontWeightSemibold, 316), accent, SAFE_LEFT + 158, 232);
 
 	CGFloat mx = SAFE_LEFT + 324, mw = SAFE_RIGHT - mx;
-	NSString *vbus = t.vbus_mv > 0 ? [NSString stringWithFormat:@"%.2fV", t.vbus_mv / 1000.0] : (t.cp_mode == 10 ? @"无线" : @"--");
+	NSString *vbus = t.vbus_mv > 0 ? [NSString stringWithFormat:@"%.2fV", t.vbus_mv / 1000.0] : (t.cp_mode == 10 ? L(@"Wireless", @"无线") : @"--");
 	NSString *ibus = t.ibus_ma > 0 ? [NSString stringWithFormat:@"%.2fA", t.ibus_ma / 1000.0] : @"--";
-	NSString *peak = t.peak_mw > 0 ? [NSString stringWithFormat:@"峰值 %.1fW", t.peak_mw / 1000.0] : @"峰值 --";
+	NSString *peak = t.peak_mw > 0 ? [NSString stringWithFormat:L(@"Peak %.1fW", @"峰值 %.1fW"), t.peak_mw / 1000.0] : L(@"Peak --", @"峰值 --");
 	fill_card(CGRectMake(mx, 92, mw, 148), 20, cardBg, cardBd);
-	centred([NSString stringWithFormat:@"电压 %@", vbus], [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], fg, mx + mw / 2, 128);
-	centred([NSString stringWithFormat:@"电流 %@", ibus], [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], fg, mx + mw / 2, 164);
+	/* a kernel that doesn't report the charger's side: the battery's level in its place */
+	bool charger_known = t.vbus_mv > 0 || t.ibus_ma > 0 || t.peak_mw > 0;
+	if (!charger_known) { centred(t.level >= 0 ? [NSString stringWithFormat:@"%d%%", t.level] : @"--", [UIFont monospacedDigitSystemFontOfSize:64 weight:UIFontWeightBold], fg, mx + mw / 2, 166); }
+	else {
+	centred([NSString stringWithFormat:L(@"Voltage %@", @"电压 %@"), vbus], [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], fg, mx + mw / 2, 128);
+	centred([NSString stringWithFormat:L(@"Current %@", @"电流 %@"), ibus], [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], fg, mx + mw / 2, 164);
 	centred(peak, [UIFont monospacedDigitSystemFontOfSize:20 weight:UIFontWeightMedium], accent, mx + mw / 2, 204);
+	}
 
 	CGFloat cardY = 264, cardH = 90, gap = 12, cw = (SAFE_W - 2 * gap) / 3;
-	NSString *labels[3] = { @"电芯电压", @"充电电流", @"电池温度" };
+	NSString *labels[3] = { L(@"Cell voltage", @"电芯电压"), L(@"Charge current", @"充电电流"), L(@"Temperature", @"电池温度") };
 	NSString *vals[3] = { t.vbat_mv > 0 ? [NSString stringWithFormat:@"%.2fV", t.vbat_mv / 1000.0] : @"--",
 	    t.ibat_ma != 0 ? [NSString stringWithFormat:@"%dmA", t.ibat_ma] : @"--", t.temp_c > 0 ? [NSString stringWithFormat:@"%d°C", t.temp_c] : @"--" };
 	UIColor *vc[3] = { fg, fg, t.temp_c >= 42 ? RED : (t.temp_c >= 38 ? th_accent_orange() : fg) };
@@ -2114,8 +2152,8 @@ draw_pomo(CGContextRef ctx, bool aod)
 		UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:CGPointMake(cx, cy) radius:r startAngle:-M_PI_2 endAngle:-M_PI_2 + 2 * M_PI * MIN(frac, 1) clockwise:YES];
 		arc.lineWidth = aod ? 16 : 18; arc.lineCapStyle = kCGLineCapRound; [accent setStroke]; [arc stroke];
 	}
-	centred(pomo_done ? @"已完成" : [NSString stringWithFormat:@"%02d:%02d", s / 60, s % 60], fit_font(@"00:00", aod ? 108 : 88, UIFontWeightBold, 2 * r - 38), fg, cx, cy - 16);
-	NSString *pomoHint = pomo_done ? (aod ? @"已完成" : @"点击重置") : (pomo_running ? @"专注中" : (aod ? @"双击唤醒" : @"点击开始"));
+	centred(pomo_done ? L(@"Done", @"已完成") : [NSString stringWithFormat:@"%02d:%02d", s / 60, s % 60], fit_font(@"00:00", aod ? 108 : 88, UIFontWeightBold, 2 * r - 38), fg, cx, cy - 16);
+	NSString *pomoHint = pomo_done ? (aod ? L(@"Done", @"已完成") : L(@"Tap to reset", @"点击重置")) : (pomo_running ? L(@"Focus", @"专注中") : (aod ? L(@"Double-tap", @"双击唤醒") : L(@"Tap to start", @"点击开始")));
 	centred(pomoHint, [UIFont systemFontOfSize:(aod ? 28 : 27) weight:UIFontWeightSemibold], accent, cx, cy + (aod ? 60 : 48));
 	if (!aod) {
 		if (pomo_running || (!pomo_done && pomo_remaining_s < pomo_preset_s - 0.5)) {
@@ -2123,14 +2161,14 @@ draw_pomo(CGContextRef ctx, bool aod)
 			UIColor *pauseCol = pomo_running ? th_accent_orange() : th_accent_green();
 			fill_card(bt, 34, [pauseCol colorWithAlphaComponent:0.26], [pauseCol colorWithAlphaComponent:0.65]);
 			fill_card(bb, 34, [RED colorWithAlphaComponent:0.26], [RED colorWithAlphaComponent:0.65]);
-			centred(pomo_running ? @"暂停" : @"继续", [UIFont systemFontOfSize:38 weight:UIFontWeightBold], pauseCol, CGRectGetMidX(bt), CGRectGetMidY(bt));
-			centred(@"结束删除", [UIFont systemFontOfSize:36 weight:UIFontWeightBold], RED, CGRectGetMidX(bb), CGRectGetMidY(bb));
+			centred(pomo_running ? L(@"Pause", @"暂停") : L(@"Resume", @"继续"), [UIFont systemFontOfSize:38 weight:UIFontWeightBold], pauseCol, CGRectGetMidX(bt), CGRectGetMidY(bt));
+			centred(L(@"End", @"结束删除"), [UIFont systemFontOfSize:36 weight:UIFontWeightBold], RED, CGRectGetMidX(bb), CGRectGetMidY(bb));
 		} else {
 			const int mins[3] = { 5, 15, 25 };
 			for (int i = 0; i < 3; i++) {
 				CGRect pr = btn_pomo_preset(i); BOOL sel = (pomo_preset_s == mins[i] * 60);
 				fill_card(pr, 30, sel ? [accent colorWithAlphaComponent:0.28] : th_card(), sel ? [accent colorWithAlphaComponent:0.70] : th_border());
-				centred([NSString stringWithFormat:@"%d 分钟", mins[i]], [UIFont systemFontOfSize:34 weight:UIFontWeightBold], sel ? accent : fg, CGRectGetMidX(pr), CGRectGetMidY(pr));
+				centred([NSString stringWithFormat:L(@"%d min", @"%d 分钟"), mins[i]], [UIFont systemFontOfSize:34 weight:UIFontWeightBold], sel ? accent : fg, CGRectGetMidX(pr), CGRectGetMidY(pr));
 			}
 		}
 	}
@@ -2153,17 +2191,17 @@ draw_timer(CGContextRef ctx, bool aod)
 		arc.lineWidth = aod ? 16 : 18; arc.lineCapStyle = kCGLineCapRound; [accent setStroke]; [arc stroke];
 	}
 	centred(count, fit_font(count, aod ? 106 : 86, UIFontWeightSemibold, 2 * r - 38), fg, cx, cy - 16);
-	centred(timer_state == 2 ? @"已暂停" : @"倒计时中", [UIFont systemFontOfSize:(aod ? 28 : 26) weight:UIFontWeightSemibold], accent, cx, cy + (aod ? 58 : 48));
+	centred(timer_state == 2 ? L(@"Paused", @"已暂停") : L(@"Running", @"倒计时中"), [UIFont systemFontOfSize:(aod ? 28 : 26) weight:UIFontWeightSemibold], accent, cx, cy + (aod ? 58 : 48));
 	if (timer_state == 3 && timer_fire) {
-		centred([@"结束于 " stringByAppendingString:clock_text(timer_fire)], [UIFont systemFontOfSize:(aod ? 36 : 32) weight:UIFontWeightSemibold], sub, cx, aod ? 488 : (cy + r + 48));
+		centred([L(@"Ends at ", @"结束于 ") stringByAppendingString:clock_text(timer_fire)], [UIFont systemFontOfSize:(aod ? 36 : 32) weight:UIFontWeightSemibold], sub, cx, aod ? 488 : (cy + r + 48));
 	}
 	if (!aod) {
 		CGRect bt = btn_dual_top(), bb = btn_dual_bot();
 		UIColor *pauseCol = (timer_state == 3) ? th_accent_orange() : th_accent_green();
 		fill_card(bt, 34, [pauseCol colorWithAlphaComponent:0.26], [pauseCol colorWithAlphaComponent:0.65]);
 		fill_card(bb, 34, [RED colorWithAlphaComponent:0.26], [RED colorWithAlphaComponent:0.65]);
-		centred(timer_state == 3 ? @"暂停" : @"继续", [UIFont systemFontOfSize:38 weight:UIFontWeightBold], pauseCol, CGRectGetMidX(bt), CGRectGetMidY(bt));
-		centred(@"结束删除", [UIFont systemFontOfSize:36 weight:UIFontWeightBold], RED, CGRectGetMidX(bb), CGRectGetMidY(bb));
+		centred(timer_state == 3 ? L(@"Pause", @"暂停") : L(@"Resume", @"继续"), [UIFont systemFontOfSize:38 weight:UIFontWeightBold], pauseCol, CGRectGetMidX(bt), CGRectGetMidY(bt));
+		centred(L(@"End", @"结束删除"), [UIFont systemFontOfSize:36 weight:UIFontWeightBold], RED, CGRectGetMidX(bb), CGRectGetMidY(bb));
 	}
 }
 
@@ -2251,8 +2289,8 @@ render_page_into(CGContextRef ctx, NSString *screen, Telemetry t, int minutes, b
 		if (!aod && g_chg_banner_until && [g_chg_banner_until timeIntervalSinceNow] > 0 && t.charging) {
 			UIColor *ba = (t.cp_mode == 4) ? th_accent_blue() : th_accent_green();
 			NSString *bt = (t.power_mw >= 1000)
-			    ? [NSString stringWithFormat:@"充电中 %d%% · %.1fW", MAX(0, t.level), t.power_mw / 1000.0]
-			    : [NSString stringWithFormat:@"已接入充电 %d%%", MAX(0, t.level)];
+			    ? [NSString stringWithFormat:L(@"Charging %d%% · %.1fW", @"充电中 %d%% · %.1fW"), MAX(0, t.level), t.power_mw / 1000.0]
+			    : [NSString stringWithFormat:L(@"Charging %d%%", @"已接入充电 %d%%"), MAX(0, t.level)];
 			UIFont *bf = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
 			CGFloat bw = MIN(SAFE_W, ceil([bt sizeWithAttributes:@{ NSFontAttributeName: bf }].width) + 36);
 			CGRect br = CGRectMake(MUSIC_LEFT, 14, bw, 34);
@@ -2438,7 +2476,7 @@ save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
 			Class libCls = ph ? NSClassFromString(@"PHPhotoLibrary") : nil;
 			Class reqCls = ph ? NSClassFromString(@"PHAssetChangeRequest") : nil;
 			if (!libCls || !reqCls) {
-				dispatch_async(dispatch_get_main_queue(), ^{ show_toast(fileOk ? @"已存至 DCIM" : @"截图失败", 1.8); });
+				dispatch_async(dispatch_get_main_queue(), ^{ show_toast(fileOk ? L(@"Saved to DCIM", @"已存至 DCIM") : L(@"Screenshot failed", @"截图失败"), 1.8); });
 				return;
 			}
 			@try {
@@ -2460,7 +2498,7 @@ save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
 					void (^done)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
 						say("screenshot: PHPhotoLibrary %s (%ld %s)", ok ? "OK" : "FAILED", (long)err.code, err.localizedDescription.UTF8String ?: "");
 						dispatch_async(dispatch_get_main_queue(), ^{
-							show_toast(ok ? @"已保存至相册" : (fileOk ? @"已存至 DCIM" : @"截图失败"), 1.8);
+							show_toast(ok ? L(@"Saved to Photos", @"已保存至相册") : (fileOk ? L(@"Saved to DCIM", @"已存至 DCIM") : L(@"Screenshot failed", @"截图失败")), 1.8);
 						});
 					};
 					((void (*)(id, SEL, id, id))objc_msgSend)(lib, NSSelectorFromString(@"performChanges:completionHandler:"), changes, done);
@@ -2474,7 +2512,7 @@ save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
 				} else { doImport(); }
 			} @catch (NSException *ex) {
 				say("screenshot: PHPhotoLibrary exception: %s", ex.reason.UTF8String ?: "?");
-				dispatch_async(dispatch_get_main_queue(), ^{ show_toast(fileOk ? @"已存至 DCIM" : @"截图失败", 1.8); });
+				dispatch_async(dispatch_get_main_queue(), ^{ show_toast(fileOk ? L(@"Saved to DCIM", @"已存至 DCIM") : L(@"Screenshot failed", @"截图失败"), 1.8); });
 			}
 		}
 	});
@@ -2729,7 +2767,7 @@ on_tap(int x, int y)
 		if (x >= 664) { return; } /* right gap between preset pills shouldn't start timer */
 		if (pomo_done) { pomo_done = false; pomo_remaining_s = pomo_preset_s; return; }
 		/* NO toast popup on start per user request! */
-		if (clock_sync_start_timer(pomo_remaining_s, @"专注番茄钟")) { chosen_screen = @"timer"; }
+		if (clock_sync_start_timer(pomo_remaining_s, L(@"Focus", @"专注番茄钟"))) { chosen_screen = @"timer"; }
 		else { pomo_end_at = [NSDate dateWithTimeIntervalSinceNow:pomo_remaining_s]; pomo_running = true; }
 		return;
 	}
