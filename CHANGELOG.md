@@ -177,6 +177,7 @@ tags yet, so the current work is one section.
   depth, and shaders of older compilers.
 - The Dynamic Island and the status bar sit 2 points higher, closer to the camera (by lakemonth, #33). A height you set yourself now
   applies to the status bar in apps too.
+- App Store shows Update for installed apps
 
 ## 2026-12-24
 
