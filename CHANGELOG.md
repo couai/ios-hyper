@@ -144,6 +144,9 @@ tags yet, so the current work is one section.
 
 ## 2026-12-26
 
+- Camera: each preview picture is copied out of the GPU's memory much faster (11 ms to 1 ms for the self-test's picture on a Xiaomi
+  17 Pro Max): the memory is mapped cached now. The camera service also takes an emptied picture handler from iOS instead of
+  calling it. Both found by lakemonth.
 - Wi-Fi: up to 128 networks of a scan are kept instead of 32. In crowded places the list was full at every scan and the weakest
   networks, mostly 5 GHz ones, were left out. Each channel is now listened to for two beacons instead of one, so a scan
   takes a few seconds longer (#32).
