@@ -36,6 +36,7 @@
  * userland/userland/src/inject_media.c.)
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
@@ -441,6 +442,48 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+/*
+ * A photograph comes from our camera with the zoom already in it, and the graph crops it by the zoom once more: at the app's 1x
+ * (ZoomFactor 2) the photograph was the middle half of what the preview showed. The crop is the metadata's FinalCropRect, which
+ * the photograph's scaler takes: made as large as it goes here, its shape kept (a square or 16:9 photograph's is not the whole).
+ */
+static void (*original_scaler_render)(id, SEL, void *, id);
+
+static void
+photo_scaler_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	CFStringRef *md = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+	CFStringRef *key = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferMetadata_FinalCropRect");
+	CFTypeRef m = sample_buffer != NULL && md != NULL ? CMGetAttachment(sample_buffer, *md, NULL) : NULL;
+	CGRect r;
+
+	if (m != NULL && key != NULL && CFGetTypeID(m) == CFDictionaryGetTypeID()) {
+		CFTypeRef was = CFDictionaryGetValue(m, *key);
+
+		if (was != NULL && CFGetTypeID(was) == CFDictionaryGetTypeID() && CGRectMakeWithDictionaryRepresentation(was, &r) &&
+		    r.size.width > 0 && r.size.height > 0 && r.size.width <= 1 && r.size.height <= 1) {
+			double k = 1 / (r.size.width > r.size.height ? r.size.width : r.size.height);
+			double w = r.size.width * k, h = r.size.height * k;
+			CFDictionaryRef now = CGRectCreateDictionaryRepresentation(CGRectMake((1 - w) / 2, (1 - h) / 2, w, h));
+			CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, m);
+
+			say("hakios: cameracaptured: timing: photograph crop %.3f %.3f %.3f x %.3f -> %.3f x %.3f\n", r.origin.x, r.origin.y,
+			    r.size.width, r.size.height, w, h);
+			if (now != NULL && copy != NULL) {
+				CFDictionarySetValue(copy, *key, now);
+				CMSetAttachment(sample_buffer, *md, copy, kCMAttachmentMode_ShouldPropagate);
+			}
+			if (now != NULL) {
+				CFRelease(now);
+			}
+			if (copy != NULL) {
+				CFRelease(copy);
+			}
+		}
+	}
+	original_scaler_render(self, sel, sample_buffer, input);
+}
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
@@ -548,7 +591,16 @@ h264_settings(CFDictionaryRef asked)
 		if (rate != NULL && CFGetTypeID(rate) == CFNumberGetTypeID() && CFNumberGetValue(rate, kCFNumberDoubleType, &bits)) {
 			CFNumberRef more;
 
+			CFTypeRef w = CFDictionaryGetValue(settings, CFSTR("AVVideoWidthKey")), h = CFDictionaryGetValue(settings, CFSTR("AVVideoHeightKey"));
+			double width = 0, height = 0;
+
+			/* (no less than 8 bits a pixel and second: 17 Mb/s at 1920x1080, the iPhone's own for H.264 at 30 a second) */
 			bits *= 1.8;
+			if (w != NULL && h != NULL && CFGetTypeID(w) == CFNumberGetTypeID() && CFGetTypeID(h) == CFNumberGetTypeID() &&
+			    CFNumberGetValue(w, kCFNumberDoubleType, &width) && CFNumberGetValue(h, kCFNumberDoubleType, &height) &&
+			    bits < width * height * 8) {
+				bits = width * height * 8;
+			}
 			more = CFNumberCreate(NULL, kCFNumberDoubleType, &bits);
 			CFDictionarySetValue(properties, CFSTR("AverageBitRate"), more);
 			CFRelease(more);
@@ -647,6 +699,9 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	if (replace("BWStillImageScalerNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)photo_scaler_render, &was)) {
+		original_scaler_render = (void (*)(id, SEL, void *, id))was;
+	}
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is

@@ -161,6 +161,9 @@ tags yet, so the current work is one section.
 - Camera: videos are saved again. Camera asked for HEVC, which here is Apple's software encoder: its first picture came seconds
   after the recording began, and the file was never finished. Videos are now H.264, by the encoder screen recording uses.
   The file `/private/var/tmp/camera-hevc` turns this off.
+- Camera opens much faster
+- Camera videos play from start to end
+- Photos show the same area as the preview
 
 ## 2026-12-24
 
