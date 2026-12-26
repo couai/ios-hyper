@@ -196,6 +196,29 @@ $DYN -I"$OBJ/files-gen" -fno-exceptions -fno-rtti -fobjc-weak -dynamiclib -insta
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-trashprobe.dylib -framework Foundation -lobjc -o "$O/libhakios-trashprobe.dylib" "$RN/../components/files/inject_trashprobe.m"
 # (ios-hyper) the libraries added after the first generation, with the options they are built with on the phone
 bash "$RN/userland/siri.sh"
+# (ios-hyper) the speaker chains: Apple's N104 files from YOUR unpacked IPSW, edited by mktune.py (never in the repository)
+mkdir -p "$OBJ/audiotune-gen"
+python3 -I "$RN/../components/audiotune/mktune.py" "$IOS/rootfs/Library/Audio/Tunings/N104/VAD" "$OBJ/audiotune-gen/audiotune_files.h"
+$DYN -O2 -I"$OBJ/audiotune-gen" -dynamiclib -install_name /hakios/lib/libhakios-audiotune.dylib -o "$O/libhakios-audiotune.dylib" "$RN/../components/audiotune/inject_audiotune.c"
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-calls.dylib -framework Foundation -lobjc -o "$O/libhakios-calls.dylib" "$RN/../components/calls/inject_calls.m"
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spotlight.dylib -framework Foundation -lobjc -o "$O/libhakios-spotlight.dylib" "$RN/../components/spotlight/inject_spotlight.m"
+$DYN -dynamiclib -fobjc-arc -framework Foundation -framework CoreMotion -framework CoreLocation -lobjc -install_name /hakios/lib/libhakios-motion.dylib -o "$O/libhakios-motion.dylib" "$RN/../components/sensors/motion.m"
+$DYN -dynamiclib -fobjc-arc -framework Foundation -lobjc -install_name /hakios/lib/libhakios-crashlog.dylib -o "$O/libhakios-crashlog.dylib" "$RN/../components/debug/crashlog.m"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-oslog.dylib -o "$O/libhakios-oslog.dylib" "$RN/../components/debug/oslog_relaunch.c"
+# (12-07) libstdc++.6 for PUBG Mobile: libc++ and libc++abi re-exported + the 28 old GNU C++ functions it binds
+$DYN -x c++ -std=c++17 -dynamiclib -install_name /usr/lib/libstdc++.6.dylib -compatibility_version 7.0.0 \
+	-current_version 104.1.0 -Wl,-reexport-lc++ -Wl,-reexport-lc++abi -o "$O/libstdc++.6.dylib" "$RN/../components/compat/stdcxx/gnu_compat.cpp"
+# (plain arm64, not arm64e: it goes into ipatool and unfairplay, which are Go programs built for arm64)
+FULLFSYNC_TMP=$(mktemp -d)
+xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 -dynamiclib -install_name /hakios/lib/libhakios-fullfsync.dylib \
+	-o "$FULLFSYNC_TMP/libhakios-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storeget.dylib -framework Foundation -framework UIKit -framework QuartzCore \
+	-framework CoreGraphics -lobjc -o "$O/libhakios-storeget.dylib" "$RN/../components/store/hakios_get.m" "$RN/../components/store/hakios_account.m" "$RN/../components/store/hakios_key.m" "$RN/../components/store/appstore_corner_fix.c"
+# lockdownd pairing & USB service routing fix (for Apple USB Mode 1 / iTunes / 3uTools)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -I"$RN/../components/usb" \
+	-framework Foundation -framework CoreFoundation -framework Security -lobjc \
+	-Wl,-undefined,dynamic_lookup \
+	-o "$O/libhakios-lockdown.dylib" "$RN/../components/usb/inject_lockdown.m"
 # ScreenTimeAgent DMFConnection reconnect storm fix & UsageTrackingAgent activity fix
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
 	-framework Foundation -lobjc \
