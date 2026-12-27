@@ -171,6 +171,13 @@ tags yet, so the current work is one section.
   brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
   Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
   /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
+- Settings: a Xiaomi page in place of the HyperOS row: switch to HyperOS, how long the rear screen stays on and in which position
+  (as before unless changed; `kern.hakios.rear_face_gate`, `rear_face_timeout`), looking up lyrics online, and Edge Back
+- Settings > Xiaomi > Rear Display, after HyperOS's own pages: which pages it has, notifications while the phone is locked (off unless
+  turned on), Always-On Display, Smart Display, screenshots with the phone's back around them, brightness by hand, Sunlight Mode
+- Edge Back looks as HyperOS's own, works from both edges, and takes the place of iOS's own back swipes while it is on
+- Edge Back, off unless turned on: a swipe in from the screen's right edge goes back. From chashaochang's NX789J port, brought here
+  by jiuyan660
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
   nx789j-hakios-ios26).
 - Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
@@ -204,6 +211,9 @@ tags yet, so the current work is one section.
 - The card for AirPods opened beside the phone (without the pictures, unless Apple's files for them are on the phone)
 - Settings > General > iPhone Storage lists the installed apps and their sizes
 - Every program can use the GPU, not just a list of them, but three that work better without it
+- Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
+  BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
+- Settings: the Tweaks row is hidden when iOS was started without tweaks (`notweaks=1`): its switches would do nothing then
 
 ## 2026-12-24
 

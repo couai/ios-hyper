@@ -252,6 +252,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
+/hakios/lib/libhakios-edgeback.dylib SpringBoard
+/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -331,6 +333,8 @@ fi
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+[ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
+[ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
 [ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
 # ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
@@ -679,6 +683,8 @@ echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # (2026-11-28) poster snapshots as PNG, not ATX, in every process that writes or reads them (src:
 # components/wallpaper/inject_snapformat.c; boot-arg poster_atx=1: Apple's ATX)
 echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
+# (2026-12-27) Weather: the astronomy view sets an extended-range CAMetalLayer pixel format
+echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
 # components/wallpaper/inject_heicpng.c)
 echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider" >> $T/etc/inject.conf
