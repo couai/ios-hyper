@@ -251,6 +251,7 @@ rw_eb_hyper_notch(double bounds_w, double bounds_h, bool is_right, double y_cent
 	double dir = is_right ? -1.0 : 1.0, x_edge = is_right ? bounds_w : 0.0;
 	double yc = rw_eb_clamp_d(y_center, 0.0, bounds_h);
 	double mid = x_edge + dir * (d * 0.5 + 0.7);
+	const double past = is_right ? 0.0 : 1.0;       /* on the left it starts a point past the edge */
 	struct rw_eb_pt up[7], down[7];
 
 	if (out == NULL) {
@@ -258,7 +259,7 @@ rw_eb_hyper_notch(double bounds_w, double bounds_h, bool is_right, double y_cent
 	}
 	memset(out, 0, sizeof(*out));
 	for (int i = 0; i < 7; i++) {
-		up[i] = (struct rw_eb_pt){ x_edge + dir * d * wave[i][0], yc - wave[i][1] };
+		up[i] = (struct rw_eb_pt){ x_edge + dir * ((d + past) * wave[i][0] - past), yc - wave[i][1] };
 		down[i] = (struct rw_eb_pt){ up[i].x, yc + wave[i][1] };
 	}
 	out->p0 = up[0], out->c0a = up[1], out->c0b = up[2], out->p1 = up[3];

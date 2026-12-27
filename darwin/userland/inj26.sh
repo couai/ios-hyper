@@ -44,7 +44,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
-$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/../components/power/sb_lowpower.c" "$RN/../components/bluetooth/sb_bluetooth.c"
+$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -framework CoreGraphics -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/../components/power/sb_lowpower.c" "$RN/../components/bluetooth/sb_bluetooth.c"
 # (components/flashlight/sb_flashlight.c: Control Center's and the lock screen's flashlight, built in 11-24 -- was the tweak
 # Enable Flashlight 1.3; components/statusbar/sb_cellular.c: the status bar's signal and carrier from the kernel's modem,
 # built in 11-24 -- was the tweak Enable Status Bar 2.2, its offsets dropped)
@@ -103,7 +103,9 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-homescreen.dylib
 # Island 3.1)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-island.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-island.dylib" "$RN/../components/island/sb_island.m"
 # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
+# + the rear display camera (components/rear/camera_rear.m; the rear screen itself is reard's)
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework CoreFoundation -framework Foundation -framework UIKit -framework QuartzCore \
+	-framework CoreGraphics -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c" "$RN/../components/rear/camera_rear.m"
 # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c)
 # the App Store's SAP (Mescal) signature, made by the host's sapd, and the storefront it answers with
 # (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
@@ -165,7 +167,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 $DYN -O2 -DHAKIOS_IOS27 -I"$RN/../components/camera/src" -I"$RN/.." -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation -framework CoreGraphics \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Metal -lobjc -o "$O/libhakios-capture.dylib" \
 	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
-	"$RN/../components/camera/src/gpu_isp.c"
+	"$RN/../components/camera/src/gpu_isp.c" "$RN/../components/camera/src/rear_frames.c"
 # (2026-12-01) our pages inside the App Store app (components/store/storepages.m): Apple's tab bar, our catalog + installer
 $DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storepages.dylib -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore \
 	-lobjc -o "$O/libhakios-storepages.dylib" "$RN/../components/store/storepages.m"
@@ -246,7 +248,7 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 # Edge Back, the swipe from the screen's right edge (components/edgeback; Settings > Xiaomi, off unless turned on)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
-	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m"
+	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m" "$RN/../components/edgeback/edge_tools.m"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
 	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"

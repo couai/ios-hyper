@@ -172,11 +172,11 @@ tags yet, so the current work is one section.
   Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
   /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
 - Settings: a Xiaomi page in place of the HyperOS row: switch to HyperOS, how long the rear screen stays on and in which position
-  (as before unless changed; `kern.hakios.rear_face_gate`, `rear_face_timeout`), looking up lyrics online, and Edge Back
+  (as before unless changed; `kern.hakios.rear_face_gate`, `rear_face_timeout`), looking up lyrics online, and the back gesture
 - Settings > Xiaomi > Rear Display, after HyperOS's own pages: which pages it has, notifications while the phone is locked (off unless
   turned on), Always-On Display, Smart Display, screenshots with the phone's back around them, brightness by hand, Sunlight Mode
-- Edge Back looks as HyperOS's own, works from both edges, and takes the place of iOS's own back swipes while it is on
-- Edge Back, off unless turned on: a swipe in from the screen's right edge goes back. From chashaochang's NX789J port, brought here
+- Back gesture looks as HyperOS's own, works from both edges, and takes the place of iOS's own back swipes while it is on
+- Back gesture, off unless turned on: a swipe in from the screen's right edge goes back. From chashaochang's NX789J port, brought here
   by jiuyan660
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
   nx789j-hakios-ios26).
@@ -214,6 +214,10 @@ tags yet, so the current work is one section.
 - Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
   BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
 - Settings: the Tweaks row is hidden when iOS was started without tweaks (`notweaks=1`): its switches would do nothing then
+- Xiaomi 17 Pro Max: the Camera app on the rear display, with a live picture, zoom, timer and shutter (Settings > Xiaomi > Camera, off unless turned on)
+- Settings > Xiaomi > Accessibility, all off unless turned on: Back gesture (called Edge Back before), Quick ball (a floating button
+  with five actions) and Side toolbox (apps from a line at the screen's edge). Not in landscape or on the Lock Screen
+- Xiaomi 17 Pro Max: no thin line any more in the middle of the screen, nor a free pixel at its left edge
 
 ## 2026-12-24
 

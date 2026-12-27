@@ -31,6 +31,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <sys/ioctl.h>
+#import "edge_tools.h"
 #import <sys/stat.h>
 #include <time.h>
 #import <unistd.h>
@@ -153,7 +154,7 @@ eb_log(const char *fmt, ...)
 
 @end
 
-@interface RWEdgeBackManager : NSObject
+@interface RWEdgeBackManager : NSObject <HKEdgeToolsHost>
 @property (nonatomic, assign) int devFd;
 @property (nonatomic, assign) BOOL readerStarted;
 @property (nonatomic, assign) NSInteger attachRetries;
@@ -195,6 +196,7 @@ eb_log(const char *fmt, ...)
 @property (nonatomic, assign) BOOL ctxControlCenterOpen;
 @property (nonatomic, assign) uint32_t lastPushedOrient;
 @property (nonatomic, assign) uint32_t lastPushedFlags;
+@property (nonatomic, assign) uint32_t lastPushedZones;
 
 @property (nonatomic, assign) int reloadToken;
 @property (nonatomic, assign) int blankToken;
@@ -803,9 +805,13 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
         flags |= RW_EB_CTX_KEYBOARD_UP;
     }
 
-    if (orient == self.lastPushedOrient && flags == self.lastPushedFlags) {
+    hk_edge_tools_context((flags & (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED | RW_EB_CTX_OVERLAY_OPEN)) != 0u ||
+                          orient != RW_EB_ORIENT_PORTRAIT);
+    uint32_t zones = hk_edge_tools_zones();
+    if (orient == self.lastPushedOrient && flags == self.lastPushedFlags && zones == self.lastPushedZones) {
         return;
     }
+    self.lastPushedZones = zones;
     self.lastPushedOrient = orient;
     self.lastPushedFlags = flags;
 
@@ -814,11 +820,44 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     ctx.version = RW_EB_ABI_VERSION;
     ctx.orientation = orient;
     ctx.flags = flags;
+    ctx.zones = zones;
     (void)ioctl(self.devFd, RW_EB_IOC_SET_CONTEXT, &ctx);
 
     if (self.window != nil) {
         [self applyCanvasLayoutForOrientation:orient];
     }
+}
+
+- (UIWindowScene *)edgeToolsScene
+{
+    return [self findActiveWindowScene];
+}
+
+- (void)edgeToolsHome
+{
+    [self triggerReturnToHome];
+}
+
+/* the Back button of Quick ball: the same swipe that Back gesture gives an app, and Home where there is nothing to go back to */
+- (void)edgeToolsBack
+{
+    struct rw_edgeback_synth_req req;
+    memset(&req, 0, sizeof(req));
+    [self syncContextNow];
+    if ((self.lastPushedFlags & (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED | RW_EB_CTX_HOME_SCREEN)) != 0u) {
+        return;
+    }
+    self.activeGestureId = 0u;
+    [self publishGestureStateActive:NO committed:YES];
+    req.orientation = self.lastPushedOrient;
+    req.ui_y_permille = 380u;
+    (void)ioctl(self.devFd, RW_EB_IOC_TEST_SYNTH, &req);
+    [self notifyForegroundAppCommit:"quick ball"];
+}
+
+- (void)edgeToolsMoved
+{
+    [self scheduleContextSync];
 }
 
 - (void)scheduleContextSync
@@ -840,6 +879,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     self.devFd = fd;
     eb_install_defensive_sb_hooks();
     [self pushConfigToKernel];
+    hk_edge_tools_start(self);
 
     __weak typeof(self) weakSelf = self;
     notify_register_dispatch(kReloadNotify, &_reloadToken, dispatch_get_main_queue(), ^(int token) {
@@ -1045,41 +1085,14 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 
 - (void)triggerReturnToHome
 {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        BOOL ok = NO;
-        int fd = open(HAKIOS_TOUCH_DEVICE, O_WRONLY);
-        if (fd >= 0) {
-            struct hakios_touch down = {
-                .time = mach_absolute_time(),
-                .type = HAKIOS_BUTTON_DOWN,
-                .finger = HAKIOS_BUTTON_HOME,
-                .x = 0,
-                .y = 0,
-            };
-            struct hakios_touch up = {
-                .time = 0,
-                .type = HAKIOS_BUTTON_UP,
-                .finger = HAKIOS_BUTTON_HOME,
-                .x = 0,
-                .y = 0,
-            };
-            if (write(fd, &down, sizeof(down)) == (ssize_t)sizeof(down)) {
-                usleep(30000);
-                up.time = mach_absolute_time();
-                if (write(fd, &up, sizeof(up)) == (ssize_t)sizeof(up)) {
-                    ok = YES;
-                }
-            }
-            close(fd);
-        }
-        if (!ok) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                id uiCtrl = eb_objc_shared_instance("SBUIController");
-                SEL menuSel = sel_registerName("clickedMenuButton");
-                if (uiCtrl != nil && [uiCtrl respondsToSelector:menuSel]) {
-                    ((void (*)(id, SEL))objc_msgSend)(uiCtrl, menuSel);
-                }
-            });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        /* what a keyboard's Home shortcut does; the touch device takes a Home press from root alone */
+        id sb = [UIApplication sharedApplication];
+        SEL home = sel_registerName("_handleGotoHomeScreenShortcut:");
+        if ([sb respondsToSelector:home]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(sb, home, nil);
+        } else {
+            eb_log("[edgeback] no way to the Home Screen\n");
         }
     });
 }
@@ -1824,12 +1837,12 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         CGPathRef p = eb_create_notch_cgpath(&ng, 0.0, 0.0, false);     /* (open: no line along the screen's edge) */
         self.bgLayer.path = p;
         self.bgLayer.shadowPath = NULL;
-        CGPathRelease(p);
         self.bgLayer.shadowOpacity = 0.0f;
         self.bgLayer.lineWidth = 1.0 / MAX(1.0, self.window.screen.scale);
         self.bgLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.30].CGColor;
         self.bgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.80].CGColor;
         self.bgLayer.opacity = 1.0f;
+        CGPathRelease(p);
 
         CGMutablePathRef arr = CGPathCreateMutable();
         CGPathMoveToPoint(arr, NULL, ng.arrow_top.x, ng.arrow_top.y);

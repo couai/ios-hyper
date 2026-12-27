@@ -26,6 +26,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "rear_glyph.h"
+
 #define REAR_MODULE     "com.ioshyper.controlcenter.rear"
 #define REAR_PREFS      "/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
 #define REAR_STYLE_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
@@ -265,6 +267,56 @@ watch_notifications(void)
 	method_setImplementation(m, (IMP)my_post);
 }
 
+/* ---- the button's picture ----
+ * The button itself comes with the system image, which an update of ours does not write: a new picture is given to it here. */
+
+static void (*original_glyph[2])(id, SEL, id);
+
+static id
+our_glyph(id button, id theirs)
+{
+	const double scale = 3;
+	CGImageRef drawn;
+	id image;
+
+	if (theirs == nil || strcmp(object_getClassName(button), "HKRearViewController") != 0 || (drawn = rear_glyph_image(scale)) == NULL) {
+		return theirs;
+	}
+	image = MSG(id, Class, SEL, CGImageRef, double, long)(objc_getClass("UIImage"), sel_registerName("imageWithCGImage:scale:orientation:"), drawn, scale, 0);
+	CGImageRelease(drawn);
+	image = MSG(id, id, SEL, long)(image, sel_registerName("imageWithRenderingMode:"), 2 /* a template */);
+	return image != nil ? image : theirs;
+}
+
+static void
+my_glyph(id self, SEL selector, id image)
+{
+	original_glyph[0](self, selector, our_glyph(self, image));
+}
+
+static void
+my_selected_glyph(id self, SEL selector, id image)
+{
+	original_glyph[1](self, selector, our_glyph(self, image));
+}
+
+static BOOL
+draw_the_button(void)
+{
+	Class cls = objc_getClass("CCUIButtonModuleViewController");
+	Method off = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setGlyphImage:")) : NULL;
+	Method on = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setSelectedGlyphImage:")) : NULL;
+
+	if (off == NULL || on == NULL) {
+		return NO;
+	}
+	original_glyph[0] = (void (*)(id, SEL, id))method_getImplementation(off);
+	original_glyph[1] = (void (*)(id, SEL, id))method_getImplementation(on);
+	method_setImplementation(off, (IMP)my_glyph);
+	method_setImplementation(on, (IMP)my_selected_glyph);
+	return YES;
+}
+
 __attribute__((constructor))
 static void
 hakios_sb_rear_init(void)
@@ -272,8 +324,10 @@ hakios_sb_rear_init(void)
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
 		return;
 	}
+	BOOL drawn = draw_the_button();         /* (before Control Center makes its buttons) */
 	/* (never at constructor time: SpringBoard's frameworks are not up yet; 16.5 did it from its own init, later) */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		rc_say("the button's picture: %s", drawn || draw_the_button() ? "ours" : "no CCUIButtonModuleViewController");
 		if (kernel_has_rear()) {
 			rear_cc_module();
 			start_style_sync();

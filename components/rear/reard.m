@@ -235,7 +235,7 @@ static int g_pref_bright = 0x180;
 static bool g_user_power = true;
 /* what Settings chose; each as it was before there was a choice */
 static struct {
-	bool music, power, pomo, timer, aod, smart, shot, shot_case, shot_whole, auto_bright, sunlight;
+	bool music, power, pomo, timer, aod, smart, shot, shot_case, shot_whole, auto_bright, sunlight, camera;
 } g_opt = { .music = true, .power = true, .pomo = true, .timer = true, .aod = true, .shot = true, .shot_case = true, .auto_bright = true };
 /* the notification on show */
 static NSString *g_note_app, *g_note_title, *g_note_text;
@@ -2551,30 +2551,10 @@ composite_phone_back(UIImage *area, bool whole)
 	return res;
 }
 
+/* the picture (released here), with the phone around it if so chosen, to DCIM and Photos */
 static void
-save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
+save_rear_image(CGImageRef cleanRef)
 {
-	uint32_t *shotBuf = calloc((size_t)SEEN_W * SEEN_H, 4);
-	if (!shotBuf) { return; }
-	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-	CGContextRef shotCtx = CGBitmapContextCreate(shotBuf, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-	CGContextTranslateCTM(shotCtx, 0, SEEN_H); CGContextScaleCTM(shotCtx, 1, -1);
-	bool was_flash = g_flash_active; g_flash_active = false;
-	render_page_into(shotCtx, screen, t, minutes, aod, false);
-	CGImageRef cleanRef = CGBitmapContextCreateImage(shotCtx);
-	g_flash_active = was_flash;
-	CGContextRelease(shotCtx); CGColorSpaceRelease(rgb); free(shotBuf);
-	if (!cleanRef) { say("screenshot: CGBitmapContextCreateImage failed"); return; }
-
-	/* Shutter flash feedback immediately on panel */
-	g_flash_active = true;
-	render_page_into(seen_ctx, screen, t, minutes, aod, false);
-	rotate_into(seen_px, panel_px); flush_panel(panel_px);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-		g_flash_active = false;
-		refresh();
-	});
-
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		@autoreleasepool {
 			UIImage *img = g_opt.shot_case ? composite_phone_back(composite_dual_camera_shot(cleanRef), g_opt.shot_whole) : [UIImage imageWithCGImage:cleanRef];
@@ -2635,6 +2615,33 @@ save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
 }
 
 static void
+save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
+{
+	uint32_t *shotBuf = calloc((size_t)SEEN_W * SEEN_H, 4);
+	if (!shotBuf) { return; }
+	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+	CGContextRef shotCtx = CGBitmapContextCreate(shotBuf, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+	CGContextTranslateCTM(shotCtx, 0, SEEN_H); CGContextScaleCTM(shotCtx, 1, -1);
+	bool was_flash = g_flash_active; g_flash_active = false;
+	render_page_into(shotCtx, screen, t, minutes, aod, false);
+	CGImageRef cleanRef = CGBitmapContextCreateImage(shotCtx);
+	g_flash_active = was_flash;
+	CGContextRelease(shotCtx); CGColorSpaceRelease(rgb); free(shotBuf);
+	if (!cleanRef) { say("screenshot: CGBitmapContextCreateImage failed"); return; }
+
+	/* Shutter flash feedback immediately on panel */
+	g_flash_active = true;
+	render_page_into(seen_ctx, screen, t, minutes, aod, false);
+	rotate_into(seen_px, panel_px); flush_panel(panel_px);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		g_flash_active = false;
+		refresh();
+	});
+
+	save_rear_image(cleanRef);
+}
+
+static void
 apply_prefs(bool first)
 {
 	static struct timespec seen; struct stat st;
@@ -2664,7 +2671,7 @@ apply_options(void)
 	g_opt.music = is(@"music", true); g_opt.power = is(@"charging", true); g_opt.pomo = is(@"focus", true); g_opt.timer = is(@"timer", true);
 	g_opt.aod = is(@"alwaysOn", true); g_opt.smart = is(@"smart", false);
 	g_opt.shot = is(@"screenshot", true); g_opt.shot_case = is(@"screenshotCase", true); g_opt.shot_whole = is(@"screenshotWhole", false);
-	g_opt.auto_bright = is(@"autoBrightness", true); g_opt.sunlight = is(@"sunlight", false);
+	g_opt.camera = is(@"camera", false); g_opt.auto_bright = is(@"autoBrightness", true); g_opt.sunlight = is(@"sunlight", false);
 	say("options: pages %d%d%d%d always-on=%d smart=%d shot=%d%d%d auto=%d sun=%d", g_opt.music, g_opt.power, g_opt.pomo, g_opt.timer,
 	    g_opt.aod, g_opt.smart, g_opt.shot, g_opt.shot_case, g_opt.shot_whole, g_opt.auto_bright, g_opt.sunlight);
 }
@@ -2920,6 +2927,8 @@ on_tap(int x, int y)
 	}
 }
 
+#include "reard_camera.h"
+
 static void
 touch_record(struct rear_touch t)
 {
@@ -2929,6 +2938,7 @@ touch_record(struct rear_touch t)
 	static bool tracking, spoilt, horiz_pan, shot_fired;
 	static double sx, sy, lx, ly; static uint64_t t0, last_tap_ms;
 
+	if (rc_touch(t)) { return; }
 	if (tb.denom == 0) { mach_timebase_info(&tb); }
 	uint64_t ms = t.time * tb.numer / tb.denom / 1000000;
 	double x = t.x * (double)SEEN_W / 65535.0;
@@ -3177,6 +3187,8 @@ main(void)
 			g_in_refresh = true;
 			@try {
 			@autoreleasepool {
+				if (rc_update()) { return; }
+				if (rc_was_on) { rc_was_on = false; last_key = nil; chosen_screen = nil; note_activity("camera closed"); }
 				if (g_panning || g_snapping) { return; }
 				Telemetry t = telemetry_now(); NSDate *now = [NSDate date];
 				bool front_on = is_front_on(); refresh_theme(front_on, now);
@@ -3423,7 +3435,7 @@ main(void)
 				note_activity("notification"); refresh();
 			}
 		});
-		dispatch_resume(tick); touch_start(); dispatch_main();
+		dispatch_resume(tick); rc_start(); touch_start(); dispatch_main();
 	}
 	return 0;
 }

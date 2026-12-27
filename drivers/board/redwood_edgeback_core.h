@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/board/redwood_edgeback.h>
+#include <sys/board/redwood_edgeback_zones.h>
 #include <sys/board/input.h>
 #ifndef REDWOOD_TOUCH_DOWN
 #define REDWOOD_TOUCH_DOWN HAKIOS_TOUCH_DOWN
@@ -256,7 +257,6 @@ rw_eb_context_sanitize(struct rw_edgeback_context *ctx)
 	}
 	ctx->flags &= (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED | RW_EB_CTX_HOME_SCREEN |
 	    RW_EB_CTX_OVERLAY_OPEN | RW_EB_CTX_APP_EXCLUDED | RW_EB_CTX_KEYBOARD_UP);
-	ctx->reserved = 0u;
 }
 
 /* Convert /dev/redwood-touch normalized 0..65535 portrait coords to logical UI pixels */
@@ -672,6 +672,9 @@ rw_eb_step_touch(struct rw_eb_machine *m, uint32_t type, uint32_t finger, uint32
 		} else if ((m->cfg.edge_mask & RW_EB_EDGE_RIGHT) != 0u &&
 		    ux >= 0 && (uint32_t)ux >= (uw - 1u - edge_w_px)) {
 			hit_side = RW_EB_EDGE_RIGHT;
+		}
+		if (hit_side != 0u && rw_eb_zone_hit(m->ctx.zones, hit_side == RW_EB_EDGE_RIGHT, uy < 0 ? 0u : (uint32_t)uy, uh)) {
+			hit_side = 0u;                  /* Quick ball's or Side toolbox's handle */
 		}
 		if (hit_side == 0u) {
 			m->state = RW_EB_STATE_PASSTHROUGH;

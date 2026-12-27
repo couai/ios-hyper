@@ -96,7 +96,7 @@ struct rw_edgeback_context {
 	uint32_t version;                       /* RW_EB_ABI_VERSION */
 	uint32_t orientation;                   /* RW_EB_ORIENT_* */
 	uint32_t flags;                         /* RW_EB_CTX_* */
-	uint32_t reserved;
+	uint32_t zones;                         /* sides left alone: redwood_edgeback_zones.h */
 };
 
 struct rw_edgeback_ui_event {

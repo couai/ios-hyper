@@ -540,6 +540,26 @@ edge_back_set(BOOL on)
 	say(@"xiaomi: edge back %@", on ? @"on" : @"off");
 }
 
+// Quick ball and Side toolbox (components/edgeback/edge_tools.m)
+#define EDGE_TOOLS_FILE @"/var/mobile/Library/Preferences/com.redwood.edgetools.plist"
+
+static BOOL
+edge_tool_on(NSString *key)
+{
+	NSNumber *v = [NSDictionary dictionaryWithContentsOfFile:EDGE_TOOLS_FILE][key];
+	return [v isKindOfClass:[NSNumber class]] && v.boolValue;
+}
+
+static void
+edge_tool_set(NSString *key, BOOL on)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:EDGE_TOOLS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = @(on);
+	BOOL ok = [d writeToFile:EDGE_TOOLS_FILE atomically:YES];
+	notify_post("com.redwood.edgetools/reload");
+	say(@"xiaomi: %@ %@%@", key, on ? @"on" : @"off", ok ? @"" : @" (NOT SAVED)");
+}
+
 static BOOL
 chinese(void)
 {
@@ -576,7 +596,7 @@ rear_option_set(NSString *key, BOOL on)
 }
 
 typedef NS_ENUM(NSInteger, HKRearPage) {
-	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearBrightness /* (an icon only) */
+	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearCamera, HKAccess, HKRearBrightness /* (an icon only) */
 };
 
 // the pictures of the rows, drawn: sizes are parts of the icon's side
@@ -588,8 +608,9 @@ rear_icon(HKRearPage page)
 		(void)c;
 		UIColor *blue = [UIColor colorWithRed:0.23 green:0.51 blue:0.965 alpha:1], *purple = [UIColor colorWithRed:0.463 green:0.408 blue:0.933 alpha:1];
 		UIColor *red = [UIColor colorWithRed:0.902 green:0.29 blue:0.235 alpha:1], *yellow = [UIColor colorWithRed:0.957 green:0.741 blue:0.27 alpha:1];
-		UIColor *under = page == HKRearMain || page == HKRearShot ? purple : page == HKRearNotes ? red :
-		    page == HKRearAlwaysOn ? UIColor.blackColor : page == HKRearBrightness ? yellow : blue;
+		UIColor *under = page == HKRearMain || page == HKRearShot || page == HKRearCamera ? purple : page == HKRearNotes ? red :
+		    page == HKRearAlwaysOn ? UIColor.blackColor : page == HKRearBrightness ? yellow :
+		    page == HKAccess ? [UIColor colorWithRed:0.19 green:0.50 blue:1 alpha:1] : blue;
 		UIBezierPath *(^box)(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = ^(CGFloat x, CGFloat y, CGFloat w, CGFloat h, CGFloat r) {
 			return [UIBezierPath bezierPathWithRoundedRect:CGRectMake(x * z, y * z, w * z, h * z) cornerRadius:r * z];
 		};
@@ -651,6 +672,18 @@ rear_icon(HKRearPage page)
 			[under setFill];
 			[box(0.322, 0.248, 0.356, 0.178, 0.045) fill];
 			break;
+		case HKAccess:
+			{
+				static const CGFloat arms[] = { 0.24, 0.366, 0.42, 0.398, 0.58, 0.398, 0.76, 0.366 };
+				UIBezierPath *a = lines(arms, 4, NO);
+				a.lineWidth = 0.08 * z;
+				[a stroke];
+				[dot(0.5, 0.245, 0.1) fill];
+				[box(0.388, 0.362, 0.224, 0.27, 0.04) fill];
+				[box(0.388, 0.5, 0.09, 0.31, 0.035) fill];
+				[box(0.522, 0.5, 0.09, 0.31, 0.035) fill];
+			}
+			break;
 		case HKRearShot: {
 			static const CGFloat frame[] = { 0.262, 0.47, 0.262, 0.235, 0.743, 0.235, 0.743, 0.47 };
 			[lines(frame, 4, NO) stroke];
@@ -660,6 +693,15 @@ rear_icon(HKRearPage page)
 		case HKRearAbout:
 			symbol(@"hand.point.up.left.fill", 0.58, 0.5, 0.5, 0);
 			break;
+		case HKRearCamera: {
+			[box(0.205, 0.29, 0.59, 0.475, 0.09) fill];
+			[box(0.36, 0.215, 0.28, 0.2, 0.07) fill];
+			[under setStroke];
+			UIBezierPath *ring = dot(0.5, 0.525, 0.125);
+			ring.lineWidth = 0.055 * z;
+			[ring stroke];
+			break;
+		}
 		case HKRearBrightness:
 			symbol(@"sun.max.fill", 0.62, 0.5, 0.5, 0);
 			break;
@@ -678,6 +720,8 @@ rear_title(HKRearPage page)
 	case HKRearAlwaysOn: return zh ? @"息屏显示" : @"Always-on display";
 	case HKRearShot: return zh ? @"截屏" : @"Screenshot";
 	case HKRearAbout: return zh ? @"关于背屏" : @"About rear display";
+	case HKRearCamera: return zh ? @"相机" : @"Camera";
+	case HKAccess: return zh ? @"辅助功能" : @"Accessibility";
 	case HKRearBrightness: return zh ? @"亮度" : @"Brightness";
 	}
 	return @"";
@@ -1218,9 +1262,44 @@ push_ours(UIViewController *from, UIViewController *page)
 	return @[ [self group:rows header:nil footer:nil] ];
 }
 
+- (NSArray<HKGroup *> *)accessGroups
+{
+	return @[ [self group:@[
+		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
+		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
+		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
+	] header:nil footer:nil] ];
+}
+
+- (NSArray<HKGroup *> *)cameraGroups
+{
+	BOOL zh = _zh;
+	NSMutableArray<HKRow *> *rows = [NSMutableArray array];
+	for (NSArray<NSString *> *t in zh ? @[
+		@[ @"切换至背屏相机", @"打开“相机”，然后在背屏上向右滑动。" ],
+		@[ @"更换模式", @"在背屏上向左或向右滑动，或轻点模式名称。" ],
+		@[ @"倒计时", @"轻点计时器选择 3 秒或 10 秒，然后轻点快门。" ],
+		@[ @"切换回正面屏幕", @"在正面屏幕上向右滑动，或轻点背屏顶部的箭头。" ] ] : @[
+		@[ @"Switch to rear display camera", @"Open Camera, then swipe right on the rear display." ],
+		@[ @"Change the mode", @"Swipe left or right on the rear display, or tap the name of a mode." ],
+		@[ @"Timer", @"Tap the timer to choose 3 or 10 seconds, then tap the shutter." ],
+		@[ @"Switch to front display camera", @"Slide right on the front display, or tap the arrow at the top of the rear display." ] ]) {
+		HKRow *r = [HKRow new];
+		r.title = t[0];
+		r.detail = t[1];
+		[rows addObject:r];
+	}
+	return @[ [self group:@[ [self row:zh ? @"背屏相机" : @"Rear display camera"
+	                            detail:zh ? @"使用主摄像头自拍时，在背屏上查看自己"
+	                                      : @"See yourself on the rear display while you take photos and videos with the main cameras"
+	                            option:@"camera" otherwise:NO] ] header:nil footer:nil],
+	    [self group:rows header:nil footer:nil] ];
+}
+
 - (void)build
 {
 	switch (_page) {
+	case HKRearCamera: _groups = [self cameraGroups]; break;
 	case HKRearManage: _groups = [self manageGroups]; break;
 	case HKRearNotes:
 		_groups = @[ [self drawing:HKDrawNote text:_zh ? @"开启后，手机锁定时可在背屏上查看锁屏通知。只有当 App 的通知预览设为“始终”时才显示内容。"
@@ -1230,6 +1309,7 @@ push_ours(UIViewController *from, UIViewController *page)
 	case HKRearAlwaysOn: _groups = [self alwaysOnGroups]; break;
 	case HKRearShot: _groups = [self shotGroups]; break;
 	case HKRearAbout: _groups = [self aboutGroups]; break;
+	case HKAccess: _groups = [self accessGroups]; break;
 	default: _groups = [self mainGroups]; break;
 	}
 	[self.tableView reloadData];
@@ -1307,13 +1387,13 @@ push_ours(UIViewController *from, UIViewController *page)
 
 // ---------- Xiaomi ----------
 
-typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartEdgeBack };
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartAccess };
 
 @interface HKXiaomiController : UITableViewController
 @end
 
 @implementation HKXiaomiController {
-	NSArray<NSNumber *> *_parts;
+	NSArray<NSArray<NSNumber *> *> *_parts;         // the groups, and the rows in each
 	BOOL _zh;
 }
 
@@ -1321,12 +1401,16 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartEdgeBack }
 {
 	self = [super initWithStyle:UITableViewStyleInsetGrouped];
 	if (self) {
-		NSMutableArray *parts = [NSMutableArray arrayWithObject:@(HKPartHyperOS)];
+		NSMutableArray *parts = [NSMutableArray arrayWithObject:@[ @(HKPartHyperOS) ]];
+		NSMutableArray *pages = [NSMutableArray array];
 		if (rear_sysctl_get("kern.hakios.rear_face_gate", -1) >= 0) {
-			[parts addObject:@(HKPartRear)];
+			[pages addObjectsFromArray:@[ @(HKPartRear), @(HKPartCamera) ]];
 		}
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
-			[parts addObject:@(HKPartEdgeBack)];
+			[pages addObject:@(HKPartAccess)];
+		}
+		if (pages.count != 0) {
+			[parts addObject:pages];
 		}
 		_parts = parts;
 		_zh = chinese();
@@ -1334,14 +1418,9 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartEdgeBack }
 	return self;
 }
 
-- (void)edgeBackSwitched:(UISwitch *)s
+- (HKPart)part:(NSIndexPath *)at
 {
-	edge_back_set(s.isOn);
-}
-
-- (HKPart)part:(NSInteger)section
-{
-	return (HKPart)_parts[(NSUInteger)section].integerValue;
+	return (HKPart)_parts[(NSUInteger)at.section][(NSUInteger)at.row].integerValue;
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
@@ -1352,47 +1431,35 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartEdgeBack }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-	(void)tableView, (void)section;
-	return 1;
+	(void)tableView;
+	return (NSInteger)_parts[(NSUInteger)section].count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
-	switch ([self part:section]) {
-	case HKPartHyperOS:
-		return _zh ? @"手机会重新启动并直接进入澎湃 OS。" : @"Your phone restarts straight into HyperOS.";
-	case HKPartEdgeBack:
-		return _zh ? @"从屏幕左边缘或右边缘向内轻扫即可返回，取代 iOS 自带的返回手势。对开启后打开的 App 生效。"
-		           : @"Swipe in from the left or right edge of the screen to go back, in place of the iOS back gesture. Works in apps opened after you turn it on.";
-	default:
-		return nil;
-	}
+	return section != 0 ? nil : _zh ? @"手机会重新启动并直接进入澎湃 OS。" : @"Your phone restarts straight into HyperOS.";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	(void)tableView;
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];     // (a few rows)
-	UISwitch *s;
-	switch ([self part:indexPath.section]) {
+	switch ([self part:indexPath]) {
 	case HKPartHyperOS:
 		cell.textLabel.text = _zh ? @"切换到澎湃 OS" : @"Switch to HyperOS";
 		cell.textLabel.textColor = UIColor.systemBlueColor;
 		break;
 	case HKPartRear:
-		cell.textLabel.text = rear_title(HKRearMain);
-		cell.imageView.image = rear_icon(HKRearMain);
+	case HKPartCamera:
+	case HKPartAccess: {
+		HKPart part = [self part:indexPath];
+		HKRearPage page = part == HKPartCamera ? HKRearCamera : part == HKPartAccess ? HKAccess : HKRearMain;
+		cell.textLabel.text = rear_title(page);
+		cell.imageView.image = rear_icon(page);
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
-	case HKPartEdgeBack:
-		s = [UISwitch new];
-		s.on = edge_back_on();
-		[s addTarget:self action:@selector(edgeBackSwitched:) forControlEvents:UIControlEventValueChanged];
-		cell.textLabel.text = _zh ? @"边缘返回" : @"Edge Back";
-		cell.accessoryView = s;
-		cell.selectionStyle = UITableViewCellSelectionStyleNone;
-		break;
+	}
 	}
 	return cell;
 }
@@ -1400,12 +1467,18 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartEdgeBack }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	switch ([self part:indexPath.section]) {
+	switch ([self part:indexPath]) {
 	case HKPartHyperOS:
 		[HKTweaksTarget switchToHyperOS:(UIView *)[tableView cellForRowAtIndexPath:indexPath] ?: tableView];
 		break;
 	case HKPartRear:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKRearMain]);
+		break;
+	case HKPartCamera:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKRearCamera]);
+		break;
+	case HKPartAccess:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKAccess]);
 		break;
 	default:
 		break;

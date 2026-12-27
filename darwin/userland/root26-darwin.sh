@@ -77,7 +77,7 @@ $DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../component
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 # (popsicle) the rear screen's painter (components/rear/reard.m; kernel drivers/board/rear.c): job com.ioshyper.reard
-$DYN -fobjc-arc -framework Foundation -framework UIKit -framework CoreGraphics -o "$OBJ/reard" "$RN/../components/rear/reard.m"
+$DYN -O2 -fobjc-arc -framework Foundation -framework UIKit -framework CoreGraphics -framework ImageIO -o "$OBJ/reard" "$RN/../components/rear/reard.m"
 pac_strip "$OBJ/reard"
 "$LDID" -S"$RN/../components/rear/reard.entitlements" "$OBJ/reard"
 # (popsicle) iOS's position from the phone's GPS (components/location/locsim.m, was 16.5's src/locsim.m): the kernel's
