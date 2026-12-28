@@ -144,6 +144,22 @@ cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
+[ -f "$OBJ/redwood_nacd" ] && cp "$OBJ/redwood_nacd" "$T/bin/redwood_nacd" && chmod 755 "$T/bin/redwood_nacd"
+cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 4
+tries=0
+while [ $tries -lt 10 ]; do
+	echo "[nacd] starting (try $tries)" > /dev/console 2>/dev/null || true
+	/hakios/bin/redwood_nacd >> /var/nacd.log 2>&1
+	rc=$?
+	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
+	tries=$((tries + 1))
+	sleep 8
+done
+NACDSH
+chmod 755 "$T/bin/nacd-keepalive.sh"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
 #!/var/jb/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -782,7 +798,7 @@ CONF
 # build has libhakios-icloud.dylib (it is not built from this repository); without it, the Apple account library as before
 if [ -f "$OBJ/libhakios-icloud.dylib" ] || [ -f "$T/lib/libhakios-icloud.dylib" ]; then
 	[ -f "$T/lib/libhakios-icloud.dylib" ] || cp "$OBJ/libhakios-icloud.dylib" "$T/lib/libhakios-icloud.dylib"
-	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
 else
 	echo "/hakios/lib/libhakios-appleaccount.dylib appleaccountd" >> $T/etc/inject.conf
 fi
@@ -1093,8 +1109,12 @@ if [ -f "$SEED" ]; then
 	chmod 0644 "$CONF" 2>/dev/null || true
 	echo "hakios: nac-bridge-init: armed temporary LAN NAC bridge for initial iCloud login" > /dev/console 2>/dev/null || true
 elif [ -f "$CONF" ]; then
-	rm -f "$CONF"
-	echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	if grep -q "managed-by: redwood_nacd" "$CONF" 2>/dev/null; then
+		echo "hakios: nac-bridge-init: keeping redwood_nacd managed nac_signer.conf" > /dev/console 2>/dev/null || true
+	else
+		rm -f "$CONF"
+		echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	fi
 fi
 NACSH
 chmod 755 "$T/bin/nac-bridge-init.sh"
@@ -1117,7 +1137,40 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+# Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
+# had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
+# lacks a plug-in the system has is removed here, before Siri starts, and Siri makes it again.
+P=/System/Library/Assistant
+C=/private/var/mobile/Library/Caches
+check() { # the list, the plug-in's file in the system, its name in the list
+	[ -d "$P/$2" ] && [ -f "$C/$1" ] || return 0
+	grep -q "$3" "$C/$1"
+	[ $? -eq 1 ] || return 0
+	rm -f "$C/$1" && echo "hakios: siri: an outdated plug-in list was removed: $1" > /dev/console 2>/dev/null
+}
+check com.apple.siri.conversationhandlercache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.transformationplugincache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBundle Applications.assistantBundle
+exit 0
+SIRIPL
+chmod 755 "$T/bin/siri-plugin-list.sh"
+cat > "$T/bin/fpdec-scan.sh" <<'FPDECSH'
+#!/hakios/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 6
+mkdir -p /var/log
+if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
+	/hakios/bin/redwood_fpdec --scan-installed \
+		--apps-root /private/var/containers/Bundle/Application \
+		--cred-dir /private/var/hakios/fairplay \
+		--kernel-register --no-resign --json >> /var/log/redwood_fpdec.log 2>&1
+fi
+FPDECSH
+chmod 755 "$T/bin/fpdec-scan.sh"
+{ echo "/var/jb/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/var/jb/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

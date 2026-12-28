@@ -861,11 +861,11 @@ typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKD
 		HKBackView *back = [[HKBackView alloc] initWithDrawing:drawing];
 		UILabel *l = [UILabel new];
 		frame.layer.cornerRadius = 25;
-		frame.layer.cornerCurve = kCACornerCurveContinuous;
+		frame.layer.cornerCurve = @"continuous";
 		frame.layer.borderWidth = chosen ? 3 : 0;
 		frame.layer.borderColor = UIColor.systemBlueColor.CGColor;
 		card.layer.cornerRadius = 19;
-		card.layer.cornerCurve = kCACornerCurveContinuous;
+		card.layer.cornerCurve = @"continuous";
 		card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
 		l.text = name;
 		l.textAlignment = NSTextAlignmentCenter;

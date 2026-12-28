@@ -231,6 +231,14 @@ tags yet, so the current work is one section.
 - The graphics driver pauses while it waits for the GPU instead of asking again without end
 - Camera: turning and resizing its picture takes less of the CPU
 - OpenGL: a context can share textures the way Core Image asks for it
+- Siri opens apps and sets timers and alarms (this needs the iOS system built and written again: it now has Siri's plug-ins)
+- Apple Account and App Store: newer sign-in parts, by jiuyan660. **Read the Apple Account warning in the README first:** with app
+  decryption set up, a download can authorize the phone as one of your account's five computers
+- Weather's maps, more apps that listen for picture changes at once, and Wi-Fi's place for the location, by jiuyan660
+- GPU memory kept for later is given back when memory runs short, by jiuyan660 (`gpu_ledger=1`, a test: it also counts for each app)
+- OpenGL: SceneKit pictures and ES 3 programs that read what is already drawn work; System Check's GPU page passes in full
+- AirPods open their card from a few centimetres away: this phone hears them weaker than an iPhone does
+- The GPU writes only the colour targets a draw uses (from OneiOS)
 
 ## 2026-12-24
 

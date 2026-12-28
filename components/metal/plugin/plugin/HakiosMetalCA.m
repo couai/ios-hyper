@@ -3270,16 +3270,37 @@ hm_own_cache_dir(const char *dir)
 				    imp_implementationWithBlock(^const struct MTLTargetDeviceArch *(id me) { (void)me; return &target; }), "^v16@0:8");
 				/* (2026-12-26) MapKit.SnapshotService renders offscreen BGRA8Unorm_sRGB map snapshots into textures
 				 * created with MTLTextureUsageShaderRead only; metal2vulkan strictly refuses Refused(AttachmentUsage)
-				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black. */
-				if (strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0) {
+				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black.
+				 * (2026-12-28) Weather's in-process WeatherMaps/VectorKit snapshotter hits the exact same refusal
+				 * (Refused(AttachmentUsage { pixel_format: BGRA8UnormSRGB })), so scope Weather strictly to fmt==81
+				 * allocated from VectorKit/WeatherMaps without affecting UI or font atlases. */
+				BOOL is_snapshot_svc = strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0;
+				BOOL is_weather_app = strcmp(getprogname(), "Weather") == 0;
+				if (is_snapshot_svc || is_weather_app) {
 					MTLTextureDescriptor *(^ensureRT)(MTLTextureDescriptor *) = ^MTLTextureDescriptor *(MTLTextureDescriptor *d) {
 						if (d == nil) return d;
 						NSUInteger fmt = (NSUInteger)d.pixelFormat;
-						BOOL color = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
-							      fmt == 90 || fmt == 92 || fmt == 115 ||
-							      (fmt >= 552 && fmt <= 555));
 						MTLTextureUsage u = d.usage;
-						if (color && u != MTLTextureUsageUnknown && !(u & MTLTextureUsageRenderTarget)) {
+						if (u == MTLTextureUsageUnknown || (u & MTLTextureUsageRenderTarget)) return d;
+						BOOL want = NO;
+						if (is_snapshot_svc) {
+							want = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
+								fmt == 90 || fmt == 92 || fmt == 115 ||
+								(fmt >= 552 && fmt <= 555));
+						} else if (fmt == 81) {
+							void *frames[24];
+							int nf = backtrace(frames, 24);
+							for (int i = 1; i < nf; i++) {
+								Dl_info info;
+								if (dladdr(frames[i], &info) != 0 && info.dli_fname != NULL &&
+								    (strstr(info.dli_fname, "VectorKit") != NULL ||
+								     strstr(info.dli_fname, "WeatherMaps") != NULL)) {
+									want = YES;
+									break;
+								}
+							}
+						}
+						if (want) {
 							MTLTextureDescriptor *c = [[d copy] autorelease];
 							c.usage = u | MTLTextureUsageRenderTarget;
 							return c;

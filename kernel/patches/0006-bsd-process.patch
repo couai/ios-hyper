@@ -1185,6 +1185,30 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  
  /*
   * Jetsam Page Shortage Thresholds (PSTs):
+@@ -4502,6 +4502,8 @@ memorystatus_act_on_hiwat_processes(uint32_t *errors, uint32_t *hwm_kill, bool *
+ /*
+  * Purge kernel memory caches
+  */
++extern uint64_t redwood_gpu_jetsam_reclaim(void) __attribute__((weak));
++
+ static void
+ memstat_purge_caches(jetsam_state_t state)
+ {
+@@ -4536,6 +4538,14 @@ memstat_purge_caches(jetsam_state_t state)
+ 	    vmdr_bytes_reclaimed >> 10);
+ #endif /* CONFIG_DEFERRED_RECLAIM */
+ 
++	if (redwood_gpu_jetsam_reclaim != NULL) {
++		uint64_t gpu_reclaimed = redwood_gpu_jetsam_reclaim();
++		if (gpu_reclaimed != 0) {
++			memorystatus_log("memorystatus: recovered %llu MB from HakiosGPU/MiniIOSurface caches\n",
++			    (unsigned long long)(gpu_reclaimed >> 20));
++		}
++	}
++
+ 	/* TODO: estimate wired memory recovered from zone_gc */
+ 	memorystatus_log("memorystatus: trimming kernel zone allocator\n");
+ 	zone_gc_trim();
 diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
 --- a/bsd/kern/kern_memorystatus_internal.h
 +++ b/bsd/kern/kern_memorystatus_internal.h
