@@ -219,6 +219,19 @@ tags yet, so the current work is one section.
   with five actions) and Side toolbox (apps from a line at the screen's edge). Not in landscape or on the Lock Screen
 - Xiaomi 17 Pro Max: no thin line any more in the middle of the screen, nor a free pixel at its left edge
 
+## 2026-12-28
+
+- Camera and video use far less of the CPU: their picture is put on the screen by the GPU now. With the camera open, copying it took
+  almost three cores (`fb_yuvlayer=1` for the old way)
+- Older apps and games that use OpenGL ES 1 work, and ES 2 apps find the multisampling they look for
+- An app that makes a new OpenGL context after closing one no longer draws into the closed one
+- iCloud Photos: a file has a change count, which iOS asks for after a download (the cause was found by jiuyan660; not tested yet)
+- USB and the battery wake the CPU less often while the phone is idle
+- Games: a full-screen game's picture is put on the screen by the GPU too (`fb_applayer=1` for the old way)
+- The graphics driver pauses while it waits for the GPU instead of asking again without end
+- Camera: turning and resizing its picture takes less of the CPU
+- OpenGL: a context can share textures the way Core Image asks for it
+
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again

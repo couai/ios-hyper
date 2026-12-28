@@ -1436,6 +1436,14 @@ ramfs_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
+	/*
+	 * CloudKit asks getattrlist() for these after it has downloaded an iCloud photo, and gives the photo up on EINVAL, which is
+	 * what an attribute the file system does not return makes of it. The generation is made from the time of the last change of
+	 * the contents: another one after every write, the same one after a restart.
+	 */
+	VATTR_RETURN(vap, va_write_gencount, ((uint32_t) node->rn_mtime.tv_sec << 8 | (uint32_t) node->rn_mtime.tv_nsec >> 22) | 1u << 31);
+	VATTR_RETURN(vap, va_document_id, 0);
+	VATTR_RETURN(vap, va_extflags, 0);
 	VATTR_RETURN(vap, va_dataprotect_class, node->rn_dpclass);
 	if (node->rn_type == VDIR && node->rn_parent != NULL) {
 		VATTR_RETURN(vap, va_parentid, node->rn_parent->rn_ino);
