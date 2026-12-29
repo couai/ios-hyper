@@ -250,6 +250,7 @@ tags yet, so the current work is one section.
 - Settings > Xiaomi: double tap to turn off the locked screen (off by default)
 - Settings > Xiaomi: custom Face ID animation at the Dynamic Island (off by default)
 - Carrier name goes away in airplane mode
+- AirDrop: boot argument `awdl_ch=149` for iPhones sold in China and the US (off by default)
 
 ## 2026-12-24
 
