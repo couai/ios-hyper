@@ -156,6 +156,12 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 		} else if (op == 0xfce2) {
 			data = sub == 0x15 || sub == 0x36 ? 16 : 9;
 			first = 0;
+		} else if (op == 0xfe3b || op == 0xfe47) {
+			/* LowPowerCoreStats: bluetoothd's _BCM_LowPowerCoreStatsEventParser reads a ~0xc0-byte
+			 * statistics struct (asserts ByteStream_NumReadBytesAvail >= 4 at each field); 9 bytes
+			 * made it abort at bcm_vsc.c:1019 and crash bluetoothd at every start. */
+			data = 240;
+			first = 0;
 		}
 		return bt_command_complete(event, room, op, data, first);
 	}

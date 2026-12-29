@@ -2117,6 +2117,38 @@ gpu_slices(void)
 	return slices;
 }
 
+/*
+ * The counter the core stamps its work with (CP_ALWAYS_ON_COUNTER), as the GMU shows it: Mesa pairs it with the
+ * processor's clock to say when work ran (VK_KHR_calibrated_timestamps), so the processor's own clock is no answer
+ * here -- both tick at 19.2 MHz but did not start together. The GMU keeps its power from bring-up to gpu_block_stop(),
+ * so the register can be read whenever gmu_runs; before and after that there is no work to time.
+ */
+static uint64_t
+gpu_ticks(void)
+{
+	static bool told;
+	uint32_t high, low, again;
+	uint64_t ticks, now;
+
+	if (!gmu_runs) {
+		return mach_absolute_time();
+	}
+	again = G(G8_GMU_ALWAYS_ON_COUNTER_H);
+	do {
+		high = again;
+		low = G(G8_GMU_ALWAYS_ON_COUNTER_L);
+		again = G(G8_GMU_ALWAYS_ON_COUNTER_H);
+	} while (high != again);
+	ticks = (uint64_t)high << 32 | low;
+	if (!told) {
+		told = true;
+		now = mach_absolute_time();
+		say("clock: the GPU's counter %llu, the processor's %llu: %lld ticks apart (19.2 a microsecond)\n",
+		    ticks, now, (int64_t)(ticks - now));
+	}
+	return ticks;
+}
+
 /* boot-arg gpu8_gmem_mb=N: the GMEM size Turnip is told (default 18, the 840's; a test of where its CCU carve-out goes) */
 static TUNABLE(uint32_t, gpu_gmem_mb, "gpu8_gmem_mb", 0);       /* 0: 6 MB for each slice there is */
 
@@ -2144,7 +2176,7 @@ gen8_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = gpu_speeds[GPU_SPEEDS - 1].hz;
 		return true;
 	case 0x05:                              /* TIMESTAMP */
-		*value = mach_absolute_time();
+		*value = gpu_ticks();
 		return true;
 	case 0x07:                              /* PRIORITIES */
 		*value = 1;

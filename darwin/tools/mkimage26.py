@@ -618,23 +618,29 @@ def main():
                 print(f'mkimage26: no {image}: the default wallpaper (WALLPAPER_IMAGE=FILE for a picture of your own)')
             default_wallpaper()
     if not minimal:
-        # (popsicle) Control Center's Rear Display button (root26-darwin.sh builds it): its bundle among Apple's -- a
-        # copy, not a link to /hakios (Control Center may pass over a bundle on another volume) -- and its id allowed
-        src = os.path.join(I, 'root26-darwin-tree/lib/RearDisplayModule.bundle')
-        cc = os.path.join(WORK, 'System/Library/ControlCenter/Bundles/RearDisplayModule.bundle')
-        if os.path.isdir(src) and not os.path.lexists(cc):
-            shutil.copytree(src, cc)
-            allowed = os.path.join(WORK, 'System/Library/PrivateFrameworks/ControlCenterServices.framework/ModuleAllowedList.plist')
-            if os.path.exists(allowed):
-                with open(allowed, 'rb') as f:
-                    ids = plistlib.load(f)
-                if 'com.ioshyper.controlcenter.rear' not in ids:
-                    ids.append('com.ioshyper.controlcenter.rear')
-                    with open(allowed + '.new', 'wb') as f:
-                        plistlib.dump(ids, f, fmt=plistlib.FMT_BINARY)
-                    os.chmod(allowed + '.new', 0o644)
-                    os.replace(allowed + '.new', allowed)     # (a new file: never written through a hard link to rootfs)
-            print('mkimage26: Control Center\'s Rear Display button in place')
+        # (popsicle) Control Center's Rear Display & HyperOS switch buttons (root26-darwin.sh builds them)
+        allowed = os.path.join(WORK, 'System/Library/PrivateFrameworks/ControlCenterServices.framework/ModuleAllowedList.plist')
+        cc_bundles = [
+            (os.path.join(I, 'root26-darwin-tree/lib/RearDisplayModule.bundle'),
+             os.path.join(WORK, 'System/Library/ControlCenter/Bundles/RearDisplayModule.bundle'),
+             'com.ioshyper.controlcenter.rear', 'Rear Display'),
+            (os.path.join(I, 'root26-darwin-tree/lib/ControlCenter/Bundles/HyperOSModule.bundle'),
+             os.path.join(WORK, 'System/Library/ControlCenter/Bundles/HyperOSModule.bundle'),
+             'com.ioshyper.controlcenter.hyperos', 'HyperOS Switch'),
+        ]
+        for src, cc, mod_id, label in cc_bundles:
+            if os.path.isdir(src) and not os.path.lexists(cc):
+                shutil.copytree(src, cc)
+                if os.path.exists(allowed):
+                    with open(allowed, 'rb') as f:
+                        ids = plistlib.load(f)
+                    if mod_id not in ids:
+                        ids.append(mod_id)
+                        with open(allowed + '.new', 'wb') as f:
+                            plistlib.dump(ids, f, fmt=plistlib.FMT_BINARY)
+                        os.chmod(allowed + '.new', 0o644)
+                        os.replace(allowed + '.new', allowed)
+                print(f'mkimage26: Control Center\'s {label} button in place')
     if not minimal:
         # (2026-11-26, Face ID's engine, components/faceid) Vision's CPU face models whose weights the iPhone12,1 IPSW leaves
         # out (it carries the Neural Engine's only): each face model's .espresso.net names its weights ("storage"); a missing

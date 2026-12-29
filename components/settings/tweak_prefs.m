@@ -1268,6 +1268,10 @@ push_ours(UIViewController *from, UIViewController *page)
 		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
 		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
 		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
+	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"锁屏时双击熄灭屏幕" : @"Double tap to turn off screen when device is locked" on:edge_tool_on(@"doubleTapSleep") changed:^(BOOL on) { edge_tool_set(@"doubleTapSleep", on); }],
+	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"自定义灵动岛动画" : @"Custom Dynamic Island animation" on:edge_tool_on(@"islandAnimation") changed:^(BOOL on) { edge_tool_set(@"islandAnimation", on); }],
 	] header:nil footer:nil] ];
 }
 

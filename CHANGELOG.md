@@ -244,6 +244,12 @@ tags yet, so the current work is one section.
 
 - Metal: smooth edges in all apps
 - Metal: more of what apps ask of the GPU works, such as parallel drawing and sample positions
+- Metal: a layer an app sets up but never draws into takes no GPU time or tile memory any more
+- The times apps read of their GPU work are right: they were up to a millisecond off
+- Control Center button that restarts straight into HyperOS
+- Settings > Xiaomi: double tap to turn off the locked screen (off by default)
+- Settings > Xiaomi: custom Face ID animation at the Dynamic Island (off by default)
+- Carrier name goes away in airplane mode
 
 ## 2026-12-24
 
@@ -254,6 +260,13 @@ tags yet, so the current work is one section.
 - Settings > Battery shows its page and Battery Health
 - Two SIMs: each has its own ICCID and carrier name in About, and the Phone app can call from either
 - Sound of calls on SIM 2 (not confirmed on a phone yet)
+
+## 2026-12-29
+
+- Apple Account sign-in no longer goes through an address that exists only on one network (#52, csca-668)
+- Bluetooth no longer crashes at the start on some builds (#52, csca-668)
+- A long system install keeps going when the USB connection drops (#52, csca-668)
+- A fresh build makes the pieces for screen recording, Siri and sign-in by itself (#53)
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
