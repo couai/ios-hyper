@@ -240,6 +240,11 @@ tags yet, so the current work is one section.
 - AirPods open their card from a few centimetres away: this phone hears them weaker than an iPhone does
 - The GPU writes only the colour targets a draw uses (from OneiOS)
 
+## 2026-12-29
+
+- Metal: smooth edges in all apps
+- Metal: more of what apps ask of the GPU works, such as parallel drawing and sample positions
+
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again

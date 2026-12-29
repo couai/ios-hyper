@@ -38,6 +38,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>          /* (12377: kmem_alloc, KMA_*) */
@@ -3213,6 +3214,24 @@ hakios_gpu_stuck_ms(void)
 	}
 	absolutetime_to_nanoseconds(now - since, &ns);
 	return ns / NSEC_PER_MSEC;
+}
+
+/*
+ * kern.hakios.gpu_dropped: the well-formed submissions no ring took since the phone started, after the reset and the
+ * second try (BoardGPU.cpp's submit(), under its lock). Their work was never done: a picture or a computation missing.
+ */
+SYSCTL_DECL(_kern_hakios);              /* (the node: drivers/board/battery.c) */
+static uint32_t gpu_dropped;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_dropped, 0,
+    "well-formed GPU submissions never given to the GPU since startup");
+
+void hakios_gpu_submission_dropped(void);
+void
+hakios_gpu_submission_dropped(void)
+{
+	if (gpu_dropped != UINT32_MAX) {
+		gpu_dropped++;
+	}
 }
 
 /* Linux's a7xx_submit (which a8xx uses), for one ring and the one address space */

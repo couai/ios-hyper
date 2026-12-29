@@ -67,6 +67,7 @@ void hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
+void hakios_gpu_submission_dropped(void);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
@@ -2086,6 +2087,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (!gGPUReported) {
 			request->fence = hakios_gpu_submit(addresses, words, count);
 		}
+	}
+	if (request->fence == 0) {
+		/* a well-formed submission the GPU was never given, after the reset and the second try too: its work is not done */
+		hakios_gpu_submission_dropped();
 	}
 	gpuOwnerNote(request->fence, proc_selfpid());
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
