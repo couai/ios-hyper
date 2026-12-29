@@ -247,6 +247,7 @@ tags yet, so the current work is one section.
 - Metal: a layer an app sets up but never draws into takes no GPU time or tile memory any more
 - The times apps read of their GPU work are right: they were up to a millisecond off
 - Control Center button that restarts straight into HyperOS
+- Brightness stays as you set it after a restart
 - Settings > Xiaomi: double tap to turn off the locked screen (off by default)
 - Settings > Xiaomi: custom Face ID animation at the Dynamic Island (off by default)
 - Carrier name goes away in airplane mode

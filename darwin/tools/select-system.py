@@ -86,6 +86,8 @@ FACE_MODELS = re.compile(r'^[^/]*(anod|face|landmark|fingerprint_144|goldilocks_
 WHOLE_MODELS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_root.bundle/',
                 'System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_en.bundle/',
                 'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',
+                # Photos Edit -> Filters / Adjustments: keep CoreImage .scube 3D LUTs and .metallib shaders
+                'System/Library/Frameworks/CoreImage.framework/',
                 # (2026-12-01) the tones' catalog and its own tones (.caf/.m4r, left out by SKIP_EXT): with Library/Ringtones
                 'System/Library/PrivateFrameworks/ToneLibrary.framework/',
                 # Siri's spoken answers without Apple's servers: the shared tables, English (Samantha) and Chinese (~13 MB)

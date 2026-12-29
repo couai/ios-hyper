@@ -47,7 +47,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `gpu8` | (gen80200_*), boot-args gpu8=N (phases 1..N), gpu8_skip, gpu8_keep... instead of gpu8*. dada's text follows. |
 | `gpu8_bin` | governor's indexes keep their speeds.) Boot-arg gpu8_bin=1 appends them when the fuse says so; the default 0 only says what the fuse would allow. gpu8_fuse=0 does not even read it. |
 | `gpu8_bw` | gpu8_bw=0: the single "off" level of before, so the GMU never votes memory bandwidth (A/B) |
-| `gpu8_cg` | gpu8_cg=1 (default 0, not tried): the 3D core's clock gating, which this driver never switched on -- Linux's a8xx_set_hwcg(true), the last thing of its hw_init. |
+| `gpu8_cg` | gpu8_cg=0 (default 1): switch off the 3D core's clock gating -- Linux's a8xx_set_hwcg(true), the last thing of its hw_init. |
 | `gpu8_frame_us` | Now also: the speed at which the longest submission since the last look would have taken gpu8_frame_us (default 4 ms; 0 = by load alone, as before) -- up at once, down as before (after GOV_DOWN_LOOKS). |
 | `gpu8_fuse` | gpu8_fuse=0 does not even read it. |
 | `gpu8_gmem_mb` | gpu8_gmem_mb=N: the GMEM size Turnip is told (default 18, the 840's; a test of where its CCU carve-out goes) |

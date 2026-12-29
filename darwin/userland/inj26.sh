@@ -157,6 +157,10 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-weather-xr.dylib -framework
 # (2026-12-17) a wallpaper made from a photo is saved: HEIC (no HEVC encoder here) written as PNG in PosterBoard and the
 # Photos wallpaper maker (components/wallpaper/inject_heicpng.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-heicpng.dylib -framework CoreFoundation -framework ImageIO -o "$O/libhakios-heicpng.dylib" "$RN/../components/wallpaper/inject_heicpng.c"
+# Photos & Video Edit (Filters / Adjustments): redirect +[CIKernel kernelWithString:fromMetalLibraryData:]
+# to source compilation so HakiosMetal's NBFunction -arguments reflection matches FOSL parameter counts,
+# plus optional NSBundle fallback for .scube / .metallib resources (components/wallpaper/inject_photoluts.m)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-photoluts.dylib -framework Foundation -lobjc -o "$O/libhakios-photoluts.dylib" "$RN/../components/wallpaper/inject_photoluts.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-posterhost.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-posterhost.dylib" "$RN/../components/wallpaper/inject_posterhost.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-backlight.dylib" "$RN/../components/brightness/inject_backlight.c"

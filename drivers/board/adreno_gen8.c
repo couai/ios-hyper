@@ -3864,10 +3864,10 @@ hakios_gen8_quiesce(void)
 }
 
 /*
- * Boot-arg gpu8_cg=1 (default 0, not tried): the 3D core's clock gating, which this driver never switched on -- Linux's
- * a8xx_set_hwcg(true), the last thing of its hw_init. After a recovery it stays off.
+ * Boot-arg gpu8_cg=0 (default 1): switch off the 3D core's clock gating -- Linux's a8xx_set_hwcg(true),
+ * the last thing of its hw_init. After a recovery it stays off.
  */
-static TUNABLE(uint32_t, gpu_clock_gating, "gpu8_cg", 0);
+static TUNABLE(uint32_t, gpu_clock_gating, "gpu8_cg", 1);
 
 static void
 clock_gating_on(void)
