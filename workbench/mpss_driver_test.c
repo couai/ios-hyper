@@ -79,6 +79,10 @@ uint64_t kvtophys(vm_offset_t va) { return va; }
 void FlushPoC_DcacheRegion(vm_offset_t va __unused, size_t length __unused) { }
 
 /* (what mpss.c calls elsewhere: these scenarios reach none of it, or nothing of it that answers) */
+/* (sm8850_dsp.c's doorbell interrupt, as without ipcc_irq=1: it takes nothing and wakes nobody, the link looks on its timer) */
+uint32_t hakios_ipcc_taken(uint32_t client __unused, uint32_t signal __unused) { return 0; }
+bool hakios_ipcc_wakes(uint32_t client __unused) { return false; }
+void hakios_ipcc_listen(uint32_t client __unused, volatile uint32_t *kick __unused) { }
 struct fake_lock hakios_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER }, hakios_smem_alloc_lock = { PTHREAD_MUTEX_INITIALIZER };
 struct fake_lock hakios_rsc_lock = { PTHREAD_MUTEX_INITIALIZER }, hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 const uint8_t *hakios_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused)

@@ -692,6 +692,103 @@ static struct {
 } doorbell;
 
 /*
+ * The doorbells' interrupt (dt: qcom,ipcc's, level), one for all who ring us: the handler takes what has been rung, clears it,
+ * keeps the count for doorbells() of the one it is meant for and wakes that link's thread, which without it looks every
+ * link_idle_us (Linux: drivers/mailbox/qcom-ipcc.c). The threads look every LINK_IRQ_IDLE_US all the same.
+ */
+#define IPCC_IRQ                (32 + (ipcc.phys == 0x01106000 ? 246u : 229u)) /* dt: SM8850's ipcc@1106000; sm8450's to 8750's 408000 */
+#define IPCC_CLIENTS            4               /* (the modem is 2, the audio DSP 3) */
+#define IPCC_IRQS_EMPTY_MOST    1000            /* so many with nobody at the door: masked, and the threads look as before */
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+
+uint32_t hakios_ipcc_taken(uint32_t client, uint32_t signal);
+bool hakios_ipcc_wakes(uint32_t client);
+void hakios_ipcc_listen(uint32_t client, volatile uint32_t *kick);
+
+static uint32_t ipcc_rung[IPCC_CLIENTS][IPCC_SMP2P + 1];
+static volatile uint32_t *volatile ipcc_kick[IPCC_CLIENTS];
+static volatile bool ipcc_irq_on;
+static uint32_t ipcc_irqs, ipcc_irqs_empty, ipcc_strangers;
+
+static void
+ipcc_arrived(__unused void *context, uint32_t intid)
+{
+	bool any = false;
+
+	for (unsigned i = 0; i < 32; i++) {
+		uint32_t who = rd(ipcc.base + IPCC_RECEIVED), client = who >> 16, signal = who & 0xffff;
+		volatile uint32_t *kick;
+
+		if (who == IPCC_NOBODY) {
+			break;
+		}
+		wr(ipcc.base + IPCC_CLEAR, who);
+		any = true;
+		if (client >= IPCC_CLIENTS || signal > IPCC_SMP2P) {
+			ipcc_strangers++;
+			continue;
+		}
+		os_atomic_inc(&ipcc_rung[client][signal], relaxed);
+		if ((kick = ipcc_kick[client]) != NULL) {
+			os_atomic_inc(kick, release);
+			thread_wakeup((event_t)(uintptr_t)kick);
+		}
+	}
+	ipcc_irqs++;
+	if (!any && ++ipcc_irqs_empty >= IPCC_IRQS_EMPTY_MOST) {
+		ipcc_irq_on = false;
+		gic_v3_spi_mask(intid);
+	}
+}
+
+/* what the interrupt has taken of a client's signal since the last call */
+uint32_t
+hakios_ipcc_taken(uint32_t client, uint32_t signal)
+{
+	return os_atomic_xchg(&ipcc_rung[client][signal], 0, relaxed);
+}
+
+/* whether a ring of this client wakes its thread */
+bool
+hakios_ipcc_wakes(uint32_t client)
+{
+	return ipcc_irq_on && ipcc_kick[client] != NULL;
+}
+
+/* a link's thread, as it starts (its word is counted up and woken at each ring) and as it ends (NULL) */
+void
+hakios_ipcc_listen(uint32_t client, volatile uint32_t *kick)
+{
+	static uint32_t asked;
+	uint32_t wanted = 0;
+	kern_return_t kr;
+
+	/* boot-arg ipcc_irq=1: the DSPs' doorbells are an interrupt (0, the default: their links' threads look on a timer) */
+	(void)PE_parse_boot_argn("ipcc_irq", &wanted, sizeof(wanted));
+	if (wanted == 0) {
+		return;
+	}
+	ipcc_kick[client] = kick;
+	if (kick == NULL) {
+		printf("ipcc: client %u's link ends: %u interrupts so far, %u empty, %u of strangers\n", client, ipcc_irqs, ipcc_irqs_empty,
+		    ipcc_strangers);
+		return;
+	}
+	if (os_atomic_xchg(&asked, 1, relaxed) == 0) {
+		need(&ipcc);
+		ipcc_irq_on = true;
+		if ((kr = gic_v3_spi_attach(IPCC_IRQ, false, ipcc_arrived, NULL)) != KERN_SUCCESS) {
+			ipcc_irq_on = false;
+			printf("ipcc: interrupt %u not taken (%d): the links look on a timer\n", IPCC_IRQ, kr);
+			return;
+		}
+	}
+	printf("ipcc: client %u's doorbells are an interrupt now (%u)\n", client, IPCC_IRQ);
+}
+
+/*
  * The audio DSP's rings, counted and cleared. Another's ring (the Wi-Fi DSP's, the always-on
  * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
  * so the look ends there.
@@ -699,6 +796,8 @@ static struct {
 static void
 doorbells(void)
 {
+	doorbell.glink += hakios_ipcc_taken(IPCC_LPASS, IPCC_GLINK);
+	doorbell.smp2p += hakios_ipcc_taken(IPCC_LPASS, IPCC_SMP2P);
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -2457,6 +2556,7 @@ glink_room(void)
  */
 #define LINK_IDLE_ROUNDS        5       /* (heat3 had 100: the sensor hub's readings, many a second, kept it at 1 ms all along) */
 static uint32_t link_idle_us = 5000;
+#define LINK_IRQ_IDLE_US        50000   /* the same when a doorbell wakes it */
 static volatile uint32_t link_kick;
 
 static bool
@@ -2478,7 +2578,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
 	glink.said++;
-	link_kick++;
+	os_atomic_inc(&link_kick, relaxed);
 	thread_wakeup((event_t)&link_kick);
 	return true;
 }
@@ -3546,16 +3646,19 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 
 	unsigned idle = 0;
 	uint32_t kicked = link_kick, rang;
+	bool wakes;
 
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	(void)PE_parse_boot_argn("link_idle_us", &link_idle_us, sizeof(link_idle_us));
+	hakios_ipcc_listen(IPCC_LPASS, &link_kick);
 	while (link_wanted) {
 		/* (12-07) every millisecond while busy, every link_idle_us when quiet, woken by a sender either way */
-		if (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked) {
+		wakes = hakios_ipcc_wakes(IPCC_LPASS);
+		if (!wakes && (idle < LINK_IDLE_ROUNDS || link_idle_us <= 1000 || link_kick != kicked)) {
 			sleep_us(1000);
 		} else {
-			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_us, NSEC_PER_USEC);
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, wakes ? LINK_IRQ_IDLE_US : link_idle_us, NSEC_PER_USEC);
 			if (link_kick == kicked) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			} else {
@@ -3616,6 +3719,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			kfree_data(packet, sizeof(*packet) + packet->length);
 		}
 	}
+	hakios_ipcc_listen(IPCC_LPASS, NULL);
 	link_runs = false;
 	thread_terminate(current_thread());
 }
@@ -4627,7 +4731,12 @@ spk_sink(const int16_t *frames, uint32_t count)
 	spk_in.burst_frames += count;
 	spk_last_write_us = now;
 	if (sound) {
+		bool first = now - spk_last_sound_us > 1000000;
+
 		spk_last_sound_us = now;
+		if (first) {
+			thread_wakeup((event_t)(uintptr_t)&spk_last_sound_us);  /* (the feeder looks rarely in a silence) */
+		}
 	}
 	return taken;
 }
@@ -4995,7 +5104,17 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 			spk_amp_ask(SPK_AMP_VOLUME, -(int32_t)MIN(below + extra, 800u), false);
 			busy = true;
 		}
-		sleep_ms(2);
+		if (!on && !busy && (sounded == 0 || now - sounded > SPK_QUIET_BEFORE_OFF_US)) {
+			/* (12-30) a silence: the DSP has 80 ms of it, one look in 20 ms keeps it fed; the first sound ends the wait */
+			assert_wait_timeout((event_t)(uintptr_t)&spk_last_sound_us, THREAD_UNINT, 20, NSEC_PER_MSEC);
+			if (spk_last_sound_us != sounded) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			sleep_ms(2);
+		}
 		{
 			/* how long the feeder stood still between two looks (2 ms asked): over 60 ms the DSP runs out */
 			uint64_t pause = now_us() - now;
@@ -7470,9 +7589,6 @@ mpss_crash_reason(const char *when)
  */
 #define MPSS_WDOG_INTID         (32 + 0x108)
 static volatile uint32_t mpss_wdog_barks;
-
-extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
-extern void gic_v3_spi_mask(uint32_t intid);
 
 static void
 mpss_wdog_interrupt(__unused void *context, uint32_t intid)
