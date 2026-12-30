@@ -123,6 +123,8 @@ outdated jb_preinstall_test || { python3 "$HERE/jb_preinstall_test.py" 2>&1 | ta
 run tweak_order_test "$HERE/tweak_order_test.c"
 # the infrared sender's waveform and the remotes' codes, read back by a receiver (drivers/board/ir_wave.h, components/ir/ir_codes.h)
 run ir_test -fsanitize=address,undefined "$HERE/ir_test.c"
+# the constant put into Swift's timers (components/clock/swift_clock.h)
+run swift_clock_test "$HERE/swift_clock_test.c"
 # Choicy's settings in the tweak loader, read from sample preferences (components/tweaks/choicy.h)
 run choicy_test "$HERE/choicy_test.c"
 

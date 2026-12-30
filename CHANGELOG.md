@@ -272,6 +272,11 @@ tags yet, so the current work is one section.
 - iOS uses less processor time: Apple's checks for its own developers are left out of the kernel
 - Xiaomi 17 Pro: first support, from pandora-ios (liuran001); cameras and speakers are off on it for now
 
+## 2026-12-30
+
+- Search in Settings answers at once
+- Waits in Apple's apps no longer grow with the time since the start
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone
