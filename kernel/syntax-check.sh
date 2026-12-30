@@ -68,6 +68,7 @@ for header in debug.h mach_assert.h mach_ldebug.h mach/clock.h mach/clock_priv.h
 	: > "$gen/$header"
 done
 [ -z "$driverkit" ] || ln -s "$(cd "$driverkit" && pwd)" "$gen/DriverKit"
+tele_ois_stub > "$gen/tele_ois_fw.h"
 focaltech_stub > "$gen/focaltech_fw.h"  # (found only where the tree has none: kernel/build.sh makes the same)
 # (ios-hyper) the audio DSP's graphs, made from the user's own phone at build time (tools/ios-hyper/phone/
 # arrange-phone-files.py) and never in the repository: stand-ins with their names and types, no data (found

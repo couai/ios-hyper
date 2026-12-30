@@ -1,5 +1,5 @@
 #!/bin/bash
-# ios-hyper-build.sh: everything for YOUR Xiaomi 17 Pro Max (popsicle) from three things you have:
+# ios-hyper-build.sh: everything for YOUR Xiaomi 17 Pro Max (popsicle) or 17 Pro (pandora) from three things you have:
 #
 #   IPSW=FILE         Apple's iOS 27.0 (24A437) for the iPhone 11, iPhone12,1_27.0_24A437_Restore.ipsw
 #   PHONE_PULL=DIR    what tools/ios-hyper/phone/pull-phone.sh copied off your phone (in HyperOS)
@@ -13,6 +13,7 @@
 #   LANGUAGES         iOS's languages (default "en zh": English and Chinese, with the Chinese keyboards); codes such as
 #                     "en zh ja ko", or "all" for every language (about 3 GB more)
 #   STEP=NAME         run from that step on (steps below); ONLY=NAME: that step alone
+#   BOARD=NAME        popsicle (Xiaomi 17 Pro Max) or pandora (Xiaomi 17 Pro); default: the phone PHONE_PULL is from
 #
 # What comes out, in $WORK/out:
 #   system27.apfs     the iOS system image  -> tools/ios-hyper/phone/install-system.sh (first install, into a DSU)
@@ -23,6 +24,22 @@
 set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -f "$REPO/ios-hyper.conf" ] && { set -a; . "$REPO/ios-hyper.conf"; set +a; }
+# (the phone the files are from, as pull-phone.sh wrote it down; an older copy has no such note and is a popsicle's)
+[ -n "${BOARD:-}" ] || BOARD=$(cat "${PHONE_PULL:-/nonexistent}/device" 2>/dev/null | tr -d '\r\n ' || true)
+BOARD=${BOARD:-popsicle}
+# what differs between the phones the build knows (arch/arm64/boot/dts/BOARD/board.dts has the rest):
+#   ISLAND  the iPhone Darwin is told it is (arch/arm64/boot/src/run.c island=): 2868 the 18 Pro Max (1320 x 2868),
+#           2622 the 18 Pro (1206 x 2622). pandora (1220 x 2656, 2.177) has the shape of both (2.173, 2.174); it ran with
+#           2868 on the mofasama branch, touch working, while its one try of 2622 lost touch (not explained since):
+#           2868 until ISLAND=2622 is seen working on a 17 Pro
+#   CAM     the loader's camera bring-up (cam=): popsicle's four sensors (drivers/board/camera_sm8850.c); 0 on a phone
+#           whose cameras it does not know
+case "$BOARD" in
+popsicle) ISLAND=${ISLAND:-2868}; CAM=${CAM:-5} ;;
+pandora)  ISLAND=${ISLAND:-2868}; CAM=${CAM:-0} ;;
+*) echo "ios-hyper-build: BOARD=$BOARD: popsicle or pandora" >&2; exit 1 ;;
+esac
+export BOARD
 WORK=${WORK:-$REPO/build/ios-hyper}
 export IOS=${IOS:-$WORK/ios27}
 export OBJ=${OBJ:-$IOS/obj}
@@ -80,9 +97,9 @@ step_phone() {
 }
 
 step_identity() {
-	SEED=$(python3 "$REPO/tools/identity.py" popsicle | sed -n 's/^identity=//p' | head -1)
+	SEED=$(python3 "$REPO/tools/identity.py" "$BOARD" | sed -n 's/^identity=//p' | head -1)
 	[ -n "$SEED" ] || die "tools/identity.py gave no seed"
-	echo "this phone's identity seed is kept in ~/.config/hakios/identity/popsicle (your phone's own: never share it)"
+	echo "this phone's identity seed is kept in ~/.config/hakios/identity/$BOARD (your phone's own: never share it)"
 }
 
 step_unpack() {
@@ -106,10 +123,20 @@ step_ffmpeg() { bash "$REPO/external/ffmpeg/build.sh"; }
 step_kernel() {
 	# this phone's audio graphs (out of its calibration database) and firmware: into the tree, never published
 	cp "$PHONE"/audio/sm8850_adsp_*.h "$REPO/drivers/board/"
-	rm -rf "$REPO/firmware/popsicle/fw"; mkdir -p "$REPO/firmware/popsicle"
-	cp -r "$PHONE/fw" "$REPO/firmware/popsicle/fw"
+	rm -rf "$REPO/firmware/$BOARD/fw"; mkdir -p "$REPO/firmware/$BOARD"
+	cp -r "$PHONE/fw" "$REPO/firmware/$BOARD/fw"
+	# pandora's rear touch (a FocalTech the host loads, board/goodix.c): its firmware from this phone, into the tree only;
+	# without it the kernel has the empty stand-in and the rear touch says "no firmware built in"
+	local fts="${PHONE_PULL:-}/odm/firmware/focaltech_ts_fw.bin"
+	if [ "$BOARD" = pandora ] && [ -f "$fts" ] && [ -d "$XNU_SRC/bsd/dev/board" ]; then
+		python3 -I "$REPO/tools/mk-focaltech-fw.py" "$fts" "$XNU_SRC/bsd/dev/board/focaltech_fw.h"
+		echo "kernel: rear touch firmware from $fts"
+	fi
 	[ -f "$EXT/ath12k/out/ath12k.o" ] || die "no Wi-Fi runtime ($EXT/ath12k/out/ath12k.o): STEP=wifi"
-	DARWIN_SDK=$THEOS/sdks/iPhoneOS16.5.sdk PEACH_OBJECT=$EXT/ath12k/out/ath12k.o PATH=$HOME/.cargo/bin:$PATH \
+	# (the telephoto lens chip's firmware; phone files arranged by an older version have none: that lens then does not focus)
+	local tele=$PHONE/tele-ois
+	[ -d "$tele" ] || tele=
+	TELE_OIS_FW=$tele DARWIN_SDK=$THEOS/sdks/iPhoneOS16.5.sdk PEACH_OBJECT=$EXT/ath12k/out/ath12k.o PATH=$HOME/.cargo/bin:$PATH \
 		bash "$REPO/kernel/build.sh"
 	cp -L "$XNU_SRC/BUILD/obj/mach.development.bcm2837" "$B/kernel"
 	echo "kernel: $B/kernel"
@@ -147,7 +174,7 @@ step_external() {
 }
 
 step_small() {
-	BOARD=popsicle SHARE=${SHARE-1} SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
+	BOARD=$BOARD SHARE=${SHARE-1} SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
 		bash "$REPO/darwin/userland/root26-darwin.sh"
 	cp "$IOS/root26-darwin.apfs" "$B/root.apfs"
 	cp "$IOS/flashboot.apfs" "$B/flashboot.apfs"
@@ -159,7 +186,8 @@ step_jb() {
 }
 
 step_system() {
-	LAUNCHDAEMONS=$IOS/jobs26 METAL=1 MODEM_FW=$PHONE/fw-system BOARD=popsicle FACEID_V165=$EXT/faceid/Vision.framework \
+	# (WORK=: mkimage26.py's own tree, which it deletes first -- never this script's WORK, which ios-hyper.conf may export)
+	WORK=$IOS/image-tree LAUNCHDAEMONS=$IOS/jobs26 METAL=1 MODEM_FW=$PHONE/fw-system BOARD=$BOARD FACEID_V165=$EXT/faceid/Vision.framework \
 		SYSTEM_EXTRA=$OBJ/system-extra python3 "$REPO/darwin/tools/mkimage26.py" --prune --metal "$OUT/system27.apfs"
 }
 
@@ -176,7 +204,8 @@ step_boot() {
 	# all 8 cores: the kernel has core 0 too and the storage to itself (c8=12; the loader reads ufs_native=1). Nothing resets
 	# a hang then (hold Power for 15 s), and there is no live log over USB: CORES=7 leaves core 0 to the loader, for that
 	local cores="bootcpu=1 cpus=7" storage=""
-	case "${CORES:-8}" in
+	# (the Xiaomi 17 Pro: 7, what pandora-ios runs it with; a hang there restarts the phone by itself)
+	case "${CORES:-$([ "$BOARD" = pandora ] && echo 7 || echo 8)}" in
 	7) ;;
 	8) cores="cpus=8" storage=" ufs_native=1 c8=12 ufs_ah8=5000" ;;
 	*) die "CORES=${CORES}: 7 or 8" ;;
@@ -185,14 +214,14 @@ step_boot() {
 	if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [[ " ${BOOT_ARGS_EXTRA:-} " != *" exec_deny="* ]]; then
 		power_arg=" exec_deny="
 	fi
-	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=5 island=2868 buttons=1 identity=$SEED"
+	local line="loader_return_after=0 sb_delay=8 $cores torch=3 cam=$CAM island=$ISLAND buttons=1 identity=$SEED"
 	line="$line ufs=2 ufs_write=1$storage untethered=1 spk_gain=20 m2v_appdump=0 modem_dsds=1 modem_dual_5g_sa=1$power_arg ${BOOT_ARGS_EXTRA:-}"
 	[ ${#line} -le 500 ] || die "the boot line is ${#line} characters: the loader refuses more than ~525"
-	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/popsicle.dtb" \
+	python3 "$REPO/tools/ios-hyper/mkbase.py" --mu "$MU" --fd "$B/SILICIUM_UEFI.fd" --dtb "$PHONE/uefi/$BOARD.dtb" \
 		--payload "$B/payload.bin" -o "$B/base.img"
 	python3 "$REPO/tools/ios-hyper/mkrecovery.py" --base "$B/base.img" --fd "$B/SILICIUM_UEFI.fd" --max 100663296 \
 		--loader-payload "$B/payload.bin" --kernel "$B/kernel" --root "$B/root.apfs" --resident "$B/flashboot.apfs" \
-		--cmdline "$line" --label "ios-hyper $(date +%Y-%m-%d)" -o "$B/boot_b.img"
+		--cmdline "$line" --label "ios-hyper $BOARD $(date +%Y-%m-%d)" -o "$B/boot_b.img"
 	python3 "$REPO/tools/ios-hyper/checkrecovery.py" "$B/boot_b.img" | tail -2
 	python3 "$REPO/tools/ios-hyper/mkavbfooter.py" "$B/boot_b.img" --stock-vbmeta "$PHONE/boot_a-vbmeta.bin" -o "$OUT/boot_b-avb.img"
 	python3 - "$OUT/boot_b-avb.img" "$OUT/test-boot.img" <<'PY'
@@ -206,7 +235,7 @@ PY
 }
 
 {
-	echo "ios-hyper-build $(date '+%F %T'): WORK=$WORK"
+	echo "ios-hyper-build $(date '+%F %T'): BOARD=$BOARD WORK=$WORK"
 	for s in $STEPS; do run_step "$s"; done
 	say "done"
 	echo "Next (Documentation/ios-hyper-guide.md): try $OUT/test-boot.img from RAM, then install-system.sh + ios-hyper-setup.sh."

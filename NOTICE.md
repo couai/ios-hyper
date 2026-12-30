@@ -14,6 +14,14 @@
 - `tools/`, `workbench/`, `arch/arm64/boot/dts/`, `bench`, `build.config.*` of this repository and the documentation written
   for it: MIT (`LICENSES/preferred/MIT`).
 
+## From pandora-ios (the Xiaomi 17 Pro)
+
+Most of the Xiaomi 17 Pro's support is by liuran001, from pandora-ios (github.com/liuran001/pandora-ios), a port built on this
+one, under this repository's own terms: the board package `arch/arm64/boot/dts/pandora/`, `uefi/board-pkg.py`, the vibration
+motor (`drivers/board/haptic_pmih.c`), the battery (`drivers/board/soccp_battery.c`, `fuel_gauge.h`, `charge_*.h`), the rear touch
+(`drivers/board/rear_thp.h` and the FocalTech part of `goodix.c`), and changes in the loader, the build and the installer. What it learned from
+data-a-live (github.com/ShueiTsuki/data-a-live, the Xiaomi 17 Pro on iOS 16) is named in the files.
+
 ## Files inside the kernel overlay that keep their own licence
 
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)

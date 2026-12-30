@@ -82,7 +82,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-sileotrace.dylib -o "$O/lib
 # Installer 1.0; its daemon /hakios/bin/installerd is built by root26-darwin.sh)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib -framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc -o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
 # tweaks' settings panes in Settings: a "Tweaks" row under iOS 27's SwiftUI root list (components/settings/tweak_prefs.m, 11-24)
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -framework Foundation -framework UIKit -framework CoreGraphics -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/power/battery_health.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -I"$RN/../include" -I"$RN/../components/ir" -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/settings/ir_remote_vc.m" "$RN/../components/power/battery_health.m"
 # iOS 27's Apple Intelligence look around today's Siri, on unless siri_look=0 (components/siri/siri_look.m, siri_look_settings.m). The
 # second one names two functions that only Settings has, so they are looked up when it loads
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"

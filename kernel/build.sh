@@ -62,6 +62,16 @@ if [ ! -f "$FW" ]; then
 	log "stub $FW (no FocalTech firmware)"
 	focaltech_stub > "$FW"
 fi
+# The same for the 17 Pro Max's telephoto lens chip: ios-hyper-build.sh makes it from the phone's files
+# (tools/mk-tele-ois-fw.py), and camera_sm8850.c leaves that lens alone with the empty one
+FW=$XNU_SRC/bsd/dev/board/tele_ois_fw.h
+if [ -n "${TELE_OIS_FW:-}" ]; then
+	"$HAKIOS/tools/mk-tele-ois-fw.py" "$TELE_OIS_FW" "$XNUDEPS/tele_ois_fw.h"
+	update "$FW" < "$XNUDEPS/tele_ois_fw.h"
+elif [ ! -f "$FW" ]; then
+	log "stub $FW (no telephoto lens firmware)"
+	tele_ois_stub > "$FW"
+fi
 # the board table: a row for every device package that is there now (arch/arm64/boot/dts/ of the repository and
 # HAKIOS_DEVICES). Made anew each build and put in the tree only when it differs, so that a build with
 # the same boards recompiles nothing for it.

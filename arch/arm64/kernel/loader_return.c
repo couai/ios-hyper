@@ -52,6 +52,7 @@ extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
 extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
+extern void hakios_haptic_pmih_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
@@ -702,6 +703,7 @@ loader_return(void)
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_haptic_cs40l26_quiesce(); /* ... popsicle's CS40L26 likewise (no I2C: its reset pin only) */
+	hakios_haptic_pmih_quiesce();  /* ... pandora's motor off, the PMIC's haptics module as it was found */
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */

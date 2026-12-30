@@ -78,7 +78,7 @@ die() { echo "${0##*/}: $*" >&2; exit 1; }
 # KCONFIG_FRAGMENTS: tools/gen_headers.py. The touch
 # firmware's header is matched by a pattern: a tree made before the drivers' files were renamed has it
 # under its older name, and it is still the build's, not a change of someone's.)
-TREE_EXCLUDES=(/BUILD/ /bsd/dev/board/focaltech_fw.h /bsd/dev/board/board_table.h /bsd/dev/board/kconfig.h '*.orig' '*.rej')
+TREE_EXCLUDES=(/BUILD/ /bsd/dev/board/focaltech_fw.h /bsd/dev/board/tele_ois_fw.h /bsd/dev/board/board_table.h /bsd/dev/board/kconfig.h '*.orig' '*.rej')
 
 # tree_excludes DIR: tell the tree's git which files are the build's. Written anew each time, so that
 # a tree made before the list grew learns of what was added.
@@ -96,6 +96,14 @@ focaltech_stub() {
 	printf '%s\n' '/* A stub: no FocalTech firmware (see tools/mk-focaltech-fw.py) */' \
 		'#ifndef _HAKIOS_FOCALTECH_FW_H' '#define _HAKIOS_FOCALTECH_FW_H' '#define FOCALTECH_FW_LENGTH 0' \
 		'static const unsigned char focaltech_fw[1] = { 0 };' '#endif'
+}
+
+# The same for the 17 Pro Max's telephoto lens chip (tools/mk-tele-ois-fw.py): camera_sm8850.c leaves its focus off with this one.
+tele_ois_stub() {
+	printf '%s\n' "/* A stub: no telephoto lens firmware (see tools/mk-tele-ois-fw.py) */" \
+		'#ifndef _HAKIOS_TELE_OIS_FW_H' '#define _HAKIOS_TELE_OIS_FW_H' '#define TELE_OIS_FW_LENGTH 0'
+	printf 'static const uint8_t tele_ois_fw_%s[1] = { 0 };\n' prog coeff mem pher afcoeff
+	echo '#endif'
 }
 
 # The patches of the series, in order.

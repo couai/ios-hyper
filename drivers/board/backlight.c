@@ -700,8 +700,22 @@ extern uint64_t kvtophys(vm_offset_t va);
 #define DD_REC                  0x1000u
 #define DD_SCALER               0x2000u
 #define DD_CTL0                 0x1f000u
-#define DD_PANEL_W              1200u
-#define DD_PANEL_H              2608u
+/* the main panel in pixels: the 17 Pro Max's, and the 17 Pro's (dd_panel_size()) */
+static uint32_t dd_panel_w = 1200, dd_panel_h = 2608;
+#define DD_PANEL_W              dd_panel_w
+#define DD_PANEL_H              dd_panel_h
+
+/* whether the board's main screen is one the direct display knows: two pipes, half the panel each; sets its size */
+static bool
+dd_panel_size(void)
+{
+	if (profile.board != NULL && strcmp(profile.board, "pandora") == 0) {
+		dd_panel_w = 1220;
+		dd_panel_h = 2656;
+		return true;
+	}
+	return profile.board != NULL && strcmp(profile.board, "popsicle") == 0;
+}
 /* entry bits: AttrIndx 0 (MAIR0 attribute 0, normal uncached), AP 01 read/write, inner shareable, access flag */
 #define DD_ATTR                 (1ull << 6 | 3ull << 8 | 1ull << 10)
 
@@ -976,7 +990,7 @@ dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t stride)
 	if (on == ~0u) {
 		on = 1;                 /* (default since kernel.dd2-1207, owner OK'd 12-07) */
 		(void)PE_parse_boot_argn("fb_direct", &on, sizeof(on));
-		if (profile.board == NULL || strcmp(profile.board, "popsicle") != 0) {
+		if (!dd_panel_size()) {
 			on = 0;
 		}
 	}
@@ -1202,7 +1216,7 @@ hakios_display_colour(const int64_t matrix[9])
 	if (on == ~0u) {
 		on = 1;
 		(void)PE_parse_boot_argn("display_colour", &on, sizeof(on));
-		if (profile.board == NULL || strcmp(profile.board, "popsicle") != 0) {
+		if (!dd_panel_size()) {
 			on = 0;
 		}
 	}

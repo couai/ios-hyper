@@ -96,21 +96,28 @@ menu_screen_choice(int os, int act)
 
 /* a black screen (Shut Down) */
 /*
- * (2026-12-14, owner: "can it also turn off the rear display at the same time as the front one") the rear screen (596 x 976,
+ * (2026-12-14, owner: "can it also turn off the rear display at the same time as the front one") the rear screen (popsicle 596 x 976,
  * DSI 1) shows the picture the bootloader left right after the main screen's in Mu's Display_Reserved, its pipe re-reading
  * it every frame (drivers/board/rear.c: 0xfd3f0400, stride 2384). Black there is the OLED's pixels off, as on the front.
  * Only when the main screen's picture ends exactly where the rear's begins (the layout rear.c was written from); the
  * picture is kept, and put back for the menu.
  */
-#define REAR_PICTURE            0xfd3f0400ULL
-#define REAR_PICTURE_BYTES      (2384ULL * 976)
+/*
+ * (2026-12-21) pandora's rear screen is 572 x 904 (stride 2288), after its 1220 x 2656 main picture (0xfd45c600): told apart
+ * by the main screen's width, as the loader tells the two boards apart (loader.c fb_width). Not seen on a pandora yet: the
+ * check below still has to find the main picture ending there.
+ */
+#define REAR_PICTURE            (SCREEN.width == 1220 ? 0xfd45c600ULL : 0xfd3f0400ULL)
+#define REAR_PICTURE_BYTES      (SCREEN.width == 1220 ? 2288ULL * 904 : 2384ULL * 976)
 
 static uint32_t *rear_kept;
+static uint64_t rear_kept_bytes;
 
 static int
 rear_picture_here(void)
 {
-	return SCREEN.base != 0 && SCREEN.base + (uint64_t)SCREEN.height * SCREEN.stride == REAR_PICTURE;
+	return SCREEN.base != 0 && (SCREEN.width == 1200 || SCREEN.width == 1220) &&
+	    SCREEN.base + (uint64_t)SCREEN.height * SCREEN.stride == REAR_PICTURE;
 }
 
 static void
@@ -125,6 +132,7 @@ menu_rear_black(void)
 	if (rear_kept == NULL && EFI_ERROR(BS->allocate_pool(4 /* EfiBootServicesData */, REAR_PICTURE_BYTES, (void **)&rear_kept))) {
 		rear_kept = NULL;
 	}
+	rear_kept_bytes = rear_kept != NULL ? REAR_PICTURE_BYTES : 0;
 	for (uint64_t i = 0; i < REAR_PICTURE_BYTES / 4; i++) {
 		if (rear_kept != NULL) {
 			rear_kept[i] = rear[i];
@@ -138,7 +146,7 @@ menu_rear_back(void)
 {
 	volatile uint32_t *rear = (volatile uint32_t *)(uintptr_t)REAR_PICTURE;
 
-	if (rear_kept == NULL || !rear_picture_here()) {
+	if (rear_kept == NULL || !rear_picture_here() || rear_kept_bytes != REAR_PICTURE_BYTES) {
 		return;
 	}
 	for (uint64_t i = 0; i < REAR_PICTURE_BYTES / 4; i++) {

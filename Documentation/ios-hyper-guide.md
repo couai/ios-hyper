@@ -1,15 +1,18 @@
 # ios-hyper: the step-by-step guide
 
-iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once before you start.
+iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle) and 17 Pro (pandora). Read it all once before you start.
 
 > **Warning.** This needs an unlocked bootloader and root, it writes to your phone's storage, and it is unofficial and
 > experimental. Back up what matters. Every step says how to undo it; the last section is the way back to plain HyperOS.
 
 ## 0. What you need
 
-- **Only this phone:** the Xiaomi 17 Pro Max (*popsicle*). Not the Xiaomi 17, 17 Pro or 17 Ultra: they have other
-  screens, cameras and firmware, and the scripts refuse them. A port to one of them would need its own device package.
-- **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, any HyperOS version (the build takes what depends
+- **Only these phones:** the Xiaomi 17 Pro Max (*popsicle*) and the Xiaomi 17 Pro (*pandora*). Not the Xiaomi 17 or 17 Ultra: they
+  have other screens, cameras and firmware, and the scripts refuse them. A port to one of them would need its own device package.
+- **On a Xiaomi 17 Pro** the steps are the same: the scripts see which phone it is. Its support is new and this repository's build of it
+  has not been started on one yet, so **do step 7 (the start from memory) before you rely on it**. The cameras and speakers are off on it for
+  now ([what differs](../arch/arm64/boot/dts/pandora/README.md)).
+- **The phone:** one of the two, bootloader unlocked, any HyperOS version (the build takes what depends
   on it from your own phone in step 3), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in
   HyperOS: as much as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
 - **Memory.** Nothing to set: at each start the boot menu gives iOS the largest free block of the phone's memory, at most
@@ -131,7 +134,7 @@ What comes out, in `build/ios-hyper/out/`:
 | `test-boot.img` | The same, to try from memory first |
 
 Your phone gets its own identity (serial number, addresses) from a seed made on the first build and kept in
-`~/.config/hakios/identity/popsicle`: keep that file, and the phone stays the same device to iOS and your apps.
+`~/.config/hakios/identity/popsicle` (`pandora` for a 17 Pro): keep that file, and the phone stays the same device to iOS and your apps.
 
 ## 5. Put iOS on the phone's storage
 

@@ -153,6 +153,8 @@ reports_so_far(void)
 	return n;
 }
 
+bool hakios_soccp_battery_speaks(void);
+bool hakios_soccp_battery_speaks(void) { return false; }        /* (board/soccp_battery.c: pandora's) */
 #include "board/board.c"
 #include "board/vbat.c"
 

@@ -2,7 +2,7 @@
 
 [English](README.md) · 中文
 
-在**小米 17 Pro Max**（*POPSICLE*，第五代骁龙 8 至尊版）上运行 iOS 27，与澎湃OS（HyperOS）共存。开机时手机上的启动菜单
+在**小米 17 Pro**（*PANDORA*）和**小米 17 Pro Max**（*POPSICLE*，均为第五代骁龙 8 至尊版）上运行 iOS 27，与澎湃OS（HyperOS）共存。开机时手机上的启动菜单
 让你选择进入哪一个：澎湃OS 保持原样，iOS 运行在它自己的一块存储空间里。
 
 本项目基于 Apple 开源的 XNU 内核，加上在高通手机上运行 Darwin 所需的一切，以及许多其他开源项目：
@@ -43,7 +43,11 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 
 ## 可用功能
 
-以下每一项都已在开发者的手机上验证过。
+以下每一项都已在开发者的手机（小米 17 Pro Max）上验证过。
+
+**小米 17 Pro：** 新增支持，来自 liuran001 的 [pandora-ios](https://github.com/liuran001/pandora-ios)，该项目已在这款手机上运行。本仓库为它构建的版本尚未在
+17 Pro 真机上启动过，请先从内存启动 `test-boot.img`（见指南）。它的摄像头和扬声器目前关闭，蓝牙音频不受影响。
+[与 17 Pro Max 的区别](arch/arm64/boot/dts/pandora/README.md)。
 
 | 功能 | |
 |---|---|

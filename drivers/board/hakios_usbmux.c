@@ -291,20 +291,42 @@ sysctl_usb_serial(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_serial, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_usb_serial, "A", "SM8850 Apple USB iSerialNumber (UDID without hyphens)");
 
+/*
+ * Why the USB controller is not this driver's, or NULL. The addresses are the SM8850's: no other SoC. usb=0: iOS leaves USB alone. pandora, where this has not run yet: only with usb_apple=1.
+ */
+static const char *
+usbmux_refused(void)
+{
+	uint32_t usb = 0, apple = 0;
+
+	if (!hakios_board_has(HAKIOS_HAS_MODEM_SM8850)) {
+		return "not an SM8850 board";
+	}
+	if (PE_parse_boot_argn("usb", &usb, sizeof(usb))) {
+		if (usb == 0) {
+			return "boot-arg usb=0";
+		}
+	}
+	(void)PE_parse_boot_argn("usb_apple", &apple, sizeof(apple));
+	if (apple != 1 && hakios_board_named("pandora")) {
+		return "boot-arg usb_apple=1 is not there";
+	}
+	return NULL;
+}
+
 static int
 hakios_usbmux_start_hw(bool want_apple)
 {
 	struct qcom_usb_debug_status ds;
-	uint32_t wanted = 1;
+	const char *refused;
 	thread_t th;
 
 	if (usbmux_started) {
 		return 0;
 	}
-	/* boot-arg usb=0: iOS leaves the USB controller alone (default 1). The addresses are the SM8850's: no other SoC */
-	(void)PE_parse_boot_argn("usb", &wanted, sizeof(wanted));
-	if (wanted == 0 || !hakios_board_has(HAKIOS_HAS_MODEM_SM8850)) {
-		printf("usb: off (%s)\n", wanted == 0 ? "boot-arg usb=0" : "not an SM8850 board");
+	refused = usbmux_refused();
+	if (refused != NULL) {
+		printf("usb: off (%s)\n", refused);
 		return ENOTSUP;
 	}
 	if (!qcom_usb_debug_init()) {
@@ -344,7 +366,7 @@ hakios_usbmux_start_hw(bool want_apple)
 static int
 sysctl_usb_enable(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	int val = usbmux_started ? 1 : 0;
+	int val = usbmux_started ? 1 : usbmux_refused() == NULL ? 0 : -1;       /* (-1: libhakios-lockdown does nothing) */
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 
 	if (err != 0 || req->newptr == USER_ADDR_NULL) {
@@ -357,7 +379,7 @@ sysctl_usb_enable(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_usb_enable, "I", "Bring up SM8850 USB at runtime (1=debug, 2=Apple 0x05AC:0x12A8)");
+    NULL, 0, sysctl_usb_enable, "I", "Bring up SM8850 USB at runtime (1=debug, 2=Apple 0x05AC:0x12A8); -1: not to be had");
 
 void
 hakios_usbmux_init(void)

@@ -21,18 +21,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/time.h>
+#include <time.h>
 
 typedef struct { double x, y, w, h; } rect;
 
 static void
 say(const char *format, ...)
 {
-	char line[512];
+	char line[560];
 	va_list ap;
-	int fd;
+	int fd, n;
+	struct timeval tv;
+	struct tm tm;
 
+	gettimeofday(&tv, NULL);
+	localtime_r(&tv.tv_sec, &tm);
+	n = snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d ", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
 	va_start(ap, format);
-	vsnprintf(line, sizeof(line), format, ap);
+	vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
 	va_end(ap);
 	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
@@ -496,6 +503,39 @@ back_open(void)
 }
 
 /*
+ * (12-29) The iOS 27 camera control keeps its zoom points in CAMZoomPoints: the significant ones get buttons and
+ * the rest are on the dial. Our fake back camera is a plain wide camera, so the app's point list is [1, 2, max]
+ * (the ultra wide and the wide, plus the maximum point, which is not a button at the maximum): the 5x button was
+ * missing. The back camera behind it really has three sensors (camera_device.c), so make those lists the triple
+ * camera's: [1, 2, 10, max] with the labels [0.5, 1, 5, max / 2]. The tests on the phone (CAMZoomControl with
+ * these four CAMZoomPoints) make buttons 0.5x, 1x and 5x; the maximum point stays the dial's end, not a button.
+ */
+static bool
+triple_lists(id factors, id labels, id *outFactors, id *outLabels)
+{
+	long n = array_count(factors);
+	double first = n > 0 ? array_double(factors, 0) : 0, most = n > 0 ? array_double(factors, n - 1) : 0;
+	double tf[4] = { 1, 2, 10, most }, tl[4] = { 0.5, 1, 5, most / 2 };
+	bool f_ok, l_ok;
+
+	if (!label_fix || !back_open() || n < 2 || n > 4 || fabs(first - 1) > 1e-6 || most <= 10) {
+		return false;
+	}
+	f_ok = array_is(factors, tf, 4);
+	l_ok = array_is(labels, tl, 4);
+	if (f_ok && l_ok) {
+		return false;
+	}
+	if (outFactors != NULL) {
+		*outFactors = f_ok ? factors : number_array(tf, 4);
+	}
+	if (outLabels != NULL) {
+		*outLabels = l_ok ? labels : number_array(tl, 4);
+	}
+	return true;
+}
+
+/*
  * (12-03 all121: with the most zoom 40 the plain list is [1 40] -- the list ENDS at the most zoom -- and [1 5] matched no more.)
  * The control's lists, once either is set: [1 M] (labels the same or half -- the multiplier) becomes the triple camera's
  * [1 2 10 M] / [0.5 1 5 M/2]; [1 2 M] / [0.5 1 M/2] (the app's own for its dual device) gets the tele's point 10 / 5 too.
@@ -621,29 +661,14 @@ set_zoom_factors(id self, SEL sel, id zooms)
 static id (*original_get_zooms)(id, SEL);
 static id (*original_get_labels)(id, SEL);
 
-static bool
-triple_for(id zooms, double *most)
-{
-	long n = array_count(zooms);
-	double first = n > 0 ? array_double(zooms, 0) : 0;
-
-	*most = n > 0 ? array_double(zooms, n - 1) : 0;
-	if (!label_fix || !back_open() || fabs(first - 1) > 1e-6 || *most <= 10) {
-		return false;
-	}
-	return n == 2 || (n == 3 && fabs(array_double(zooms, 1) - 2) < 1e-6);
-}
-
 static id
 get_zoom_factors(id self, SEL sel)
 {
 	id zooms = original_get_zooms(self, sel);
-	double most;
+	id nz = nil, nl = nil;
 
-	if (triple_for(zooms, &most)) {
-		double tz[4] = { 1, 2, 10, most };
-
-		return number_array(tz, 4);
+	if (triple_lists(zooms, nil, &nz, &nl)) {
+		return nz != nil ? nz : zooms;
 	}
 	return zooms;
 }
@@ -652,14 +677,148 @@ static id
 get_display_zoom_factors(id self, SEL sel)
 {
 	id zooms = original_get_zooms(self, sel_registerName("_zoomFactors"));
-	double most;
+	id labels = original_get_labels(self, sel);
+	id nz = nil, nl = nil;
 
-	if (triple_for(zooms, &most)) {
-		double tl[4] = { 0.5, 1, 5, most / 2 };
-
-		return number_array(tl, 4);
+	if (triple_lists(zooms, labels, &nz, &nl)) {
+		return nl != nil ? nl : labels;
 	}
-	return original_get_labels(self, sel);
+	return labels;
+}
+
+/* (12-29) iOS 27's CAMZoomControl buttons come from its CAMZoomPoints, not from the two factor lists above. */
+static id
+points_factors(id points)
+{
+	Class zp = objc_getClass("CAMZoomPoint");
+	SEL sel = sel_registerName("zoomFactorsFromZoomPoints:");
+
+	if (zp == Nil || points == nil || class_getClassMethod(zp, sel) == NULL) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)((id)zp, sel, points);
+}
+
+static id
+points_displays(id points)
+{
+	Class zp = objc_getClass("CAMZoomPoint");
+	SEL sel = sel_registerName("displayZoomFactorsFromZoomPoints:");
+
+	if (zp == Nil || points == nil || class_getClassMethod(zp, sel) == NULL) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)((id)zp, sel, points);
+}
+
+static id
+make_zoom_points(id factors, id labels)
+{
+	Class zp = objc_getClass("CAMZoomPoint");
+	SEL sel = sel_registerName("zoomPointsWithFactors:displayZoomFactors:customLensGroup:");
+
+	if (zp == Nil || factors == nil || labels == nil || class_getClassMethod(zp, sel) == NULL) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)zp, sel, factors, labels, nil);
+}
+
+static id
+triple_points(id points, const char *where)
+{
+	id pf = points_factors(points), pd = points_displays(points), nf = nil, nd = nil, out;
+	char a[160], b[160];
+
+	if (!triple_lists(pf, pd, &nf, &nd)) {
+		return points;
+	}
+	out = make_zoom_points(nf, nd);
+	if (out == nil) {
+		return points;
+	}
+	array_text(pf, a, sizeof(a));
+	array_text(pd, b, sizeof(b));
+	say("hakios: Camera: %s: zoomPoints [%s]/[%s] -> the triple camera's\n", where, a, b);
+	return out;
+}
+
+static bool
+triple_factor_arrays(id *factors, id *labels, const char *where)
+{
+	id nf = nil, nl = nil;
+	char a[160], b[160];
+
+	if (!triple_lists(*factors, *labels, &nf, &nl)) {
+		return false;
+	}
+	array_text(*factors, a, sizeof(a));
+	array_text(*labels, b, sizeof(b));
+	if (nf != nil) {
+		*factors = nf;
+	}
+	if (nl != nil) {
+		*labels = nl;
+	}
+	say("hakios: Camera: %s: zoom factors [%s] labels [%s] -> the triple camera's\n", where, a, b);
+	return true;
+}
+
+static id (*original_get_points)(id, SEL);
+static id (*original_get_points_public)(id, SEL);
+static void (*original_set_points)(id, SEL, id);
+
+static id
+get_zoom_points(id self, SEL sel)
+{
+	return triple_points(original_get_points(self, sel), "zoomPoints");
+}
+
+static id
+get_zoom_points_public(id self, SEL sel)
+{
+	return triple_points(original_get_points_public(self, sel), "zoomPoints");
+}
+
+static void
+set_zoom_points(id self, SEL sel, id points)
+{
+	original_set_points(self, sel, triple_points(points, "set zoomPoints"));
+}
+
+static void (*original_config_continuous)(id, SEL, double, id, bool, bool, bool);
+static void (*original_config_points)(id, SEL, long, double, id, long, bool);
+static void (*original_config_factors)(id, SEL, long, double, id, id, long, bool);
+static void (*original_config_full)(id, SEL, long, double, id, id, id, bool, long, bool, bool);
+
+static void
+config_continuous(id self, SEL sel, double zoom, id points, bool create_max, bool compact, bool animated)
+{
+	original_config_continuous(self, sel, zoom, triple_points(points, "continuous"), create_max, compact, animated);
+}
+
+static void
+config_points(id self, SEL sel, long mode, double zoom, id points, long content_type, bool animated)
+{
+	original_config_points(self, sel, mode, zoom, triple_points(points, "points"), content_type, animated);
+}
+
+static void
+config_factors(id self, SEL sel, long mode, double zoom, id factors, id labels, long content_type, bool animated)
+{
+	(void)triple_factor_arrays(&factors, &labels, "factors");
+	original_config_factors(self, sel, mode, zoom, factors, labels, content_type, animated);
+}
+
+static void
+config_full(id self, SEL sel, long mode, double zoom, id points, id factors, id labels, bool create_max,
+    long content_type, bool compact, bool animated)
+{
+	points = triple_points(points, "full");
+	(void)triple_factor_arrays(&factors, &labels, "full");
+	if (points == nil) {
+		points = make_zoom_points(factors, labels);
+	}
+	original_config_full(self, sel, mode, zoom, points, factors, labels, create_max, content_type, compact, animated);
 }
 
 /*
@@ -793,12 +952,28 @@ hook_multiplier(void)
 		say("hakios: Camera: the zoom control's lists cannot be read here: the labels left as they are\n");
 		label_fix = false;
 	}
+	/* (12-29) iOS 27's buttons use CAMZoomPoints: give the back camera the telephoto's point (10 = "5x") there too. */
+	original_get_points = (id (*)(id, SEL))hook_in("CAMZoomControl", "_zoomPoints", (IMP)get_zoom_points);
+	original_get_points_public = (id (*)(id, SEL))hook_in("CAMZoomControl", "zoomPoints", (IMP)get_zoom_points_public);
+	original_set_points = (void (*)(id, SEL, id))hook_in("CAMZoomControl", "_setZoomPoints:", (IMP)set_zoom_points);
+	original_config_continuous = (void (*)(id, SEL, double, id, bool, bool, bool))hook_in("CAMZoomControl",
+	    "configureForContinuousZoomWithZoomFactor:zoomPoints:createButtonForMaxZoomFactor:compactPlatterLayout:animated:",
+	    (IMP)config_continuous);
+	original_config_points = (void (*)(id, SEL, long, double, id, long, bool))hook_in("CAMZoomControl",
+	    "_configureForControlMode:zoomFactor:zoomPoints:zoomButtonContentType:animated:", (IMP)config_points);
+	original_config_factors = (void (*)(id, SEL, long, double, id, id, long, bool))hook_in("CAMZoomControl",
+	    "_configureForControlMode:zoomFactor:zoomFactors:displayZoomFactors:zoomButtonContentType:animated:",
+	    (IMP)config_factors);
+	original_config_full = (void (*)(id, SEL, long, double, id, id, id, bool, long, bool, bool))hook_in("CAMZoomControl",
+	    "_configureForControlMode:zoomFactor:zoomPoints:zoomFactors:displayZoomFactors:createButtonForMaxZoomFactor:"
+	    "zoomButtonContentType:compactPlatterLayout:animated:", (IMP)config_full);
 	original_input_init = (id (*)(id, SEL, id, id *))hook_in("AVCaptureDeviceInput", "initWithDevice:error:", (IMP)input_init);
 	original_button_zoom = (double (*)(id, SEL, double, long))hook_in("CAMViewfinderViewController",
 	    "_zoomFactorForSelectButtonDisplayZoomFactor:device:", (IMP)button_zoom);
 	original_fig_set_zoom = (void (*)(id, SEL, double))hook_in("AVCaptureFigVideoDevice", "setVideoZoomFactor:", (IMP)fig_set_zoom);
 	original_fig_ramp_zoom = (void (*)(id, SEL, double, float))hook_in("AVCaptureFigVideoDevice", "rampToVideoZoomFactor:withRate:",
 	    (IMP)fig_ramp_zoom);
+	say("hakios: Camera: triple zoom buttons: the 5x point is in the back camera's zoomPoints\n");
 	say("hakios: Camera: zoom labels: the back camera's halved (\"1x\" = the wide at 2.0, \"0.5x\" = the ultra wide at 1.0)\n");
 	return true;
 }

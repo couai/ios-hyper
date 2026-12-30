@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include "camera_isp.h"
 #include "nv12_scale.h"
@@ -92,6 +93,8 @@ hakios_camera_say(const char *format, ...)
 #endif
 }
 #define say hakios_camera_say
+#define SENSOR_TELE     4       /* (the kernel's sensor number of the telephoto: camera_sm8850.c links[3].ios) */
+#define SENSOR_FRONT    2       /* (the kernel's sensor number of the front camera: camera_sm8850.c DARWIN_FRONT) */
 
 /* ---- CoreMedia's derived objects, as Darwin 16.5 lays them out ---------------------------------------- */
 
@@ -504,7 +507,6 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
  * wide, its whole frame at ZoomFactor 2 x 5.016 = 10.03 (the app's "5x" button, zoom points [1 2 10] -> [0.5 1 5]: see
  * inject_camera_app.c). To the tele at 10 and above, back to the wide below 9.5.
  */
-#define SENSOR_TELE     4
 #define WIDE_TO_TELE    5.016f
 #define TELE_FROM       10.0f
 #define TELE_BELOW      9.5f
@@ -831,10 +833,14 @@ af_window(struct stream *s, CFTypeRef value)
 	    !((height = dict_number(w, "height", 0)) > 0)) {
 		s->af_window[0] = s->af_window[1] = 0.3f;
 		s->af_window[2] = s->af_window[3] = 0.7f;
+		say("focus: window middle (no window) 0.300 0.300 0.700 0.700");
 		return;
 	}
-	x0 = dict_number(w, "hStart", 0) / 1000;
-	y0 = dict_number(w, "vStart", 0) / 1000;
+	x0 = dict_number(w, "hStart", 0);
+	y0 = dict_number(w, "vStart", 0);
+	say("focus: window raw hStart %.0f vStart %.0f width %.0f height %.0f", x0, y0, width, height);
+	x0 /= 1000;
+	y0 /= 1000;
 	/* (at most the whole frame: isp_sharpness() takes fractions of it, and a NaN start is its left or top) */
 	width = width > 1000 ? 1 : width / 1000;
 	height = height > 1000 ? 1 : height / 1000;
@@ -855,6 +861,7 @@ af_window(struct stream *s, CFTypeRef value)
 	s->af_window[1] = (float)y0;
 	s->af_window[2] = (float)(x0 + width);
 	s->af_window[3] = (float)(y0 + height);
+	say("focus: window %.3f %.3f %.3f %.3f", s->af_window[0], s->af_window[1], s->af_window[2], s->af_window[3]);
 }
 
 static OSStatus
@@ -1825,10 +1832,12 @@ struct af {
 	int             state;
 	uint32_t        at, target;     /* where the lens was told to go; where it is going a step at a time */
 	unsigned        wait;           /* frames before the next measurement */
+	unsigned        settle;         /* (the tele actuator's 100 ms move: frames added after every move) */
 	int             way;            /* +1 nearer, -1 further */
 	bool            turned;
 	unsigned        worse;          /* steps in a row less sharp than the sharpest */
 	uint32_t        start, best, fine_to;
+	bool            fine_final;     /* tele: the final +-4 step-2 pass after the +-24 step-8 pass */
 	float           best_sharpness;
 	float           sharpness, level;       /* in focus: the middle's, to watch */
 	float           last_sharpness, last_level;
@@ -1837,7 +1846,19 @@ struct af {
 	bool            sweep;          /* ... and the whole travel measured */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
+	uint64_t        moved_at;       /* when the last focus command was written */
 };
+
+static int64_t
+ms_between(uint64_t then, uint64_t now)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return ((int64_t)now - (int64_t)then) * (int64_t)tb.numer / (int64_t)tb.denom / 1000000;
+}
 
 static void
 af_go(int device, struct af *af, uint32_t target)
@@ -1853,17 +1874,21 @@ af_go(int device, struct af *af, uint32_t target)
 	 * (written at a frame's end, the next one's exposure has begun): one frame let go by before a
 	 * measurement, none on the way.
 	 */
-	af->wait = af->at == af->target ? 1 : 0;
+	af->wait = (af->at == af->target ? 1 : 0) + af->settle;
 	af->steps++;
 	af->sum_sharpness = af->sum_level = 0;
 	af->measured = 0;
 	(void)write(device, &c, sizeof(c));
+	af->moved_at = mach_absolute_time();
 }
 
 static void
 af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const uint8_t *raw, const float window[4], bool locked)
 {
 	float level, sharpness;
+	const bool tele = f->sensor == SENSOR_TELE;
+	const unsigned fine = tele ? (af->fine_final ? 2u : 8u) : (unsigned)AF_FINE;
+	const unsigned fine_radius = tele ? (af->fine_final ? 4u : (unsigned)AF_STEP / 2u) : (unsigned)(2 * AF_FINE);
 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
 
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
@@ -1918,6 +1943,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->now = false;
+		af->fine_final = false;
 		if (af->sweep) {
 			af->sweep = false;
 			af->state = AF_SWEEP;
@@ -1962,12 +1988,18 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
-		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
+		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
+		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
 		return;
 	}
 	case AF_SWEEP:
-		say("focus: sweep: %u %.4f", af->at, sharpness);
+		if (tele) {
+			say("focus: sweep: %u %.4f (+%lld ms after move, exp %llu ms)", af->at, sharpness,
+			    (long long)ms_between(af->moved_at, f->time),
+			    (unsigned long long)((uint64_t)f->exposure_lines * f->line_ns / 1000000));
+		} else {
+			say("focus: sweep: %u %.4f", af->at, sharpness);
+		}
 		if (sharpness > af->best_sharpness) {
 			af->best = af->at;
 			af->best_sharpness = sharpness;
@@ -1975,21 +2007,35 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		} else if (sharpness < af->best_sharpness * 0.85f) {
 			af->worse++;
 		}
-		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
+		if ((af->worse < 2 || tele) && (int)af->at + af->way * AF_STEP >= AF_NEAR &&
+		    (int)af->at + af->way * AF_STEP <= AF_FAR) {
 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
-		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
+		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
+		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
 		return;
 	case AF_FINE_SEARCH:
+		if (tele) {
+			say("focus: fine: %u %.4f (+%lld ms after move, exp %llu ms)", af->at, sharpness,
+			    (long long)ms_between(af->moved_at, f->time),
+			    (unsigned long long)((uint64_t)f->exposure_lines * f->line_ns / 1000000));
+		}
 		if (sharpness > af->best_sharpness) {
 			af->best = af->at;
 			af->best_sharpness = sharpness;
 		}
-		if (af->at + AF_FINE <= af->fine_to) {
-			af_go(device, af, af->at + AF_FINE);
+		if (af->at + fine <= af->fine_to) {
+			af_go(device, af, af->at + fine);
+			return;
+		}
+		if (tele && !af->fine_final) {
+			/* (the step-8 grid can be up to 4 positions off the peak: finish with step 2) */
+			af->fine_final = true;
+			af->fine_to = af->best + 4 > AF_FAR ? AF_FAR : af->best + 4;
+			say("focus: fine: coarse best %u %.4f; final pass +-4 step 2", af->best, af->best_sharpness);
+			af_go(device, af, af->best > 4 + AF_NEAR ? af->best - 4 : AF_NEAR);
 			return;
 		}
 		af->state = AF_SETTLE;
@@ -2000,27 +2046,52 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
-		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+		if (tele) {
+			say("focus: the lens at %u after %u moves (sharpness %.3f, +%lld ms after move, exp %llu ms)",
+			    af->at, af->steps, sharpness, (long long)ms_between(af->moved_at, f->time),
+			    (unsigned long long)((uint64_t)f->exposure_lines * f->line_ns / 1000000));
+		} else {
+			say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+		}
 		return;
 	}
 }
 
-/* the sensor's colour tuning, when the image has one (fw/camera-<chip>.isp, components/camera/tools/camtuning.py: the chip in lower case) */
+/*
+ * The sensor's colour tuning, when the image has one: camera-<name>.isp, made by components/camera/tools/
+ * camtuning.py (V3) or camtuning_v6.py (this phone's Parameter Parser V6.0.7 files). The two OV50M sensors have
+ * the same chip name, so front and ultra are told apart by the kernel's sensor number. The persistent
+ * directory is read first: the tuning files are a few hundred KB and do not belong in the boot image.
+ */
 static void
 load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 {
-	char chip[sizeof(f->chip) + 1] = "", path[96];
+	char chip[sizeof(f->chip) + 1] = "", name[40], path[160];
+	const char *found = NULL;
 
 	for (size_t i = 0; i < sizeof(f->chip) && f->chip[i] != '\0'; i++) {
 		chip[i] = (char)tolower((unsigned char)f->chip[i]);
 	}
-	snprintf(path, sizeof(path), "/hakios/fw/camera-%s.isp", chip);
+	if (strncasecmp(chip, "ov50m", 5) == 0) {
+		snprintf(name, sizeof(name), "ov50m-%s", f->sensor == SENSOR_FRONT ? "front" : "ultra");
+	} else {
+		snprintf(name, sizeof(name), "%s", chip);
+	}
+	snprintf(path, sizeof(path), "/private/var/hakios_sapd/camera-%s.isp", name);
 	if (isp_load_tuning(isp, path)) {
-		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", f->chip, path,
+		found = path;
+	} else {
+		snprintf(path, sizeof(path), "/hakios/fw/camera-%s.isp", name);
+		if (isp_load_tuning(isp, path) || (strcmp(name, chip) != 0 &&
+		    (snprintf(path, sizeof(path), "/hakios/fw/camera-%s.isp", chip), isp_load_tuning(isp, path)))) {
+			found = path;
+		}
+	}
+	if (found != NULL) {
+		say("the %s's colour tuning from %s: %u colour matrices' lights, %u lens shadings'", f->chip, found,
 		    isp->tuning->ccm.lights, isp->tuning->lsc.lights);
 	} else {
 		say("no colour tuning for the %s (%s): a typical colour matrix, no lens shading", chip, path);
-		/* (popsicle: none of its sensors has a file; identity left the pictures grey -- 16.5's matrix, rows sum to 1) */
 		isp_set_ccm(isp, (const float[9]){ 1.70f, -0.55f, -0.15f, -0.25f, 1.55f, -0.30f, 0.00f, -0.60f, 1.60f });
 		isp->lsc.on = false;
 	}
@@ -2323,6 +2394,7 @@ worker(void *context)
 			load_tuning(&isp, f);
 			/* (12-03: another sensor -- the ultra wide and back -- its lens where the kernel puts it, the search anew) */
 			memset(&af, 0, sizeof(af));
+			af.settle = f->sensor == SENSOR_TELE ? 2 : 0;
 		}
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it

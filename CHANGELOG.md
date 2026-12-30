@@ -269,6 +269,8 @@ tags yet, so the current work is one section.
 - Bluetooth no longer crashes at the start on some builds (#52, csca-668)
 - A long system install keeps going when the USB connection drops (#52, csca-668)
 - A fresh build makes the pieces for screen recording, Siri and sign-in by itself (#53)
+- iOS uses less processor time: Apple's checks for its own developers are left out of the kernel
+- Xiaomi 17 Pro: first support, from pandora-ios (liuran001); cameras and speakers are off on it for now
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

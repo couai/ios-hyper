@@ -45,7 +45,7 @@ struct isp_lsc {
  * index, Qualcomm's measure: higher is darker) and within that per range of the light's colour
  * temperature.
  */
-#define TUNE_LIGHTS     6
+#define TUNE_LIGHTS     8
 #define TUNE_CCTS       6
 struct isp_tune_set {
 	uint32_t        lights;

@@ -2,7 +2,7 @@
 
 English · [中文](README.zh.md)
 
-iOS 27 on the **Xiaomi 17 Pro Max** (*POPSICLE*, Snapdragon 8 Elite Gen 5), next to HyperOS. A boot menu on the
+iOS 27 on the **Xiaomi 17 Pro** (*PANDORA*) and **Xiaomi 17 Pro Max** (*POPSICLE*), Snapdragon 8 Elite Gen 5, next to HyperOS. A boot menu on the
 phone starts either one: HyperOS stays as it is, iOS runs from a storage area of its own.
 
 Built on Apple's open-source XNU kernel with what it takes to run Darwin on Qualcomm
@@ -49,7 +49,11 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 
 What changed since the first release, by date: [CHANGELOG.md](CHANGELOG.md).
 
-Each item has been checked on the developer's phone.
+Each item has been checked on the developer's phone, a Xiaomi 17 Pro Max.
+
+**Xiaomi 17 Pro:** new. Its support comes from liuran001's [pandora-ios](https://github.com/liuran001/pandora-ios), which runs on that phone. This
+repository's own build for it hasn't been started on a 17 Pro yet, so start it from RAM first (the guide's `test-boot.img`). The cameras and
+the speakers are off on it for now; Bluetooth audio is not affected. [What differs](arch/arm64/boot/dts/pandora/README.md).
 
 | Area | |
 |---|---|

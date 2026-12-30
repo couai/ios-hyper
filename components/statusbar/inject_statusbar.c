@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "user_boards.h"      /* generated from arch/arm64/boot/dts/NAME/board.dts by tools/boards.py gen */
@@ -352,7 +353,14 @@ statusbar_y_shift(void)
 	static bool looked;
 	static double cached = SB_DEFAULT_Y_SHIFT;
 	if (!looked) {
+		char args[2048] = "";
+		size_t size = sizeof(args) - 1;
+
 		looked = true;
+		/* popsicle's camera sits higher, pandora's does not (island=2622: a 17 Pro's screen); the user's own height counts on both */
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "island=2622") != NULL) {
+			cached = 0;
+		}
 		CFStringRef path = CFSTR("/var/mobile/Library/Preferences/com.ioshyper.island.plist");
 		CFURLRef url = CFURLCreateWithFileSystemPath(kCFAllocatorDefault, path, kCFURLPOSIXPathStyle, false);
 		if (url) {

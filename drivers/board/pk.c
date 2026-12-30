@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 
+#include "board.h"             /* hakios_peach_board_file() */
 #include "cache.h"
 #include "kernel.h"
 
@@ -337,7 +338,7 @@ pk_file(const char *name, uint64_t *size)
 		if (bd < 0) {
 			bd = pk_arg("nw_pk_bd", 0) == 1 ? 1 : 0;
 		}
-		base = bd == 1 ? "bdwlan.elf" : "bd_p2.elf";
+		base = bd == 1 ? "bdwlan.elf" : hakios_peach_board_file();
 		pk_bd_active = base;
 	}
 	return hakios_nw_fw_file("fw", base, size, NULL);

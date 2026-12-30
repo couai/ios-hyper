@@ -1238,7 +1238,9 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 	s.present = 1;
 	s.external = cable != 0;                /* (not known: on the cable, as before) */
 	s.status = vbat_status(s.external, charging, v->shown);
-	hakios_battery_report(&s);
+	if (!hakios_soccp_battery_speaks()) {   /* (soccp=2: the fuel gauge's own readings, when there are any) */
+		hakios_battery_report(&s);
+	}
 	if (tick < 3 || tick % 30 == 0 || changed) {
 		int vph = adc_convert(VPH_SID, VPH_CHANNEL);
 
@@ -1326,8 +1328,10 @@ hakios_vbat_init(void)
 	iin_charging = iin_charging > 0x7fff ? 0x7fff : iin_charging;
 	/* the battery's level only reads: the charger's limits are changed for fast charging alone (soccp=2), or when asked */
 	PE_parse_boot_argn("soccp", &soccp, sizeof(soccp));
-	sc8585_want_ovpgate = soccp >= 2 ? 2 : 0;
-	PE_parse_boot_argn("ovpgate", &sc8585_want_ovpgate, sizeof(sc8585_want_ovpgate));
+	if (hakios_board_named("popsicle")) {
+		sc8585_want_ovpgate = soccp >= 2 ? 2 : 0;
+		PE_parse_boot_argn("ovpgate", &sc8585_want_ovpgate, sizeof(sc8585_want_ovpgate));
+	}
 	if (hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0) {
 		say("vbat: disabled: the SoC file's spmi { } does not say where the arbiter is\n");
 		return;
@@ -1360,7 +1364,9 @@ hakios_vbat_init(void)
 		say("vbat: the ADC's write channel cannot be mapped\n");
 		return;
 	}
-	if (hakios_board()->pins.tlmm != 0) {
+	/* (the gauge's and the charger's I2C pins and addresses above are popsicle's: on another phone those pins are something else, and
+	 * vbat_tlmm == 0 leaves all of them alone. pandora's battery and charger: soccp_battery.c) */
+	if (hakios_board()->pins.tlmm != 0 && hakios_board_named("popsicle")) {
 		vbat_tlmm = ml_io_map(hakios_board()->pins.tlmm, TLMM_SIZE);
 	}
 	vbat_find_usbin();

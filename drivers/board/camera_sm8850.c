@@ -1533,6 +1533,8 @@ path_try(void)
 #include "camera_sm8850_mode43.h"       /* (12-03: the back three's 4:3 photo mode; work/cam-scripts/mk43.py) */
 #include "camera_sm8850_stx9500u_wide.h"
 #include "camera_sm8850_s5kgn8_tele.h"
+#include "camera_sm8850_tele_ois.h"    /* (12-29) how HyperOS starts the tele's BU24631 */
+#include "tele_ois_fw.h"               /* (12-29) that chip's firmware, from the phone (tools/mk-tele-ois-fw.py); empty where there is none */
 
 #define CSIPHY0_PHYS            0x09523000UL    /* CSIPHY n at + 0x2000 n */
 #define CSIPHY_SIZE             0x2000UL
@@ -2603,6 +2605,19 @@ cam_dev_make(void)
 #define LENS_BASE               256u
 #define LENS_PARK               2016u
 #define LENS_START              350u            /* = code 1306, where HyperOS focused a room */
+/*
+ * (12-29) The telephoto's focus runs between the two ends its module was calibrated at (tele_cal_read()): userland's position 0 is
+ * the far one, TELE_LENS_POS_FAR the near one. A step is finer than over the actuator's whole travel. The wide and the
+ * ultra wide keep their own scale.
+ */
+#define TELE_LENS_POS_FAR       768u            /* (camera_device.c AF_FAR) */
+#define TELE_LENS_ADDR          0x3c
+
+static struct {
+	bool            ok;
+	uint32_t        far_dac, near_dac;      /* 14 bits */
+	uint8_t         ois_a[72], ois_b[180];  /* the chip's 0x1aa0 .. 0x1ae7 and 0x19ec .. 0x1a9f */
+} tele_cal;
 
 static uint8_t
 lens_address(void)
@@ -2610,7 +2625,16 @@ lens_address(void)
 	uint32_t on = 1;
 
 	(void)PE_parse_boot_argn("cam8_lens", &on, sizeof(on));
-	return on && cur == &links[2] ? 0x0c : 0;
+	if (!on) {
+		return 0;
+	}
+	if (cur == &links[2]) {
+		return 0x0c;
+	}
+	if (cur == &links[3]) {
+		return TELE_LENS_ADDR;
+	}
+	return 0;
 }
 
 static bool
@@ -2638,6 +2662,630 @@ lens_code(uint32_t code)
 	return lens_reg(0x00, v, 2);
 }
 
+/* (the tele actuator's registers are 16-bit addresses, data MSB first) */
+static bool
+lens_reg16(uint16_t reg, const uint8_t *data, unsigned n)
+{
+	bool ok;
+
+	i2c_start();
+	ok = i2c_write((uint8_t)(lens_address() << 1)) && i2c_write((uint8_t)(reg >> 8)) && i2c_write((uint8_t)reg);
+	for (unsigned i = 0; ok && i < n; i++) {
+		ok = i2c_write(data[i]);
+	}
+	i2c_stop();
+	return ok;
+}
+
+/* the tele's DAC for userland's position 0 (far) .. AF_FAR (near), factory calibrated */
+static uint32_t
+tele_lens_dac(uint32_t pos)
+{
+	if (pos > TELE_LENS_POS_FAR) {
+		pos = TELE_LENS_POS_FAR;
+	}
+	return tele_cal.far_dac + (tele_cal.near_dac - tele_cal.far_dac) * pos / TELE_LENS_POS_FAR;
+}
+
+/* the tele actuator's registers: 8-bit data at a 16-bit address, n bytes from `data' */
+static bool
+lens_read_16(uint16_t reg, uint8_t *data, unsigned n)
+{
+	bool ok;
+
+	i2c_start();
+	ok = i2c_write((uint8_t)(lens_address() << 1)) &&
+	    i2c_write((uint8_t)(reg >> 8)) && i2c_write((uint8_t)reg);
+	if (ok) {
+		i2c_start();            /* repeated start: the register's value */
+		ok = i2c_write((uint8_t)(lens_address() << 1 | 1));
+	}
+	for (unsigned i = 0; ok && i < n; i++) {
+		data[i] = i2c_read(i + 1 < n);
+	}
+	i2c_stop();
+	return ok;
+}
+
+static bool
+lens_read8_16(uint16_t reg, uint8_t *value)
+{
+	return lens_read_16(reg, value, 1);
+}
+
+/*
+ * (12-29) The telephoto's BU24631 OIS/AF chip must run its own firmware before the actuator moves; the
+ * stock HyperOS camera downloads it on every fresh telephoto open (camera.ko's cam_ois_fw_download) and
+ * then applies its init tables.  Without it, 0x60d8/0x6150 writes ACK but the lens never moves.
+ * The registers are in camera_sm8850_tele_ois.h: 0x7010=0 (power settings), 0x6017/0x6018/0x6019/0xf010
+ * (fwinit), the five firmware sections (tele_ois_fw.h), the module's own 252 bytes of calibration (written as 8-byte
+ * groups at 0x1aa0 and 0x19ec), 0xf006=0, the postinit writes and 0x6023=0x40.
+ * (12-29) The stock polls between these stages; this driver used fixed delays and wrote no polls at all.
+ * The stock trace (HyperOS 5x open) shows the required handshakes:
+ *   0x7010=0 -> 0x6024 must read 0x81 (the chip's boot takes ~90 ms);
+ *   after the firmware download -> 0xf008 must read 0x0006d376 (4 bytes; the stock compare
+ *   log's 0xd376 is only its low half);
+ *   after 0xf006=0 -> 0x6024 must read 0x01, then 0x6010 must read 0x1dd70340 (4-byte version);
+ *   each postinit write -> 0x6020 must read the written value for 0x6020, otherwise 0x6024 reads 0x01;
+ *   after 0x6023=0x40 -> 0x6024 must read 0x01.
+ * Without these waits the chip stayed at 0xf0/0xf9, the firmware never ran and the focus actuator did
+ * not move.  The stock's power/fwinit settings are 16-bit address + 8-bit data writes; the 0x6170
+ * register in the postinit list is the 16-bit one (the stock writes 0x0000 there).
+ */
+struct tele_ois_fw_section {
+	const uint8_t *data;
+	unsigned size;
+	uint16_t addr;
+};
+
+static const struct tele_ois_fw_section tele_ois_fw[] = {
+	{ tele_ois_fw_prog, sizeof(tele_ois_fw_prog), 0x0000 },
+	{ tele_ois_fw_coeff, sizeof(tele_ois_fw_coeff), 0x4c00 },
+	{ tele_ois_fw_mem, sizeof(tele_ois_fw_mem), 0x4000 },
+	{ tele_ois_fw_pher, sizeof(tele_ois_fw_pher), 0x17e8 },
+	{ tele_ois_fw_afcoeff, sizeof(tele_ois_fw_afcoeff), 0x124c },
+};
+
+#define TELE_OIS_FW_CHUNK       256u
+
+/*
+ * (12-29) What the telephoto's module was calibrated at, out of its own EEPROM (a P24U128, 16-bit addresses), once a boot:
+ *   0x29: how many focus points (2), then each one's distance in mm and DAC, 16 bits each, the high byte first;
+ *   0x390c .. 0x3953 and 0x396c .. 0x3a1f: the stabiliser's registers 0x1aa0 .. and 0x19ec ..
+ * Nothing of another phone's is used instead: without it the telephoto stays as it was before, its lens left alone.
+ */
+static bool
+eeprom_read(uint8_t address, uint16_t reg, uint8_t *data, unsigned n)
+{
+	bool ok;
+
+	i2c_start();
+	ok = i2c_write((uint8_t)(address << 1)) && i2c_write((uint8_t)(reg >> 8)) && i2c_write((uint8_t)reg);
+	if (ok) {
+		i2c_start();
+		ok = i2c_write((uint8_t)(address << 1 | 1));
+	}
+	for (unsigned i = 0; ok && i < n; i++) {
+		data[i] = i2c_read(i + 1 < n);
+	}
+	i2c_stop();
+	return ok;
+}
+
+static bool
+all_the_same(const uint8_t *data, unsigned n)
+{
+	for (unsigned i = 1; i < n; i++) {
+		if (data[i] != data[0]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* the focus points as the far and the near end's DACs; false if they are not two sensible ones */
+static bool
+tele_cal_focus(const uint8_t p[10], uint32_t *far_dac, uint32_t *near_dac)
+{
+	uint32_t v[5];
+
+	for (unsigned i = 0; i < 5; i++) {
+		v[i] = (uint32_t)p[2 * i] << 8 | p[2 * i + 1];
+	}
+	/* (the far one is 10 m; the wide's own EEPROM, which has 2 m there, is not taken for this one) */
+	if (v[0] != 2 || (v[1] < 5000) == (v[3] < 5000)) {
+		return false;
+	}
+	*near_dac = v[1] < v[3] ? v[2] : v[4];
+	*far_dac = v[1] < v[3] ? v[4] : v[2];
+	return *near_dac <= 0x3fff && *far_dac < *near_dac && *near_dac - *far_dac >= TELE_LENS_POS_FAR;
+}
+
+static bool
+tele_cal_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57 };
+	uint8_t p[10];
+
+	if (tele_cal.ok) {
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i];
+
+		if (!eeprom_read(a, 0x29, p, sizeof(p)) || !tele_cal_focus(p, &tele_cal.far_dac, &tele_cal.near_dac)) {
+			continue;
+		}
+		if (!eeprom_read(a, 0x390c, tele_cal.ois_a, sizeof(tele_cal.ois_a)) ||
+		    !eeprom_read(a, 0x396c, tele_cal.ois_b, sizeof(tele_cal.ois_b)) ||
+		    all_the_same(tele_cal.ois_a, sizeof(tele_cal.ois_a)) || all_the_same(tele_cal.ois_b, sizeof(tele_cal.ois_b))) {
+			continue;
+		}
+		tele_cal.ok = true;
+		say("lens: tele: calibration from the EEPROM at 0x%02x: DAC %u far, %u near\n", a, tele_cal.far_dac, tele_cal.near_dac);
+		return true;
+	}
+	say("lens: tele: no calibration in an EEPROM: its focus stays off\n");
+	return false;
+}
+
+static bool
+tele_ois_download(void)
+{
+	for (unsigned s = 0; s < sizeof(tele_ois_fw) / sizeof(tele_ois_fw[0]); s++) {
+		const struct tele_ois_fw_section *fw = &tele_ois_fw[s];
+
+		for (unsigned off = 0; off < fw->size; off += TELE_OIS_FW_CHUNK) {
+			unsigned n = fw->size - off;
+
+			if (n > TELE_OIS_FW_CHUNK) {
+				n = TELE_OIS_FW_CHUNK;
+			}
+			if (!lens_reg16((uint16_t)(fw->addr + off), fw->data + off, n)) {
+				say("lens: tele OIS firmware section %u at 0x%04x failed at +%u\n", s,
+				    fw->addr, off);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/* (12-29) the poll loops the stock OIS settings lists use between stages, from the same trace */
+static bool
+tele_ois_poll8(uint16_t reg, uint8_t want, unsigned tries, uint8_t *last)
+{
+	uint8_t v = 0;
+
+	for (unsigned i = 0; i < tries; i++) {
+		if (!lens_read_16(reg, &v, 1)) {
+			if (last != NULL) {
+				*last = 0xff;
+			}
+			return false;
+		}
+		if (v == want) {
+			if (last != NULL) {
+				*last = v;
+			}
+			return true;
+		}
+		ms(1);
+	}
+	if (last != NULL) {
+		*last = v;
+	}
+	return false;
+}
+
+static bool
+tele_ois_poll32(uint16_t reg, uint32_t want, unsigned tries, uint32_t *last)
+{
+	uint8_t v[4];
+
+	for (unsigned i = 0; i < tries; i++) {
+		uint32_t got;
+
+		if (!lens_read_16(reg, v, 4)) {
+			if (last != NULL) {
+				*last = 0xffffffffu;
+			}
+			return false;
+		}
+		got = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) |
+		    ((uint32_t)v[2] << 8) | (uint32_t)v[3];
+		if (got == want) {
+			if (last != NULL) {
+				*last = got;
+			}
+			return true;
+		}
+		if (last != NULL) {
+			*last = got;
+		}
+		ms(1);
+	}
+	return false;
+}
+
+static bool
+tele_ois_read32(uint16_t reg, uint32_t *value)
+{
+	uint8_t v[4];
+
+	if (!lens_read_16(reg, v, 4)) {
+		return false;
+	}
+	*value = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) |
+	    ((uint32_t)v[2] << 8) | (uint32_t)v[3];
+	return true;
+}
+
+/* the stock writes the 252-byte calibration table as consecutive 8-byte transfers */
+static bool
+tele_ois_table8(uint16_t addr, const uint8_t *data, unsigned size)
+{
+	for (unsigned off = 0; off < size; off += 8) {
+		unsigned n = size - off;
+
+		if (n > 8) {
+			n = 8;
+		}
+		if (!lens_reg16((uint16_t)(addr + off), data + off, n)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* one stock postinit/tail write followed by the status poll the stock sends next */
+static bool
+tele_ois_post_step(uint16_t addr, uint8_t val)
+{
+	uint8_t v[2], last = 0;
+	unsigned n = 1;
+
+	if (addr == 0x6170) {           /* the one 16-bit register among the postinit writes */
+		v[0] = 0;
+		v[1] = val;
+		n = 2;
+	} else {
+		v[0] = val;
+	}
+	if (!lens_reg16(addr, v, n)) {
+		return false;
+	}
+	if (addr == 0x6020) {
+		if (!tele_ois_poll8(0x6020, val, 200, &last)) {
+			say("lens: tele OIS post 0x%04x=0x%02x: 0x6020 timeout at 0x%02x\n", addr, val, last);
+			return false;
+		}
+	} else if (!tele_ois_poll8(0x6024, 0x01, 200, &last)) {
+		say("lens: tele OIS post 0x%04x=0x%02x: 0x6024 timeout at 0x%02x\n", addr, val, last);
+		return false;
+	}
+	return true;
+}
+
+static bool
+tele_ois_init(void)
+{
+	const char *stage = "power";
+	uint8_t last8 = 0;
+	uint32_t last32 = 0;
+	uint32_t version = 0;
+	bool got_version = false;
+	bool ok;
+
+	ok = lens_reg16(tele_ois_power[0].addr, &tele_ois_power[0].val, 1);
+	if (ok) {
+		stage = "power-ready";
+		ok = tele_ois_poll8(0x6024, 0x81, 2000, &last8);
+		if (!ok) {
+			say("lens: tele OIS power-ready: 0x6024 timeout at 0x%02x\n", last8);
+		}
+	}
+	if (ok) {
+		stage = "fwinit";
+		for (unsigned i = 0; ok && i < sizeof(tele_ois_fwinit) / sizeof(tele_ois_fwinit[0]); i++) {
+			ok = lens_reg16(tele_ois_fwinit[i].addr, &tele_ois_fwinit[i].val, 1);
+		}
+	}
+	if (ok) {
+		stage = "firmware";
+		ok = tele_ois_download();
+	}
+	if (ok) {
+		stage = "firmware-ready";
+		ok = tele_ois_poll32(0xF008, 0x0006D376u, 2000, &last32);
+		if (!ok) {
+			say("lens: tele OIS firmware-ready: 0xF008 timeout at 0x%08x\n", last32);
+		}
+	}
+	if (ok) {
+		stage = "calib table";
+		ok = tele_ois_table8(0x1aa0, tele_cal.ois_a, sizeof(tele_cal.ois_a)) &&
+		    tele_ois_table8(0x19ec, tele_cal.ois_b, sizeof(tele_cal.ois_b));
+	}
+	if (ok) {
+		stage = "calib";
+		for (unsigned i = 0; ok && i < sizeof(tele_ois_calib) / sizeof(tele_ois_calib[0]); i++) {
+			ok = lens_reg16(tele_ois_calib[i].addr, &tele_ois_calib[i].val, 1);
+		}
+	}
+	if (ok) {
+		stage = "ready";
+		ok = tele_ois_poll8(0x6024, 0x01, 500, &last8);
+		if (!ok) {
+			say("lens: tele OIS ready: 0x6024 timeout at 0x%02x\n", last8);
+		}
+	}
+	if (ok) {
+		stage = "version";
+		for (unsigned i = 0; i < 50; i++) {
+			if (tele_ois_read32(0x6010, &version)) {
+				got_version = true;
+				if (version == 0x1dd70340u) {
+					break;
+				}
+			}
+			ms(1);
+		}
+	}
+	if (ok) {
+		stage = "postinit";
+		for (unsigned i = 0; ok && i < sizeof(tele_ois_post) / sizeof(tele_ois_post[0]); i++) {
+			ok = tele_ois_post_step(tele_ois_post[i].addr, tele_ois_post[i].val);
+		}
+	}
+	if (ok) {
+		stage = "control";
+		for (unsigned i = 0; ok && i < sizeof(tele_ois_tail) / sizeof(tele_ois_tail[0]); i++) {
+			ok = tele_ois_post_step(tele_ois_tail[i].addr, tele_ois_tail[i].val);
+		}
+	}
+	if (!ok) {
+		say("lens: tele OIS init failed in %s at +%llu ms\n", stage, run_ms());
+		return false;
+	}
+	if (got_version) {
+		say("lens: tele OIS firmware 0x%08x (%s), init done at +%llu ms\n", version,
+		    version == 0x1dd70340u ? "as HyperOS" : "NOT the expected 0x1dd70340", run_ms());
+	} else {
+		say("lens: tele OIS init done at +%llu ms, firmware version read failed\n", run_ms());
+	}
+	return true;
+}
+
+
+/*
+ * The tele actuator's move-focus rule from its own V6 sensor module (actuatorDriver, hash ae324801483d38f9).
+ * The stock V6 driver interprets the four records as operations.  0x60d8 (op 7) is not the raw record's
+ * registerData: the actuator plugin's MapDacDiffToFocusSpeed() supplies 0x800 or 0x2000 there (0x800 when its
+ * flush-offset flag is not exactly 1).  0x6024 is then *polled* until it reads 1 (op 5, a conditional wait with
+ * a 50 ms timeout), 0x6150 receives the 14-bit DAC (op 1, WRITE_DAC_VALUE), and 0x6024 is polled again.  The
+ * 50 ms is a limit, not a delay: polling returns as soon as the actuator is ready.  (It was wrong to write 1 to
+ * 0x6024: the raw record's data=1 is the value to wait for, not a register write.  It was also wrong to use the
+ * V6 fallback 0x180: the tele plugin provides the real op-7 value 0x800/0x2000.)
+ * (12-29) The stock trace shows the very first move after the actuator init using 0x2000 (the plugin's flush
+ * flag), then 0x800 for every normal move.
+ */
+#define TELE_LENS_MODE          0x0800u
+#define TELE_LENS_FLUSH_MODE    0x2000u
+#define TELE_LENS_STATUS        0x6024u
+
+static bool     tele_lens_poll_ready;    /* (0x6024 has read 1, so the stock polls can pace moves) */
+
+static bool
+tele_lens_wait_ready(uint8_t *last)
+{
+	uint8_t v = 0;
+
+	for (unsigned i = 0; i < 50; i++) {
+		if (!lens_read8_16(TELE_LENS_STATUS, &v)) {
+			if (last != NULL) {
+				*last = 0xff;
+			}
+			return false;
+		}
+		if (v == 1) {
+			tele_lens_poll_ready = true;
+			if (last != NULL) {
+				*last = v;
+			}
+			return true;
+		}
+		ms(1);
+	}
+	if (last != NULL) {
+		*last = v;
+	}
+	return false;
+}
+
+static bool
+tele_wait_reg(uint16_t reg, uint8_t want, uint8_t *last)
+{
+	uint8_t v = 0;
+
+	for (unsigned i = 0; i < 50; i++) {
+		if (!lens_read8_16(reg, &v)) {
+			if (last != NULL) {
+				*last = 0xff;
+			}
+			return false;
+		}
+		if (v == want) {
+			if (last != NULL) {
+				*last = v;
+			}
+			return true;
+		}
+		ms(1);
+	}
+	if (last != NULL) {
+		*last = v;
+	}
+	return false;
+}
+
+/*
+ * (12-29) The stock tele actuator's init settings, from HyperOS's cam_i2c_write_log_event trace
+ * during a 5x start: eight writes, each followed by a poll of 0x6024 until it reads 1.
+ * These enable the BU24631's focus driver; without them 0x60d8/0x6150 are acknowledged but the lens
+ * does not move (the stock camera did these before its first 0x60d8/0x6150 move).
+ * (12-29) The sensor module's actuator settings table gives the data width of each write: 0x6150
+ * and the 0x6172 ramp are 16-bit (data_type 2), but 0x7000, 0x60d6 and 0x617b are 8-bit
+ * (data_type 1).  Writing those three as two bytes sent 0x00 to the register itself and 0x01 to
+ * the next register, turning the AF driver off again after the OIS start had enabled it.  That is
+ * why 0x6150 read back the commanded DAC while the lens stayed put.
+ */
+struct tele_actuator_init_reg {
+	uint16_t addr;
+	uint16_t val;
+	bool word;              /* 16-bit data (0x6150, 0x6172); the rest are 8-bit */
+};
+
+static const struct tele_actuator_init_reg tele_actuator_init_regs[] = {
+	{ 0x6150, 0x0001, true }, { 0x7000, 0x0001, false }, { 0x60d6, 0x0001, false }, { 0x617b, 0x0001, false },
+	{ 0x6172, 0x02ff, true }, { 0x6172, 0x03ff, true }, { 0x6172, 0x05ff, true }, { 0x6172, 0x07ff, true },
+};
+
+static bool
+tele_actuator_init(void)
+{
+	uint8_t v[2], last = 0;
+	unsigned i;
+
+	for (i = 0; i < sizeof(tele_actuator_init_regs) / sizeof(tele_actuator_init_regs[0]); i++) {
+		bool ok;
+
+		if (tele_actuator_init_regs[i].word) {
+			v[0] = (uint8_t)(tele_actuator_init_regs[i].val >> 8);
+			v[1] = (uint8_t)tele_actuator_init_regs[i].val;
+			ok = lens_reg16(tele_actuator_init_regs[i].addr, v, 2);
+		} else {
+			v[0] = (uint8_t)tele_actuator_init_regs[i].val;
+			ok = lens_reg16(tele_actuator_init_regs[i].addr, v, 1);
+		}
+		if (!ok) {
+			say("lens: tele actuator init 0x%04x=0x%04x not acknowledged\n",
+			    tele_actuator_init_regs[i].addr, tele_actuator_init_regs[i].val);
+			return false;
+		}
+		if (!tele_lens_wait_ready(&last)) {
+			say("lens: tele actuator init 0x%04x=0x%04x: 0x6024 timeout at 0x%02x\n",
+			    tele_actuator_init_regs[i].addr, tele_actuator_init_regs[i].val, last);
+		}
+	}
+	say("lens: tele actuator init done at +%llu ms\n", run_ms());
+	return true;
+}
+
+/*
+ * (12-29) HyperOS's OIS_CONTROL sequence at a 5x start (the [OISSETTINGS] events of the same
+ * cam_i2c_write_log_event trace): 0x7000 = 1, 0x6020 = 1, the 0x6170 ramp 0x0180 .. 0x07ff with a
+ * 0x6024 poll after each, 0x61f6 = 0x7f, then 0x6020 = 2.  The last write leaves the shared BU24631
+ * in its normal mode; the stock sends it right before the actuator moves.  The 16-bit ramp values are
+ * written as two data bytes, the small control registers as one.
+ */
+static bool
+tele_ois_start(void)
+{
+	static const uint16_t ramp[] = { 0x0180, 0x0280, 0x0380, 0x0480, 0x0580, 0x0680, 0x07ff };
+	uint8_t last = 0, v[2];
+	bool ok;
+	unsigned i;
+
+	ok = lens_reg16(0x7000, (const uint8_t[]){ 0x01 }, 1);
+	if (ok && !tele_lens_wait_ready(&last)) {
+		say("lens: tele OIS start 0x7000: 0x6024 timeout at 0x%02x\n", last);
+	}
+	if (ok) {
+		ok = lens_reg16(0x6020, (const uint8_t[]){ 0x01 }, 1);
+	}
+	if (ok && !tele_wait_reg(0x6020, 0x01, &last)) {
+		say("lens: tele OIS start 0x6020=1: timeout at 0x%02x\n", last);
+	}
+	for (i = 0; ok && i < sizeof(ramp) / sizeof(ramp[0]); i++) {
+		v[0] = (uint8_t)(ramp[i] >> 8);
+		v[1] = (uint8_t)ramp[i];
+		ok = lens_reg16(0x6170, v, 2);
+		if (ok && !tele_lens_wait_ready(&last)) {
+			say("lens: tele OIS start 0x6170=0x%04x: 0x6024 timeout at 0x%02x\n", ramp[i], last);
+		}
+	}
+	if (ok) {
+		ok = lens_reg16(0x61f6, (const uint8_t[]){ 0x7f }, 1);
+	}
+	if (ok && !tele_lens_wait_ready(&last)) {
+		say("lens: tele OIS start 0x61f6: 0x6024 timeout at 0x%02x\n", last);
+	}
+	if (ok) {
+		ok = lens_reg16(0x6020, (const uint8_t[]){ 0x02 }, 1);
+	}
+	if (ok && !tele_wait_reg(0x6020, 0x02, &last)) {
+		say("lens: tele OIS start 0x6020=2: timeout at 0x%02x\n", last);
+	}
+	if (ok) {
+		say("lens: tele OIS start sequence done at +%llu ms\n", run_ms());
+	} else {
+		say("lens: tele OIS start sequence failed at +%llu ms\n", run_ms());
+	}
+	return ok;
+}
+
+static bool
+tele_lens_move(uint32_t dac, bool at_start, uint16_t mode)
+{
+	uint8_t v[2], last = 0;
+	bool ok;
+	uint16_t back = 0;
+
+	if (dac > 0x3fff) {
+		dac = 0x3fff;
+	}
+	v[0] = (uint8_t)(dac >> 8);
+	v[1] = (uint8_t)dac;
+	ok = lens_reg16(0x60d8, (const uint8_t[]){ (uint8_t)(mode >> 8), (uint8_t)mode }, 2);
+	if (ok) {
+		bool ready = tele_lens_wait_ready(&last);
+
+		if (at_start) {
+			bool heard = read16((uint8_t)lens_address(), 0x60d8, &back);
+
+			say("lens: tele mode 0x%04x: 0x6024 %s 0x%02x, 0x60d8 back %s 0x%04x\n",
+			    mode, ready ? "ready at" : "timeout at", last, heard ? "as" : "NOT", back);
+		}
+	}
+	if (ok) {
+		ok = lens_reg16(0x6150, v, 2);
+	}
+	if (ok) {
+		if (tele_lens_poll_ready || at_start) {
+			bool ready = tele_lens_wait_ready(&last);
+
+			if (at_start) {
+				say("lens: tele DAC %u: 0x6024 %s 0x%02x\n", dac, ready ? "ready at" : "timeout at", last);
+			}
+		} else {
+			ms(2);
+		}
+	}
+	if (!ok) {
+		if (at_start) {
+			say("lens: tele motor 0x%02x: 0x60d8 or 0x6150 not acknowledged\n", lens_address());
+		}
+		return false;
+	}
+	if (at_start) {
+		bool heard = read16((uint8_t)lens_address(), 0x6150, &back);
+
+		say("lens: tele DAC %u: 0x6150 back %s 0x%04x\n", dac, heard ? "as" : "NOT", back);
+	}
+	return true;
+}
+
 /* the lens woken and walked (steps of 100 codes, 2 ms apart: no knock) from its rest to `pos' */
 static void
 lens_start(uint32_t pos)
@@ -2647,6 +3295,41 @@ lens_start(uint32_t pos)
 
 	lens_at = HAKIOS_CAMERA_NO_FOCUS;
 	if (lens_address() == 0) {
+		return;
+	}
+	if (cur == &links[3]) {
+		uint32_t dac;
+		bool ok;
+
+		if (TELE_OIS_FW_LENGTH == 0) {
+			say("lens: tele: built without its firmware (tools/mk-tele-ois-fw.py): its focus stays off\n");
+			return;
+		}
+		if (!tele_cal_read()) {
+			return;
+		}
+		dac = tele_lens_dac(pos);
+		ok = tele_ois_init();
+
+		if (ok) {
+			ok = tele_ois_start();
+		}
+		if (ok) {
+			ok = tele_actuator_init();
+		}
+		/* the stock's first move after the actuator init uses the plugin's 0x2000 (flush) speed */
+		if (ok) {
+			ok = tele_lens_move(dac, true, TELE_LENS_FLUSH_MODE);
+		}
+		if (ok) {
+			ok = tele_lens_move(dac, false, TELE_LENS_MODE);
+		}
+		if (!ok) {
+			say("lens: tele motor 0x%02x refuses its init or position: no focus\n", lens_address());
+			return;
+		}
+		lens_at = pos;
+		say("lens: tele motor 0x%02x awake, at %u (DAC %u)\n", lens_address(), pos, dac);
 		return;
 	}
 	/*
@@ -2690,6 +3373,12 @@ lens_stop(void)
 	uint32_t code;
 
 	if (lens_at == HAKIOS_CAMERA_NO_FOCUS) {
+		return;
+	}
+	if (cur == &links[3]) {
+		/* (the tele actuator's park is left to its sensor's power-down; the wide's park below is AK7316-only) */
+		lens_at = HAKIOS_CAMERA_NO_FOCUS;
+		say("lens: tele motor left to its sensor's power-down\n");
 		return;
 	}
 	for (code = LENS_BASE + 3 * lens_at; code != LENS_PARK;) {
@@ -2842,7 +3531,10 @@ sensor_stream(const struct sensor *s)
 					uint32_t want = cam_focus;
 
 					if (lens_at != HAKIOS_CAMERA_NO_FOCUS && want != HAKIOS_CAMERA_NO_FOCUS && want != lens_at) {
-						if (!lens_code(LENS_BASE + 3 * want)) {
+						bool ok = cur == &links[3] ? tele_lens_move(tele_lens_dac(want), false, TELE_LENS_MODE) :
+						    lens_code(LENS_BASE + 3 * want);
+
+						if (!ok) {
 							say("lens: position %u NOT acknowledged\n", want);
 						}
 						lens_at = want;
