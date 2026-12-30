@@ -283,10 +283,10 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `scmi_fc` | them, and used for the level of the prime cores' (scmi_fc=0: never; scmi_fc=2: every domain's). |
 | `scmi_main` | scmi_main=0: left at the level found, as before; scmi_main=KHZ: another most. |
-| `scmi_main_least` | (12-14) down to ~gov_main_least_khz when still (scmi_main_least=0: the level found, as before) |
+| `scmi_main_least` | scmi_prime_least=KHZ, scmi_main_least=KHZ (0: the floor as before). |
 | `scmi_perf` | (2026-12-07, owner: smoother/faster is the priority) scmi_perf=2 also governs the OTHER domains (popsicle: domain 0, the six main cores, which every boot so far left at the 1.67 GHz UEFI leaves them at): never below the level found, up to SCMI_MAIN_KHZ by their busiest core's load (at SCMI_MAIN_JUMP… |
-| `scmi_prime_least` | scmi_prime_least=KHZ, |
-| `scmi_prime_max` | scmi_prime_max=KHZ another, 0: no limits sent (as before). |
+| `scmi_prime_least` | scmi_prime_least=KHZ, scmi_main_least=KHZ (0: the floor as before). |
+| `scmi_prime_max` | scmi_prime_max=KHZ another, 0: uncapped / no limits sent. |
 | `scmi_raw` | scmi_raw=1 (with scmi_perf=3) a domain whose levels the firmware does not index is asked for the top of its limits as well (popsicle's PDP, SM8850: to be seen with scmi_perf=1), put back at the run's end, and never the thermal limiter's |
 
 ### `bsd/dev/board/thermal.c`

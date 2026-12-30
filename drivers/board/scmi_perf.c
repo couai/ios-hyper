@@ -61,9 +61,10 @@ static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
 /*
  * (2026-12-07, heat) The prime cores' firmware takes no level asked for (LEVEL_SET answers 0, LEVEL_GET stays 28 = 4.4 GHz),
  * and under a full load they made a hot spot of 100 C within two seconds (dd4-120's start-up, 48 -> 98 -> 101 C), parked,
- * cooled to 66 in a second, given back, 101 again. So their domain is also given a ceiling through PERFORMANCE_LIMITS_SET
- * (the range's top; the floor its own): SCMI_PRIME_LIMIT_KHZ less 300 MHz a step of the thermal guard. Boot-arg
- * scmi_prime_max=KHZ another, 0: no limits sent (as before). At the run's end the range is given back whole.
+ * cooled to 66 in a second, given back, 101 again. So their domain is also given a ceiling: GOV_PRIME_FC_MAX_KHZ (3.65 GHz,
+ * half the power of 4.61 GHz) on the fast channel, or SCMI_PRIME_LIMIT_KHZ less 300 MHz a step of the thermal guard through
+ * PERFORMANCE_LIMITS_SET. Boot-arg scmi_prime_max=KHZ another, 0: uncapped / no limits sent. At the run's end the range is
+ * given back whole.
  */
 #define SCMI_PRIME_LIMIT_KHZ    3800000
 static uint32_t scmi_prime_limit_khz = SCMI_PRIME_LIMIT_KHZ;
@@ -521,13 +522,21 @@ hakios_scmi_perf_quiesce(void)
 #define GOV_LEAST_KHZ   1000000
 /*
  * (2026-12-14, owner: "whatever you want as long as it does not hinder performance") with the prime cores' level taken
- * through the fast channel, their range is ~2 GHz (still, they wait for a burst there, not at 1 GHz) up to their top, as
- * fast as the firmware's own 4.4 GHz was: nothing slower under load than before, only idle cooler. The main cores (the
- * level UEFI left, 1.67 GHz, their floor since 12-07) go down to ~1.2 GHz when still. Both still jump to their most at
- * once (SCMI_MAIN_JUMP / 90 % busy) and come down only after GOV_DOWN_LOOKS quiet looks. Boot-args scmi_prime_least=KHZ,
- * scmi_main_least=KHZ (0: the floor as before).
+ * through the fast channel, a two-regime curve separates the lowest-voltage idle floor (883 MHz prime / 787 MHz main,
+ * since XNU idle uses shallow WFI without rail power-collapse) from the interactive floor (1.98 GHz prime / 1.20 GHz main):
+ * waking at GOV_WAKE % busy in one look, scaling proportionally by true work rate (GOV_HEADROOM_PCT) up to the ceiling,
+ * and holding the active floor while idle-equivalent work exceeds GOV_QUIET % so a speedup alone never oscillates back to
+ * idle. Both jump to their ceiling at once (SCMI_MAIN_JUMP / GOV_PRIME_JUMP % busy) and come down after GOV_DOWN_LOOKS
+ * quiet looks. Boot-args scmi_prime_least=KHZ, scmi_main_least=KHZ (0: the floor as before).
  */
+#define GOV_WAKE                20
+#define GOV_QUIET               15
+#define GOV_HEADROOM_PCT        145
+#define GOV_PRIME_JUMP          85
+#define GOV_PRIME_IDLE_KHZ      883200
 #define GOV_PRIME_LEAST_KHZ     1977600
+#define GOV_PRIME_FC_MAX_KHZ    3648000
+#define GOV_MAIN_FC_IDLE_KHZ    787200
 #define GOV_MAIN_LEAST_KHZ      1200000
 static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = GOV_MAIN_LEAST_KHZ;
 #define GOV_FAILURES    5
@@ -583,20 +592,26 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 {
 	const unsigned d = (unsigned)(uintptr_t)argument;
 	const bool prime = d == scmi_domains - 1;
-	/* the prime cores: 1 GHz..SCMI_PRIME_KHZ, to the top at 90 % busy; the others (12-07): the level found..scmi_main_khz, at 60 % */
 	const bool fc = scmi_fc_level[d] != NULL && (scmi_fc_mode == 2 || prime);
 	const uint32_t most_khz = prime ? (fc ? scmi_khz[d][scmi_top[d]] : SCMI_PRIME_KHZ) : scmi_main_khz;
-	const uint32_t jump = prime ? 90 : SCMI_MAIN_JUMP;
+	const uint32_t jump = prime ? (fc ? GOV_PRIME_JUMP : 90) : SCMI_MAIN_JUMP;
 	const uint32_t least_khz = prime ? (fc && gov_prime_least_khz ? gov_prime_least_khz : GOV_LEAST_KHZ) :
 	    scmi_khz[d][scmi_floor[d]];
+	const uint32_t active_khz = prime ? GOV_PRIME_LEAST_KHZ : GOV_MAIN_LEAST_KHZ;
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_was[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ns;
+	uint64_t idle_was[MAX_CPUS] = { 0 }, then, said, ns;
 	uint32_t at = scmi_found[d], down = 0, down_most = 0, sets = 0, failures = 0, looks = 0, low = UINT32_MAX, high = 0;
+	uint32_t idle_looks = 0, wake_looks = 0;
 	uint32_t limit_failures = 0;
+
+	for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		idle_was[i] = hakios_cpu_idle_mach((int)i);
+	}
+	then = said = mach_absolute_time();
 
 	for (;;) {
 		uint64_t now;
-		uint32_t busiest = 0, guard, cap, least, want, need;
+		uint32_t busiest = 0, guard, drop, cap, least, want, need;
 		bool ours = false;
 
 		delay_for_interval(GOV_LOOK_MS, NSEC_PER_MSEC);
@@ -619,11 +634,13 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			return;
 		}
 		guard = hakios_thermal_guard();
-		least = govern_level_under(d, least_khz);
-		cap = MAX(least, govern_level_under(d, most_khz - 200000 * MIN(guard, 9)));
-		/* (12-07) the prime cores' ceiling as a limit, the one thing their firmware is known to be asked for and maybe take */
-		if (prime && scmi_prime_limit_khz != 0) {
-			uint32_t top = scmi_limit_top[d], khz = scmi_prime_limit_khz - 300000 * MIN(guard, 9), limit = scmi_limit_floor[d];
+		drop = 200000 * MIN(guard, 9);
+		cap = govern_level_under(d, most_khz > drop ? most_khz - drop : 0);
+		least = MIN(cap, govern_level_under(d, least_khz));
+		/* (12-07) the prime cores' ceiling as a limit on the mailbox path */
+		if (prime && !fc && scmi_prime_limit_khz != 0) {
+			uint32_t top = scmi_limit_top[d], ldrop = 300000 * MIN(guard, 9), limit = scmi_limit_floor[d];
+			uint32_t khz = scmi_prime_limit_khz > ldrop ? scmi_prime_limit_khz - ldrop : 0;
 
 			for (uint32_t i = scmi_limit_floor[d]; i <= top && i < SCMI_LEVELS_MAX; i++) {
 				if (scmi_khz[d][i] != 0 && scmi_khz[d][i] <= khz) {
@@ -636,14 +653,27 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 				}
 			}
 		}
-		if (at >= SCMI_LEVELS_MAX || scmi_khz[d][at] == 0) {
-			want = cap;             /* (where it was found, its speed not known) */
-		} else {
+		if (at >= SCMI_LEVELS_MAX || scmi_khz[d][at] == 0 || busiest >= jump) {
+			want = cap;             /* (where it was found, its speed not known, or saturated) */
+		} else if (!fc) {
 			need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 125 / 10000);
 			for (want = least; want < cap && scmi_khz[d][want] < need; want++) {
 			}
-			if (busiest >= jump) {
-				want = cap;
+		} else {
+			bool active = busiest >= GOV_WAKE ||
+			    (at > least && (uint64_t)busiest * scmi_khz[d][at] > (uint64_t)GOV_QUIET * scmi_khz[d][least]);
+
+			if (active) {
+				uint32_t base = (scmi_khz[d][at] < active_khz && busiest >= 50) ? active_khz : scmi_khz[d][at];
+
+				need = (uint32_t)((uint64_t)base * busiest * GOV_HEADROOM_PCT / 10000);
+				if (need < active_khz) {
+					need = active_khz;
+				}
+			} else {
+				need = 0;
+			}
+			for (want = least; want < cap && scmi_khz[d][want] < need; want++) {
 			}
 		}
 		if (want >= at || at > cap) {
@@ -673,6 +703,8 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		}
 		low = MIN(low, at);
 		high = MAX(high, at);
+		idle_looks += at <= least;
+		wake_looks += busiest >= GOV_WAKE;
 		looks++;
 		absolutetime_to_nanoseconds(now - said, &ns);
 		if (ns >= 30 * NSEC_PER_SEC) {
@@ -683,11 +715,11 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			lck_mtx_lock(&scmi_lock);
 			read = scmi_query(SCMI_PERF_LEVEL_GET, &(uint32_t){ d }, 1, &level, 1, &words) == 0 && words >= 1;
 			lck_mtx_unlock(&scmi_lock);
-			hakios_say("scmi-perf: gov: domain %u at level %u (%u kHz; the firmware says %d), %u to %u in %u looks, %u set, guard %u, "
-			    "ceiling %u, limit %u\n", d, at, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, read ? (int)level : -1, low, high, looks,
-			    sets, guard, cap, scmi_limit_now[d]);
+			hakios_say("scmi-perf: gov: domain %u at level %u (%u kHz; the firmware says %d), %u to %u in %u looks (idle %u, wake %u), "
+			    "%u set, guard %u, ceiling %u, limit %u\n", d, at, at < SCMI_LEVELS_MAX ? scmi_khz[d][at] : 0, read ? (int)level : -1,
+			    low, high, looks, idle_looks, wake_looks, sets, guard, cap, scmi_limit_now[d]);
 			said = now;
-			looks = sets = high = 0;
+			looks = idle_looks = wake_looks = sets = high = 0;
 			low = UINT32_MAX;
 		}
 	}
@@ -703,6 +735,13 @@ scmi_govern_start(void)
 	if (scmi_domains < 2) {
 		hakios_say("scmi-perf: scmi_perf=2: %u domain(s): no prime cores' of its own, nothing changed\n", scmi_domains);
 		return;
+	}
+	if (scmi_fc_level[scmi_domains - 1] != NULL) {
+		scmi_prime_limit_khz = GOV_PRIME_FC_MAX_KHZ;
+		gov_prime_least_khz = GOV_PRIME_IDLE_KHZ;
+	}
+	if (scmi_fc_mode == 2 && scmi_fc_level[0] != NULL) {
+		gov_main_least_khz = GOV_MAIN_FC_IDLE_KHZ;
 	}
 	(void)PE_parse_boot_argn("scmi_main", &main_khz, sizeof(main_khz));
 	scmi_main_khz = main_khz == 1 ? SCMI_MAIN_KHZ : main_khz;
@@ -736,9 +775,8 @@ scmi_govern_start(void)
 				}
 			}
 		} else if (scmi_fc_level[d] != NULL) {
-			/* (12-14) the fast channel governs: its whole range, and no ceiling as a limit (the guard's steps lower it) */
+			/* (12-14) the fast channel governs across the domain's range, capped by scmi_prime_max below */
 			scmi_top[d] = scmi_limit_top[d];
-			scmi_prime_limit_khz = 0;
 		}
 		known = 0;
 		for (unsigned i = 0; i < SCMI_LEVELS_MAX && i <= scmi_top[d]; i++) {
@@ -751,9 +789,19 @@ scmi_govern_start(void)
 			}
 			continue;
 		}
-		hakios_say("scmi-perf: domain %u by its cores' load (scmi_perf=2): found at level %u (%u kHz), now %u kHz..level %u\n", d,
-		    scmi_found[d], scmi_khz[d][scmi_found[d]], prime ? GOV_LEAST_KHZ : scmi_khz[d][scmi_floor[d]],
-		    govern_level_under(d, prime ? SCMI_PRIME_KHZ : scmi_main_khz));
+		if (prime && scmi_fc_level[d] != NULL && scmi_prime_limit_khz != 0) {
+			scmi_top[d] = govern_level_under(d, scmi_prime_limit_khz);
+		}
+		{
+			const bool fc = scmi_fc_level[d] != NULL && (scmi_fc_mode == 2 || prime);
+			const uint32_t least_khz = prime ? (fc && gov_prime_least_khz ? gov_prime_least_khz : GOV_LEAST_KHZ) :
+			    scmi_khz[d][scmi_floor[d]];
+			const uint32_t most_khz = prime ? (fc ? scmi_khz[d][scmi_top[d]] : SCMI_PRIME_KHZ) : scmi_main_khz;
+
+			hakios_say("scmi-perf: domain %u by its cores' load (scmi_perf=2): found at level %u (%u kHz), now %u kHz..level %u\n",
+			    d, scmi_found[d], scmi_khz[d][scmi_found[d]],
+			    scmi_khz[d][govern_level_under(d, MIN(least_khz, most_khz))], govern_level_under(d, most_khz));
+		}
 		if (kernel_thread_start(scmi_govern_thread, (void *)(uintptr_t)d, &thread) == KERN_SUCCESS) {
 			thread_set_thread_name(thread, prime ? "scmi-perf governor" : "scmi-perf governor (main)");
 			thread_deallocate(thread);
