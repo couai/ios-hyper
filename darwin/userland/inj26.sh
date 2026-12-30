@@ -44,7 +44,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFounda
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
-$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -framework CoreGraphics -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/../components/power/sb_lowpower.c" "$RN/../components/bluetooth/sb_bluetooth.c"
+$DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -framework CoreGraphics -lobjc -o "$O/libhakios-sb.dylib" "$O/src/inject_sb.c" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/../components/flashlight/sb_flashlight.c" "$RN/../components/statusbar/sb_cellular.c" "$RN/../components/rear/sb_rear.c" "$RN/../components/rear/sb_gallery.c" "$RN/../components/power/sb_lowpower.c" "$RN/../components/bluetooth/sb_bluetooth.c"
 # (components/flashlight/sb_flashlight.c: Control Center's and the lock screen's flashlight, built in 11-24 -- was the tweak
 # Enable Flashlight 1.3; components/statusbar/sb_cellular.c: the status bar's signal and carrier from the kernel's modem,
 # built in 11-24 -- was the tweak Enable Status Bar 2.2, its offsets dropped)

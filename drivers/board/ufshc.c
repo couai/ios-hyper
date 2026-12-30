@@ -1017,7 +1017,7 @@ hc_off(void)
 static volatile uint32_t hc_waiting;            /* slots whose waiters sleep (hc_lock) */
 static uint32_t hc_done;                        /* slots the poller has seen done, not yet collected (hc_lock) */
 static bool hc_poller_asleep;
-static uint32_t hc_spin_us = 40;                /* boot-arg ufs_native_spin */
+static uint32_t hc_spin_us = 120;               /* boot-arg ufs_native_spin */
 static uint64_t hc_sleeps, hc_poller_polls, hc_poller_rounds;
 
 static void
@@ -2238,7 +2238,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 			return false;
 		}
 	}
-	/* boot-arg ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 40) */
+	/* boot-arg ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 120) */
 	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
 	if (hc_spin_us > 5000) {
 		hc_spin_us = 5000;

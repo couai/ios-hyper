@@ -145,7 +145,7 @@ def changed_blocks(before, after):
 # ---- the phone's programs, as scripts ---------------------------------------------------------------------------------
 
 FAKE_ADB = r'''#!/usr/bin/env python3
-import json, os, shlex, shutil, subprocess, sys
+import json, os, shlex, shutil, signal, subprocess, sys
 state = os.path.join(os.environ['FAKE_PHONE'], 'state.json')
 s = json.load(open(state))
 args = sys.argv[1:]
@@ -167,7 +167,13 @@ if args[0] == 'push':
 if args[0] == 'shell':                  # (adb shell joins its words as they are)
     sys.exit(subprocess.run(['sh', '-c', ' '.join(args[1:])]).returncode)
 if args[0] == 'exec-out':               # (adb exec-out quotes all but the first; the command's own status is not adb's)
-    subprocess.run(['sh', '-c', args[1] + ''.join(' ' + shlex.quote(a) for a in args[2:])])
+    # (adbd: what is still in the command's own session when it ends is killed)
+    p = subprocess.Popen(['sh', '-c', args[1] + ''.join(' ' + shlex.quote(a) for a in args[2:])], start_new_session=True)
+    p.wait()
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     s = json.load(open(state))
     if s.get('drop'):
         s['drop'] = False
@@ -182,6 +188,12 @@ FAKE_SU = '''#!/bin/sh
 shift
 exec sh -c "$*"
 '''
+# (slow to put a program into a session of its own, as a phone can be; "never": it does not start at all)
+FAKE_SETSID = '''#!/bin/sh
+[ ! -e "$FAKE_PHONE/no-setsid" ] || exit 1
+sleep 0.3
+exec %s "$@"
+''' % shutil.which('setsid')
 FAKE_GETPROP = '''#!/bin/sh
 cat "$FAKE_PHONE/props/$1" 2> /dev/null
 '''
@@ -213,6 +225,7 @@ elif what == 'install':
     print('write system 100 %')
     sys.stdout.flush()
     if s.get('install') == 'fails':
+        print('Could not start install: no space')
         rc = 1
     else:
         s['gsi'] = 'installed'
@@ -243,7 +256,7 @@ class FakePhone:
         for d in (self.root / 'data/local/tmp', self.state / 'props', self.bin):
             d.mkdir(parents=True, exist_ok=True)
         for name, text in (('adb', FAKE_ADB), ('su', FAKE_SU), ('getprop', FAKE_GETPROP), ('id', FAKE_ID), ('df', FAKE_DF),
-                           ('blockdev', FAKE_BLOCKDEV), ('gsi_tool', FAKE_GSI_TOOL)):
+                           ('blockdev', FAKE_BLOCKDEV), ('setsid', FAKE_SETSID), ('gsi_tool', FAKE_GSI_TOOL)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self.set_state(gsi='installed')
@@ -793,8 +806,17 @@ class Install(unittest.TestCase):
         rc, out = self.install(str(self.img), '64')
         self.assertEqual(rc, 1, out)
         self.assertIn('did not get installed', out)
+        self.assertIn('  Could not start install: no space', out)
         self.assertIn('gsi_tool wipe', out)
         self.assertNotIn('disable', self.p.get_state()['calls'])
+        self.assertFalse(self.copy.exists())
+
+    def test_the_script_does_not_start(self):
+        (self.p.state / 'no-setsid').write_text('')
+        rc, out = self.install(str(self.img), '64')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('did not start the install', out)
+        self.assertNotIn('install', self.p.get_state().get('calls', []))
         self.assertFalse(self.copy.exists())
 
     def test_the_phone_does_not_come_back(self):

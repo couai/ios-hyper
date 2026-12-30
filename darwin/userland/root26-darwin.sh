@@ -292,7 +292,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
 /hakios/lib/libhakios-clock.dylib SpringBoard chronod /Applications/
-/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
+/hakios/lib/libhakios-edgeback-app.dylib +edgeback Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd

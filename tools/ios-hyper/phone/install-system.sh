@@ -75,6 +75,13 @@ finish() {
 	out=$(ask 'gsi_tool status')
 	status=$(printf '%s\n' "$out" | grep -v '^rc=' | sed -n 1p) || status=
 	if [ "$status" != installed ]; then
+		out=$(ask "tail -c 600 $ILOG 2> /dev/null | tr '\\r' '\\n' | tail -n 6" | grep -v '^rc=') || out=
+		if [ -n "$out" ]; then
+			echo "install-system.sh: what gsi_tool said on the phone:"
+			printf '%s\n' "$out" | sed 's/^/  /'
+		else
+			echo "install-system.sh: gsi_tool left no word on the phone"
+		fi
 		ask "rm -f $TMP" > /dev/null
 		die "the DSU did not get installed (gsi_tool status: ${status:-nothing}). Clean up with: adb shell su -c 'gsi_tool wipe', then run install-system.sh again"
 	fi
@@ -151,7 +158,17 @@ rm -f $IPID
 EOF
 adb push "$said" "$ISCRIPT" > /dev/null || die "could not copy the install script to the phone"
 boot_before=$(su_ "cat /proc/sys/kernel/random/boot_id 2>/dev/null" | tr -d '\r[:space:]') || boot_before=
-su_ "setsid sh $ISCRIPT > /dev/null 2>&1 < /dev/null & echo install-started" > /dev/null || true
+# (2026-12-30) As adb's command ends, adbd kills what it started that has no session of its own yet: a script only just put in
+# the background never ran (#71: nothing installed, and no word why). So the command stays until the script has said its number.
+su_ "rm -f $IPID $IRC $ILOG" > /dev/null || true
+START="setsid sh $ISCRIPT > /dev/null 2>&1 < /dev/null & i=0
+while [ ! -s $IPID ] && [ ! -s $IRC ] && [ \$i -lt 20 ]; do sleep 0.5; i=\$((i + 1)); done
+if [ -s $IPID ] || [ -s $IRC ]; then echo install-started; else echo install-not-started; fi"
+case $(su_ "$START") in
+*install-not-started*)
+	su_ "rm -f $TMP $ISCRIPT" > /dev/null || true
+	die "the phone did not start the install's script: nothing was installed. Restart the phone, then run install-system.sh again" ;;
+esac                              # (nothing said: adb dropped; the loop below looks whether it runs)
 echo "install-system.sh: the install runs on the phone itself now; if adb drops it keeps going"
 shown=; missing=0; away=0
 while :; do

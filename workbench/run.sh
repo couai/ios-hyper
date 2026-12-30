@@ -49,6 +49,7 @@ run() {
 if [ "$TESTS" != arm ]; then
 echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
 outdated tools_test || { python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1; }
+outdated exec_inject_test || { python3 "$HERE/exec_inject_test.py" 2>&1 | tail -3 || failed=1; }
 outdated maintainers_test || { python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1; }
 outdated logcheck_test || { python3 "$HERE/logcheck_test.py" 2>&1 | tail -3 || failed=1; }
 outdated phone_day_test || { python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1; }
@@ -125,6 +126,8 @@ run tweak_order_test "$HERE/tweak_order_test.c"
 run ir_test -fsanitize=address,undefined "$HERE/ir_test.c"
 # the constant put into Swift's timers (components/clock/swift_clock.h)
 run swift_clock_test "$HERE/swift_clock_test.c"
+# which heading each control of "Add a Control" goes under (components/rear/sb_gallery.c)
+run sb_gallery_test -w -fsanitize=address,undefined "$HERE/sb_gallery_test.c"
 # Choicy's settings in the tweak loader, read from sample preferences (components/tweaks/choicy.h)
 run choicy_test "$HERE/choicy_test.c"
 
@@ -228,8 +231,11 @@ if ! outdated ramfs_flash_test; then
 	: > "$WORK/ramfs/stub/kern/thread.h"
 	: > "$WORK/ramfs/stub/sys/sysctl.h"
 	sed -n '/^#define RAMFS_MAX_NAME/,/^#include "ramfs_flash.h"/p' "$HERE/../fs/ramfs/ramfs.c" | sed '$d' > "$WORK/ramfs/ramfs_nodes.inc"
+	# (its reads too, function by function)
+	awk '/^ramfs_fetch\(|^ramfs_flash_run_len\(|^ramfs_read\(|^ramfs_pagein\(/ { print prev; on = 1 } { prev = $0 } on { print } on && /^}/ { on = 0 }' \
+	    "$HERE/../fs/ramfs/ramfs.c" > "$WORK/ramfs/ramfs_reads.inc"
 	echo "== ramfs_flash_test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" -std=gnu11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
+	if "$CC" -std=gnu11 -Wall -Wextra -O1 -pthread "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
 	    "$HERE/ramfs_flash_test.c" -o "$WORK/ramfs_flash_test"; then
 		scenarios "" "$WORK/ramfs_flash_test"
 	else

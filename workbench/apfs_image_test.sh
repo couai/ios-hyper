@@ -59,6 +59,20 @@ check() {
 	APFSCK='' APFS_TOOL=$WORK/apfs-tool APFS_FNVSUM=$WORK/fnvsum python3 "$APFS/check-image.py" "$@" |
 		grep -v "apfsck: not run" | sed "s|$WORK/||g"
 }
+# --plain names a file: that one is left as it is, and one whose name only begins the same is not
+cp "$in/sys/etc/big.txt" "$in/sys/etc/big.txt.2"
+python3 "$APFS/mkapfs.py" -o "$WORK/one.img" -z --plain etc/big.txt sys="$in/sys" > /dev/null
+python3 "$APFS/mkapfs.py" -o "$WORK/none.img" -z sys="$in/sys" > /dev/null
+check "$WORK/one.img" "$in/sys" || failed=1
+python3 - "$WORK/one.img" "$WORK/none.img" <<'PY' || failed=1
+import sys
+line = b'a line of text that compresses well\n'
+one, none = (open(p, 'rb').read().count(line) for p in sys.argv[1:])
+if one < 24000 or one > 26000 or none > 100:
+    sys.exit(f'FAIL: --plain with a file: {one} lines lie in the image as they are (25000 wanted), {none} without it')
+print('--plain with a file: only that file is left uncompressed')
+PY
+rm "$in/sys/etc/big.txt.2"
 check "$WORK/md1.img" "$in/sys" "$in/data" || failed=1
 check "$WORK/md0.img" "$in/md0" || failed=1
 

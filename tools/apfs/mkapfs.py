@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build an APFS container from directories: the port's own read-only volumes, as images.
 
-usage: mkapfs.py -o IMAGE [-z [--plain DIR]...] [--time SECONDS] [--slack BLOCKS] NAME=DIR[,manifest=FILE] [NAME=DIR ...]
+usage: mkapfs.py -o IMAGE [-z [--plain PATH]...] [--time SECONDS] [--slack BLOCKS] NAME=DIR[,manifest=FILE] [NAME=DIR ...]
 
 Each NAME=DIR becomes one volume of the container (volume 0 first), case-sensitive and
 normalization-insensitive like the Darwin volumes, unencrypted, read-only content laid out once.
@@ -290,7 +290,18 @@ def xfields(fields):
 class Volume:
     def __init__(self, index, name, root, compress, when, spool=None, plain=()):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
-        self.plain = tuple(d.strip('/') + '/' for d in plain)   # never compressed below these
+        plain_dirs, plain_files = [], []
+        for p in plain:
+            s = p.strip('/')
+            node = root
+            for part in s.split('/'):
+                node = node.children.get(part) if node is not None else None
+            if node is not None and not stat.S_ISDIR(node.mode):
+                plain_files.append(s)
+            else:
+                plain_dirs.append(s + '/')
+        self.plain_dirs = tuple(plain_dirs)
+        self.plain_files = frozenset(plain_files)
         self.index = index
         self.name = name
         self.root = root
@@ -352,7 +363,7 @@ class Volume:
             pool.shutdown()
 
     def is_plain(self, node):
-        return any(node.path.startswith(p) for p in self.plain)
+        return node.path in self.plain_files or any(node.path.startswith(p) for p in self.plain_dirs)
 
     def place(self, first_block):
         """Data in order of private id, each stream in one extent.  Returns the next free block."""
@@ -903,7 +914,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('-z', '--compress', action='store_true', help='zlib in the resource fork where it saves space')
-    ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
+    ap.add_argument('--plain', action='append', default=[], help='with -z: never compress this file, or what is under this directory')
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')

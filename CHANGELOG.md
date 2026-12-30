@@ -4,6 +4,7 @@ What changed on the phone since the first release, oldest first.
 
 ## 2026-12-13
 
+- Installing iOS's storage: the installer waits until the phone has really started it, and shows what the phone said when it fails (#71)
 - First public release: iOS 27
 - Faster start, without a black screen
 - Boot menu keeps logs after a crash
@@ -276,6 +277,12 @@ tags yet, so the current work is one section.
 
 - Search in Settings answers at once
 - Waits in Apple's apps no longer grow with the time since the start
+- Control Center: the controls for the rear screen and HyperOS are together under "Xiaomi"; Headphone Levels is there once
+- Apps from the App Store start with iOS's own saved start data again, unless Back gesture is on
+- Rows in a scrolled list no longer show another row's title
+- The speaker no longer switches off for a moment as a sound begins
+- The two fastest cores stop at 3.65 GHz instead of 4.61: half the power at the top (`scmi_prime_max=0`: as before)
+- The two fastest cores idle slower while the display is off (`scmi_prime_idle=0`: as before)
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
