@@ -2758,6 +2758,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fSameValid = false;
 		}
 	}
+	auto syncSurfaceForCPU = [](MiniIOSurface * surf) {
+		const uint32_t fence = surf != NULL ? surf->drawn : 0;
+
+		if (fence != 0 && fence != surf->cpuSynced) {
+			MiniIOSurfaceFlushPixels(surf);
+			surf->cpuSynced = fence;
+		}
+	};
 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
 	for (unsigned layer = 0; !direct && gYUV != 0 && layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
@@ -2769,6 +2777,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+		syncSurfaceForCPU(s);
 		if (drawYUV(s, src, dst)) {
 			fOver = true;
 			fStatVideo++;
@@ -2892,6 +2901,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			syncSurfaceForCPU(s);
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			if (layer == 0) {
