@@ -1131,7 +1131,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9419,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8558,6 +9210,8 @@ allow_unrestricted_subsystem_root(void)
+ #endif
+ }
+ 
++extern void hakios_jit_exec(struct proc *p);
++
+ static int
+ process_signature(proc_t p, struct image_params *imgp)
+ {
+@@ -8767,6 +9421,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1143,6 +1152,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (0 == error) {
  		/*
  		 * Update the new process's signature-dependent process state.
+@@ -8792,6 +9451,8 @@ done:
+ 	}
+ 
+ 	if (0 == error) {
++		hakios_jit_exec(p);     /* hakios: an application the owner allowed JIT (drivers/board/jit_apps.c) */
++
+ 		/* The process's code signature related properties are
+ 		 * fully set up, so this is an opportune moment to log
+ 		 * platform binary execution, if desired. */
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c

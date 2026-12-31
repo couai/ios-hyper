@@ -254,6 +254,16 @@ if ! outdated awdl_engine_test; then
 	fi
 fi
 
+# which programs may have JIT, and how the requests they make of a debugger are answered (drivers/board/jit_list.h)
+if ! outdated jit_list_test; then
+	echo "== jit_list_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=gnu11 -Wall -Wextra -Werror "${SANITIZE[@]}" "$HERE/jit_list_test.c" -o "$WORK/jit_list_test"; then
+		"$WORK/jit_list_test" || failed=1
+	else
+		failed=1
+	fi
+fi
+
 # plain C without the fake kernel, a scenario a process, on the host under the sanitizers and under qemu-aarch64 as the
 # drivers' tests are, with the maths library: the cameras' picture processor of Darwin's capture device
 # (components/camera/src/camera_isp.c) as libhakios-media builds it, and the WPA2 handshake of the Wi-Fi driver's object
