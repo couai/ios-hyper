@@ -101,6 +101,17 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 |---|---|
 | <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="Genshin Impact"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="Call of Duty: Mobile"> |
 
+### Emulators (JIT)
+
+Emulators run code that they make themselves, which iOS allows only with JIT. Turn it on for each app that needs it:
+
+1. Install the emulator, then open Settings > Xiaomi > JIT and turn it on there.
+2. Close the emulator and open it again. The switch counts from the app's next start.
+
+In Husk, also turn off Settings > Play without JIT. With it on, games stop with an error. Geometry Dash for Android ran well this way. Not solved yet: on our phone, Husk did not show its own window for adding an APK.
+
+JIT lowers the protection of the app it is on for, so turn it on only for apps you trust, and leave it off for games with anti-cheat.
+
 ## Not yet
 
 - Apple Intelligence. Siri has its look (`siri_look=0` turns that off), without the features behind it.
