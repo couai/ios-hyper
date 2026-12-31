@@ -291,6 +291,7 @@ tags yet, so the current work is one section.
 - Storage: the read cache leaves the kernel's private memory alone, and reading a mapped page never waits for a save (#80)
 - App Store: the download sign-in's code screen has a way back to the password and to the download account (#81)
 - Test builds: the log kept in storage (`ufs_klog=1`) is written each second at the start, and once more as the system stops (#79)
+- App Store: the download sign-in warns after several tries that did not work, before Apple locks the account (#73)
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
