@@ -2954,11 +2954,27 @@ ring_yield(uint32_t data)
 	ring(0);
 }
 
+/* push only the words [from, to) just emitted into `ring` out of the CPU cache (with dsb sy before WPTR goes out) */
+static void
+ring_to_memory(const struct gpu_block *ring, uint32_t from, uint32_t to)
+{
+	if (from < to) {
+		to_memory(ring->memory + (vm_offset_t)from * 4, (vm_size_t)(to - from) * 4);
+	} else if (from > to) {
+		to_memory(ring->memory + (vm_offset_t)from * 4, (vm_size_t)(RING_WORDS - from) * 4);
+		if (to != 0) {
+			to_memory(ring->memory, (vm_size_t)to * 4);
+		}
+	} else {
+		__asm__ volatile ("dsb sy");
+	}
+}
+
 /* the ring's new wptr to the core if it is the current ring and no switch is in flight (a6xx_flush), else for later */
 static void
-ring_flush(uint32_t r)
+ring_flush(uint32_t r, uint32_t from)
 {
-	to_memory(ring_blocks[r]->memory, ring_blocks[r]->size);
+	ring_to_memory(ring_blocks[r], from, *ring_ats[r]);
 	if (!preempt_in_flight() && cur_ring == r) {
 		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
 	} else {
@@ -3237,6 +3253,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	preempt_stat.submitted[r]++;
 
 	ring_select(r);
+	uint32_t ring_start = *ring_ats[r];
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	ring_pseudo_regs(r);
 	ring_command(CP_REG_TO_MEM, 3);
@@ -3292,7 +3309,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring(MARKER_IFPC_ON);
 	ring_yield(1);
 	ring_select(0);
-	ring_flush(r);
+	ring_flush(r, ring_start);
 	preempt_trigger();
 	lck_mtx_unlock(preempt_lock);
 	thread_wakeup((event_t)&preempt_poller);
@@ -3373,6 +3390,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (++fence == 0) {
 		fence = 1;
 	}
+	uint32_t ring_start = ring_at;
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	times_pid[fence % TIMES] = proc_selfpid();
 	ring_time(fence, 0);
@@ -3412,7 +3430,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
-	to_memory(core_ring.memory, core_ring.size);
+	ring_to_memory(&core_ring, ring_start, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
 	gov_submitted();
 	return fence;
