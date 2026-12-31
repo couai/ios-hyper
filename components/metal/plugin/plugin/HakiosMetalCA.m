@@ -2429,6 +2429,28 @@ hm_boot_arg_set(const char *what)
 }
 
 /*
+ * (2026-12-30, #69 by jiuyan660) The programs whose Metal is NativeMetal V2 (UniXNU's NativeMetal: AIR -> NIR -> ir3 ->
+ * the GPU's own packets, no Vulkan between; external/nativemetal): boot-arg metal_nm_procs=NAME[,NAME...], none
+ * without it. An experiment: many of the things Metal can do are drawn wrong or refused still, and there are no mesh or tile
+ * shaders, no tessellation, no binary archives. Never the window server.
+ */
+static bool
+hm_nm_wanted(const char *name)
+{
+	static const char key[] = "metal_nm_procs=";
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (name == NULL || hm_window_server() || hm_native_wanted(name) ||
+	    sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	at = strstr(args, key);
+	return at != NULL && hm_listed(at + sizeof(key) - 1, name);
+}
+
+/*
  * (hakios frames, 2026-11-28) An application's CAMetalLayer drawables, counted -- apps that draw through a CAMetalLayer (Subway
  * Surfers, Angry Birds, Maps) froze after their first frames: black, or the main thread hung (0x8badf00d). On 24A437 a drawable
  * comes back to the layer's pool (CAMetalLayer.mm, get_unused_drawable) only when BOTH the app let its CAMetalDrawable go
@@ -3076,6 +3098,27 @@ hm_own_cache_dir(const char *dir)
 				hm_gl_wait();   /* (not from an objc_addLoadImageFunc: that holds the runtime's lock, which objc_getClass takes) */
 			});
 		}
+	}
+	/* NativeMetal V2 in the programs named for it (hm_nm_wanted); without a device of its own the road below, as ever */
+	if (hm_nm_wanted(getprogname())) {
+		static void *(*create)(io_service_t);
+		static dispatch_once_t once;
+		id device = nil;
+
+		dispatch_once(&once, ^{
+			void *library = dlopen("/hakios/lib/libNativeAdrenoMetalV2.dylib", RTLD_LOCAL | RTLD_NOW);
+
+			create = library != NULL ? (void *(*)(io_service_t))dlsym(library, "nm_v2_create_device_for_hakios") : NULL;
+			if (create == NULL) {
+				hm_print("nativemetal: not loaded: %s\n", dlerror() ?: "?");
+			}
+		});
+		if (create != NULL && (device = (id)create(port)) != nil) {
+			hm_print("device: %s (NativeMetal V2, %s) in %s\n", [[device name] UTF8String], object_getClassName(device), getprogname());
+			hmd_install();
+			return (HakiosMetalDevice *)device;     /* (retained already) */
+		}
+		hm_print("nativemetal: no device in %s: metal2vulkan's\n", getprogname());
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */

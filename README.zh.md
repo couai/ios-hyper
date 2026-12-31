@@ -93,6 +93,17 @@ Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以�
 |---|---|
 | <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="原神"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="使命召唤手游"> |
 
+### 模拟器（JIT）
+
+模拟器需要运行自己生成的代码，iOS 只有在开启 JIT 时才允许。请为需要的 App 单独开启：
+
+1. 安装模拟器，然后打开“设置”>“Xiaomi”>“JIT”，为它打开开关。
+2. 关闭并重新打开模拟器。更改在下次打开该 App 时生效。
+
+在 Husk 中，还需关闭设置里的“Play without JIT”。打开它时，游戏会报错退出。Android 版 Geometry Dash 按此方法运行良好。尚未解决：在我们的手机上，Husk 自己的添加 APK 窗口没有出现。
+
+JIT 会降低该 App 的安全保护，请仅为你信任的 App 开启；带有反作弊的游戏请保持关闭。
+
 ## 尚未支持
 
 - Apple 智能。Siri 已有其外观（`siri_look=0` 可关闭），但没有背后的功能。

@@ -70,7 +70,7 @@ the speakers are off on it for now; Bluetooth audio is not affected. [What diffe
 | Rear display | The second screen on the back: now playing (music), timer, clock, charging; a Control Center button (tap: on/off, hold: brightness); touch gestures on the rear screen. Mirroring the main screen to it for games is there, off by default (`rear_mirror=2`) |
 | Graphics | The Adreno 840 through Mesa's Turnip (Vulkan): iOS's interface and apps draw with Metal; OpenGL ES apps and games through Mesa's zink |
 | Wi-Fi | The phone's WCN7880 through Linux's ath12k driver and UniXNU's Peach core: joins saved networks by itself after a reset of the Wi-Fi chip; 5 GHz first, with Wi-Fi 6 on 80 MHz |
-| AirDrop | Sending to and receiving from a Mac or an iPhone nearby, over the Wi-Fi chip's second radio while Wi-Fi stays connected on 2.4 GHz; not yet while Wi-Fi is on 5 GHz (`nw_pk_5ghz=0` keeps Wi-Fi on 2.4 GHz). Devices meet with an AirDrop code the first time. New: off unless built with `BOOT_ARGS_EXTRA="awdl=1 nw_pk_5ghz=0"`; about 450 KB/s to a Mac |
+| AirDrop | Sending to and receiving from a Mac or an iPhone nearby, over the Wi-Fi chip's second radio while Wi-Fi stays connected on 2.4 GHz; not yet while Wi-Fi is on 5 GHz |
 | Bluetooth | Pairing; Mirroring; Audio to headphones and speakers; Keyboard and controller support |
 | Calls | VoLTE: incoming and outgoing calls, answer, hang up, speakerphone |
 | Cellular | Mobile data (5G/LTE); Sending and receiving SMS through Messages; Cellular and Personal Hotspot rows in Settings |
@@ -84,14 +84,14 @@ the speakers are off on it for now; Bluetooth audio is not affected. [What diffe
 | Files | The Files app with persistent storage (On My iPhone) and Recently Deleted |
 | Apps | Decrypted IPAs install directly through an option in wiggle mode on the home screen |
 | Siri | Ask by voice and Siri answers out loud, opens apps and sets timers and alarms, with iOS 27's new look: the light around the screen and the new Siri page in Settings |
-| App Store | Apple's own App Store, right on the phone: sign in on Apple's own page, then get, install and update apps with your Apple ID. Apps you already own show the cloud button. The first download asks you to sign in once more; protected apps open with your own decryption key ([guide](Documentation/appleid-setup-guide.md)) |
+| App Store | Apple's own App Store, right on the phone: sign in on Apple's own page, then get, install and update apps with your Apple ID. Apps you already own show the cloud button. Protected apps open with your own decryption key ([guide](Documentation/appleid-setup-guide.md)) |
 | iCloud | Sign in with your Apple ID directly on the phone, on Apple's own sign-in page. Syncing (Notes, Photos) is not there yet |
 
 ## Games
 
 iOS games draw with Metal or with OpenGL ES. On this phone both end up on the Adreno 840 through Mesa's Turnip. All four games below run smoothly at their default frame rates. Several other games were tested and run flawlessly as well, including PUBG Mobile, Hungry Shark Evolution, Roblox, Angry Birds and Subway Surfers.
 
-WARNING: Delta Force suspended my account instantly due to the unusual environment and their strict anti-cheat during testing.
+WARNING: Delta Force suspended my account instantly due to the unusual environment and their strict anti-cheat during testing. Surprisingly, my account on PUBG was sequentially banned as well a week after having played. Beware of playing online games as their anti-cheat detects your jailbroken environment which could trigger an account suspension.
 
 | **Geometry Dash** · OpenGL ES | **Minecraft** · OpenGL ES |
 |---|---|
@@ -101,13 +101,23 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 |---|---|
 | <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="Genshin Impact"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="Call of Duty: Mobile"> |
 
+### Emulators (JIT)
+
+Emulators run code that they make themselves, which iOS allows only with JIT. Turn it on for each app that needs it:
+
+1. Install the emulator, then open Settings > Xiaomi > JIT and turn it on there.
+2. Close the emulator and open it again. The switch counts from the app's next start.
+
+In Husk, also turn off Settings > Play without JIT. With it on, games stop with an error. Geometry Dash for Android ran well this way. Not solved yet: on our phone, Husk did not show its own window for adding an APK.
+
+JIT lowers the protection of the app it is on for, so turn it on only for apps you trust, and leave it off for games with anti-cheat.
+
 ## Not yet
 
-- Apple Intelligence. Siri has its look (`siri_look=0` turns that off), without the features behind it.
-- iCloud syncing.
-- Pedometer (step counting), NFC reader.
+- Apple Intelligence
+- iCloud syncing
+- Pedometer (step counting), NFC reader
 - CarPlay, Touch ID
-- Dual SIM support
 
 ## Layout
 
