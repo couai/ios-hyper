@@ -178,6 +178,23 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642
   (0x06060010) needs its registers checked against `a6xx.hpp` before it is let through.
 
+## NativeMetal V2: without Vulkan (an experiment)
+
+UniXNU's NativeMetal takes Apple's shader code through Mesa's compiler straight to the GPU's own packets, without
+metal2vulkan and Turnip between. jiuyan660 brought it to iOS 27 and the Adreno 840 (#69). It is there for whoever wants
+to work on it; every program keeps metal2vulkan unless it is named.
+
+- Build with `NATIVEMETAL=1 ./ios-hyper-build.sh`: `external/nativemetal/build.sh` makes `libNativeAdrenoMetalV2.dylib`,
+  a few MB more in the small image.
+- Name the programs in the boot line: `BOOT_ARGS_EXTRA="metal_nm_procs=NAME,NAME"`. Never the window server.
+- In the log, `device: ... (NativeMetal V2, ...) in NAME` says that a program has it. If it cannot be opened, the program
+  gets metal2vulkan as before.
+
+Where it stands (Xiaomi 17 Pro Max, 2026-12-30, one run of our Metal test app): 71 of 137 checks passed, where
+metal2vulkan passes 129 to 130. Blending, culling, vertex layouts, stencil and MPS were among the failures, and seven
+results changed between two passes. Mesh and tile shaders, tessellation and binary archives are missing. No game has been
+tried with it here.
+
 ## The first generation
 
 `components/metal/src/metal_driver.m` and `components/metal/tools/mesa/air` are the Gallium-based plug-in and its front end

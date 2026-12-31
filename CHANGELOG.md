@@ -292,6 +292,8 @@ tags yet, so the current work is one section.
 - App Store: the download sign-in's code screen has a way back to the password and to the download account (#81)
 - Test builds: the log kept in storage (`ufs_klog=1`) is written each second at the start, and once more as the system stops (#79)
 - App Store: the download sign-in warns after several tries that did not work, before Apple locks the account (#73)
+- For developers: NativeMetal V2, a Metal driver without Vulkan between, as an experiment. Only in builds with `NATIVEMETAL=1`, and only
+  for the programs named in `metal_nm_procs=` (#69)
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

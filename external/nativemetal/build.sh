@@ -1,14 +1,14 @@
 #!/bin/bash
 # external/nativemetal/build.sh: UniXNU/NativeMetal (iceland/a840-main) direct AIR->NIR->IR3->PM4
-# GPU driver for Adreno 840 (boot-arg metal_nm=1; zero Vulkan/Turnip).
+# GPU driver for Adreno 840, an experiment beside metal2vulkan (ios-hyper-build.sh builds it with NATIVEMETAL=1).
 #   -> $OBJ/libNativeAdrenoMetalV2.dylib (copied into /hakios/lib/ by root26-darwin.sh and loaded
-#      on demand by HakiosMetal.bundle when metal_nm=1 / metal_nm_procs=...).
+#      on demand by HakiosMetal.bundle in the programs boot-arg metal_nm_procs=NAME,NAME names).
 # Needs first: external/turnip/build.sh (provides Mesa 85fda3b NIR/IR3 static archives under $EXT/turnip/build/tu).
 set -euo pipefail
 export DARWIN_LD=/nonexistent-use-lld
 # shellcheck source=../lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
-ext_need llvm sdk ldid cargo
+ext_need llvm sdk ldid cargo git
 
 MESA_SRC=$EXT/turnip/mesa
 MESA_BLD=$EXT/turnip/build/tu
@@ -17,7 +17,7 @@ MESA_BLD=$EXT/turnip/build/tu
 
 RECIPE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NM_URL=https://github.com/zhangxucheng018/NativeMetal.git
-NM_COMMIT=5620c19
+NM_COMMIT=5620c1960cfd2d2fb6588a87cbf409ea61e52134
 NM_ROOT=$EXT/nativemetal
 NM_SRC=$NM_ROOT/NativeMetal
 NM_BLD=$NM_ROOT/build
@@ -25,27 +25,8 @@ PATCH=$RECIPE_DIR/nativemetal-a840-ios27.patch
 
 mkdir -p "$NM_ROOT" "$NM_BLD/pm4" "$NM_BLD/air" "$NM_BLD/objc" "$NM_BLD/ios_shim/IOSurface" "$NM_BLD/ios_shim/mach"
 
-if [ ! -d "$NM_SRC/.git" ]; then
-	if [ -d "$EXT/nativemetal-m1/NativeMetal/.git" ]; then
-		git clone --no-hardlinks "$EXT/nativemetal-m1/NativeMetal" "$NM_SRC"
-		(cd "$NM_SRC" && git checkout -f "$NM_COMMIT" && git clean -fdx)
-	else
-		git clone --depth 1 --branch iceland/a840-main "$NM_URL" "$NM_SRC"
-	fi
-fi
-
-# Apply our iOS 27 HakiosGPU patch idempotently whenever the patch changes
-PATCH_STAMP=$NM_BLD/.patch.sha256
-CUR_HASH=$(sha256sum "$PATCH" | awk '{print $1}')
-if [ ! -f "$PATCH_STAMP" ] || [ "$(cat "$PATCH_STAMP")" != "$CUR_HASH" ]; then
-	(
-		cd "$NM_SRC"
-		git reset --hard "$NM_COMMIT"
-		git clean -fdx
-		git apply "$PATCH"
-	)
-	echo "$CUR_HASH" > "$PATCH_STAMP"
-fi
+ext_git "$NM_URL" "$NM_COMMIT" "$NM_SRC" "$PATCH"
+PATCH_STAMP=$NM_SRC.patched
 
 # Generate iPhoneOS 16.5 SDK compile-time shims for iOS 17/18/27 Metal APIs
 SHIM=$NM_BLD/ios_shim

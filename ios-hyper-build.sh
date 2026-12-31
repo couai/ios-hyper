@@ -171,6 +171,12 @@ step_external() {
 		echo "--- $r"
 		bash "$REPO/$r"
 	done
+	if [ "${NATIVEMETAL:-0}" = 1 ]; then
+		echo "--- external/nativemetal/build.sh"
+		bash "$REPO/external/nativemetal/build.sh"
+	else
+		rm -f "$OBJ/libNativeAdrenoMetalV2.dylib"
+	fi
 }
 
 step_small() {
