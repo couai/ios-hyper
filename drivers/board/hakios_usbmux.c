@@ -62,14 +62,20 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	int last_active = -1;
 	uint64_t last_orient_switch_ns = 0;
+	uint64_t last_traffic_ns = 0;
 
 	for (;;) {
-		int active = qcom_usb_mux_active();
-		int busy = active || qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
-		    qcom_usb_debug_poll_active();
+		int active, pace_ms;
 		int live_reverse = -1, used_reverse = -1;
+		uint64_t worker_now, worker_now_ns;
 
 		qcom_usb_debug_poll();
+		clock_get_uptime(&worker_now);
+		absolutetime_to_nanoseconds(worker_now, &worker_now_ns);
+		/* (poll_active() also says so for 50 ms after anything moved, in either direction) */
+		if (qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 || qcom_usb_debug_poll_active()) {
+			last_traffic_ns = worker_now_ns;
+		}
 		if (qcom_usb_ss_orientation_mismatch(&live_reverse, &used_reverse)) {
 			uint64_t now, now_ns;
 
@@ -97,10 +103,15 @@ usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) != 0u) {
 			continue;
 		}
-		/* Active USB traffic: 1 ms pacing; idle: 20 ms; the cable out: 250 ms (a computer waits seconds for a first answer) */
+		/*
+		 * USB traffic, and a second after it: every 1 ms. A computer that is connected and quiet: every 10 ms. None: 20 ms;
+		 * the cable out: 250 ms (a computer waits seconds for a first answer).
+		 */
+		pace_ms = last_traffic_ns != 0 && worker_now_ns - last_traffic_ns < NSEC_PER_SEC ? 1 :
+		    active ? 10 : hakios_cable_seen() == 0 ? 250 : 20;
 		lck_mtx_lock(&usbmux_worker_lock);
 		if (__atomic_exchange_n(&usbmux_worker_kick, 0u, __ATOMIC_ACQ_REL) == 0u) {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = (busy ? 1 : hakios_cable_seen() == 0 ? 250 : 20) * 1000 * 1000 };
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = pace_ms * 1000 * 1000 };
 			(void)msleep((void *)&usbmux_worker_kick, &usbmux_worker_lock, PZERO, "hkusbmux_wk", &ts);
 		}
 		lck_mtx_unlock(&usbmux_worker_lock);
