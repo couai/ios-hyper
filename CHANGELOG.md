@@ -301,6 +301,8 @@ tags yet, so the current work is one section.
   UEFI no longer looks for other systems first. Needs a newly built boot image
 - The UEFI drew its log where nobody sees it and emptied 43 MB of cache after every message. It no longer does: the Xiaomi 17
   Pro Max was in iOS 42 s after its logo instead of 63 s. Needs a newly built boot image
+- iOS's home screen no longer waits 8 s at every start: 37 s from the phone's logo to iOS with both. The wait was for a system
+  that forgot its applications at every start; iOS 27 keeps them
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
