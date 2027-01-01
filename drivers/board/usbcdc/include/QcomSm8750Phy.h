@@ -25,6 +25,23 @@
 #define QUD_SM8750_CMD_DB_BASE      0x81c60000ULL
 #define QUD_SM8750_CMD_DB_BYTES     0x00020000u
 
+/* SM8850/canoe TCSRCC USB reference-clock gate (separate from the SM8750 TCSR block). */
+#define QUD_SM8850_TCSRCC_BASE      0x01fd5044ULL
+#define QUD_SM8850_TCSRCC_MMIO_PHYS 0x01fd5000ULL
+#define QUD_SM8850_TCSRCC_MMIO_BYTES 0x00001000u
+#define QUD_SM8850_TCSRCC_USB2_CLKREF_OFF 0x18u
+#define QUD_SM8850_TCSRCC_USB3_CLKREF_OFF 0x08u
+
+/* SM8850/canoe RPMh: apps_rsc DRV2 (0x18920000) and the command database. */
+#define QUD_SM8850_RSC_DRV2_BASE     0x18920000ULL
+#define QUD_SM8850_RSC_DRV2_BYTES    0x00010000u
+#define QUD_SM8850_CMD_DB_BASE       0x81c60000ULL
+#define QUD_SM8850_CMD_DB_BYTES      0x00020000u
+
+/* SM8850 TLMM GPIO60 (the USB3 port-select/torien pin). */
+#define QUD_SM8850_TLMM_GPIO60_BASE  0x0f13c000ULL
+#define QUD_SM8850_TLMM_GPIO60_BYTES 0x00001000u
+
 typedef struct {
     int  (*read32)(void *cookie, uint64_t address, uint32_t *value);
     int  (*write32)(void *cookie, uint64_t address, uint32_t value);
@@ -56,6 +73,19 @@ typedef struct {
     uint32_t final_ss_pcs;
     uint32_t final_pipe_cbcr;
     uint32_t lane_reverse;
+    uint32_t typec_ctrl;
+    uint32_t phy_mode_ctrl;
+    uint32_t vdda_phy_addr;
+    uint32_t vdda_pll_addr;
+    uint32_t init_gcc_aux;
+    uint32_t init_gcc_com_aux;
+    uint32_t pipe_cbcr_after_enable;
+    uint32_t rsc_id;
+    uint32_t gpio60_cfg;
+    uint32_t gpio60_io;
+    uint32_t pll_ready_status;
+    uint32_t pll_cmn_status;
+    uint32_t pipe_mux;
 } QCOM_SM8750_PHY_DIAG;
 
 /**
@@ -64,6 +94,10 @@ typedef struct {
  * bits while DWC3 is halted.
  */
 QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *platform,
+                                            QCOM_SM8750_PHY_DIAG *diag);
+
+/* SM8850/canoe: wake only the QMP USB3 PHY. The eUSB2 HS PHY and its rails are inherited. */
+QCOM_SM8750_PHY_RESULT QcomSm8850UsbSsPhyInit(const QCOM_SM8750_PHY_PLATFORM *platform,
                                             QCOM_SM8750_PHY_DIAG *diag);
 
 /**

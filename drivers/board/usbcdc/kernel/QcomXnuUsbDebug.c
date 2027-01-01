@@ -7,6 +7,7 @@
 #include "QcomUsbControl.h"
 #include "QcomUsbScreenshot.h"
 #include "../usb/Dwc3.h"
+#include "../usb/Dwc3Regs.h"
 #include "../usb/UsbCdcNcm.h"
 #include "../usb/UsbMtp.h"
 #include "../soc/QcomUsbQualify.h"
@@ -25,6 +26,13 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size);
 #endif
 #ifndef QUD_LOADER_RETURN_REBOOT
 #define QUD_LOADER_RETURN_REBOOT 0
+#endif
+#ifndef QUD_SM8850_PHY_WAKE
+#define QUD_SM8850_PHY_WAKE 0
+#endif
+#if QUD_SM8850_PHY_WAKE
+static QCOM_SM8750_PHY_DIAG sm8850_ss_phy_last_diag;
+static int sm8850_ss_phy_last_result = -1;
 #endif
 #include <kern/cpu_number.h>
 #include <kern/processor.h>
@@ -47,6 +55,10 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size);
 #define PHY_MAP_BYTES 0x1000u
 #define USB_HALTED (1u << 22)
 #define USB_HS_PHY_CTRL QUD_QSCRATCH_HS_PHY_CTRL_OFFSET
+/* SM8850 QSCRATCH registers (dwc3-msm-core.c): GENERAL_CFG +0x08, SS_PHY_CTRL +0x30. */
+#define USB_QSCRATCH_GEN_CFG   0xf8808u
+#define USB_QSCRATCH_SS_CTRL   0xf8830u
+#define USB_SS_LANE0_PWR_PRESENT (1u << 24)
 #define USB_SW_VBUS_MASK QUD_QSCRATCH_VBUS_MASK
 #define COUNTER_MAX_FREQUENCY UINT64_C(1000000000)
 #define CONTROL_PE_RESTART_CPU 1u
@@ -830,13 +842,13 @@ static int validate_static_pages(const uint8_t *arena, size_t arena_bytes, uint6
     return 1;
 }
 
-#if QUD_SM8750_PHY_WAKE
+#if QUD_SM8750_PHY_WAKE || QUD_SM8850_PHY_WAKE
 static struct {
     uint64_t phys;
     uint64_t bytes;
     int wcomb;
     vm_offset_t va;
-} sm8750_wins[10] = {
+} sm8750_wins[] = {
     { QUD_SM8750_GCC_BASE,         QUD_SM8750_GCC_BYTES,         0, 0 },
     { QUD_SM8750_DWC3_BASE,        USB_BYTES,                    0, 0 },
     { QUD_SM8750_EUD_BASE,         QUD_SM8750_EUD_BYTES,         0, 0 },
@@ -846,7 +858,13 @@ static struct {
     { QUD_SM8750_TLMM_GPIO61_BASE, QUD_SM8750_TLMM_GPIO61_BYTES, 0, 0 },
     { QUD_SM8750_TCSR_CC_BASE,     QUD_SM8750_TCSR_CC_BYTES,     0, 0 },
     { QUD_SM8750_RSC_DRV2_BASE,    QUD_SM8750_RSC_DRV2_BYTES,    0, 0 },
-    { QUD_SM8750_CMD_DB_BASE,      QUD_SM8750_CMD_DB_BYTES,      1, 0 }
+    { QUD_SM8750_CMD_DB_BASE,      QUD_SM8750_CMD_DB_BYTES,      1, 0 },
+#if QUD_SM8850_PHY_WAKE
+    { QUD_SM8850_TCSRCC_MMIO_PHYS, QUD_SM8850_TCSRCC_MMIO_BYTES, 0, 0 },
+    { QUD_SM8850_RSC_DRV2_BASE,   QUD_SM8850_RSC_DRV2_BYTES,    0, 0 },
+    { QUD_SM8850_CMD_DB_BASE,     QUD_SM8850_CMD_DB_BYTES,      1, 0 },
+    { QUD_SM8850_TLMM_GPIO60_BASE, QUD_SM8850_TLMM_GPIO60_BYTES, 0, 0 }
+#endif
 };
 
 static volatile uint32_t *sm8750_phy_mmio(uint64_t address)
@@ -897,11 +915,8 @@ static int sm8750_phy_write(void *cookie, uint64_t address, uint32_t value)
     return 1;
 }
 
-static int sm8750_wake_phy(uint64_t daif, QCOM_SM8750_PHY_DIAG *diag)
+static int sm8750_map_phy_windows(uint64_t daif, QCOM_SM8750_PHY_DIAG *diag)
 {
-    QCOM_SM8750_PHY_PLATFORM phy_plat;
-    QCOM_SM8750_PHY_RESULT res;
-
     sm8750_wins[0].va = native.gcc_va;
     sm8750_wins[1].va = native.usb_va;
     for (unsigned i = 2; i < sizeof(sm8750_wins) / sizeof(sm8750_wins[0]); ++i) {
@@ -917,6 +932,15 @@ static int sm8750_wake_phy(uint64_t daif, QCOM_SM8750_PHY_DIAG *diag)
             return (int)QSM8750_PHY_ERR_IO;
         }
     }
+    return 0;
+}
+
+static int sm8750_wake_phy(uint64_t daif, QCOM_SM8750_PHY_DIAG *diag)
+{
+    QCOM_SM8750_PHY_PLATFORM phy_plat;
+    QCOM_SM8750_PHY_RESULT res;
+    int map = sm8750_map_phy_windows(daif, diag);
+    if (map) return map;
     phy_plat.read32 = sm8750_phy_read;
     phy_plat.write32 = sm8750_phy_write;
     phy_plat.cookie = 0;
@@ -924,7 +948,23 @@ static int sm8750_wake_phy(uint64_t daif, QCOM_SM8750_PHY_DIAG *diag)
     res = QcomSm8750UsbPhyWake(&phy_plat, diag);
     return (int)res;
 }
-#endif /* QUD_SM8750_PHY_WAKE */
+
+#if QUD_SM8850_PHY_WAKE
+static int sm8850_wake_ss_phy(uint64_t daif, QCOM_SM8750_PHY_DIAG *diag)
+{
+    QCOM_SM8750_PHY_PLATFORM phy_plat;
+    QCOM_SM8750_PHY_RESULT res;
+    int map = sm8750_map_phy_windows(daif, diag);
+    if (map) return map;
+    phy_plat.read32 = sm8750_phy_read;
+    phy_plat.write32 = sm8750_phy_write;
+    phy_plat.cookie = 0;
+    phy_plat.delay_us = delay_us;
+    res = QcomSm8850UsbSsPhyInit(&phy_plat, diag);
+    return (int)res;
+}
+#endif
+#endif /* QUD_SM8750_PHY_WAKE || QUD_SM8850_PHY_WAKE */
 
 int qcom_usb_debug_init(void)
 {
@@ -3203,6 +3243,49 @@ int qcom_usb_mux_tx_idle(void)
 
 int qcom_usb_mux_enabled(void)      { return (int)__atomic_load_n(&usb_mux_enabled_flag, __ATOMIC_ACQUIRE); }
 int qcom_usb_mux_active(void)       { return (int)__atomic_load_n(&usb_mux_active_flag, __ATOMIC_ACQUIRE); }
+int qcom_usb_host_attached(void)
+{
+    return native.core_initialized && native.core && dwc3_host_attached(native.core);
+}
+
+/*
+ * True when the host is attached at USB2 speed but the QMP PHY's latched
+ * SuperSpeed lane orientation no longer matches the live Type-C GPIO60.
+ *
+ * The PHY is initialized before the charger firmware has necessarily settled
+ * GPIO60, and connector changes after boot do not reinitialize it.  Reading
+ * the live pin here lets the USB worker reinitialize the PHY with the correct
+ * lane before asking the host to enumerate again.  A USB2-only port or cable
+ * still settles at HS, but with the direction now matching, so this does not
+ * loop.
+ */
+int
+qcom_usb_ss_orientation_mismatch(int *live_reverse, int *used_reverse)
+{
+#if QUD_SM8850_PHY_WAKE
+    volatile uint32_t *gpio;
+    int live, used;
+
+    if (live_reverse) *live_reverse = -1;
+    if (used_reverse) *used_reverse = -1;
+    if (!native.core_initialized || !native.core) return 0;
+    if (qcom_usb_get_mode() != QCOM_USB_MODE_APPLE) return 0;
+    if (!dwc3_host_attached(native.core) || dwc3_superspeed_active(native.core)) return 0;
+    gpio = sm8750_phy_mmio(QUD_SM8850_TLMM_GPIO60_BASE + 4u);
+    if (!gpio) return 0;
+    barrier(0);
+    live = (int)(*gpio & 1u);
+    barrier(0);
+    used = (int)sm8850_ss_phy_last_diag.lane_reverse;
+    if (live_reverse) *live_reverse = live;
+    if (used_reverse) *used_reverse = used;
+    return live != used;
+#else
+    (void)live_reverse;
+    (void)used_reverse;
+    return 0;
+#endif
+}
 uint32_t qcom_usb_mux_max_packet(void) { return __atomic_load_n(&usb_mux_mps_cached, __ATOMIC_ACQUIRE); }
 uint32_t qcom_usb_mux_generation(void) { return __atomic_load_n(&usb_mux_gen_cached, __ATOMIC_ACQUIRE); }
 
@@ -3663,6 +3746,59 @@ void qcom_usb_debug_get_status(struct qcom_usb_debug_status *status)
     bytes_copy(status, &native.status, sizeof(*status)); release(flags);
 }
 
+void qcom_usb_link_get_diag(qcom_usb_link_diag *out)
+{
+    struct dwc3_init_diag dg;
+    if (!out) return;
+    bytes_zero(out, sizeof(*out));
+    if (!native.core_initialized || !native.core) return;
+    out->ss_capable = (uint32_t)dwc3_superspeed_capable(native.core);
+    out->super_speed = (uint32_t)dwc3_superspeed_active(native.core);
+    out->link_speed_mbps = dwc3_link_speed_mbps(native.core);
+    out->dcfg = core_read(0, DWC3_DCFG);
+    out->dsts = core_read(0, DWC3_DSTS);
+    out->gusb3pipectl = core_read(0, DWC3_GUSB3PIPECTL(0));
+    out->gctl = core_read(0, DWC3_GCTL);
+#if QUD_SM8850_PHY_WAKE
+    out->qscratch_gen = core_read(0, USB_QSCRATCH_GEN_CFG);
+    out->qscratch_hs = core_read(0, USB_HS_PHY_CTRL);
+    out->qscratch_ss = core_read(0, USB_QSCRATCH_SS_CTRL);
+#endif
+    dwc3_get_init_diag(native.core, &dg);
+    out->ncm_enabled = dg.ncm_enabled;
+    out->ncm_disable_reason = dg.ncm_disable_reason;
+    out->mtp_enabled = dg.mtp_enabled;
+    out->mtp_disable_reason = dg.mtp_disable_reason;
+    out->ram_depth = dg.ram_depth;
+    out->mdbytes = dg.mdbytes;
+    out->txf7_before = dg.txf7_before;
+    out->txf7_after = dg.txf7_after;
+    out->txf8_before = dg.txf8_before;
+    out->txf8_after = dg.txf8_after;
+#if QUD_SM8850_PHY_WAKE
+    out->ss_phy_result = (uint32_t)sm8850_ss_phy_last_result;
+    out->ss_phy_stage = sm8850_ss_phy_last_diag.stage;
+    out->ss_phy_sub = (uint32_t)sm8850_ss_phy_last_diag.suberror;
+    out->ss_phy_init_pcs = sm8850_ss_phy_last_diag.init_ss_pcs;
+    out->ss_phy_pcs = sm8850_ss_phy_last_diag.final_ss_pcs;
+    out->ss_phy_init_pipe = sm8850_ss_phy_last_diag.init_pipe_cbcr;
+    out->ss_phy_pipe = sm8850_ss_phy_last_diag.final_pipe_cbcr;
+    out->ss_phy_typec = sm8850_ss_phy_last_diag.typec_ctrl;
+    out->ss_phy_mode = sm8850_ss_phy_last_diag.phy_mode_ctrl;
+    out->ss_phy_vdda_phy = sm8850_ss_phy_last_diag.vdda_phy_addr;
+    out->ss_phy_vdda_pll = sm8850_ss_phy_last_diag.vdda_pll_addr;
+    out->ss_phy_aux = sm8850_ss_phy_last_diag.init_gcc_aux;
+    out->ss_phy_com_aux = sm8850_ss_phy_last_diag.init_gcc_com_aux;
+    out->ss_phy_pipe_en = sm8850_ss_phy_last_diag.pipe_cbcr_after_enable;
+    out->ss_phy_rsc = sm8850_ss_phy_last_diag.rsc_id;
+    out->ss_phy_pll_c_ready = sm8850_ss_phy_last_diag.pll_ready_status;
+    out->ss_phy_pll_cmn = sm8850_ss_phy_last_diag.pll_cmn_status;
+    out->ss_phy_pipe_mux = sm8850_ss_phy_last_diag.pipe_mux;
+    out->ss_phy_gpio60_cfg = sm8850_ss_phy_last_diag.gpio60_cfg;
+    out->ss_phy_gpio60_io = sm8850_ss_phy_last_diag.gpio60_io;
+#endif
+}
+
 int qcom_usb_debug_is_suspended(void)
 {
     return __atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE) != 0u;
@@ -3689,7 +3825,7 @@ static void build_active_identity(uint32_t mode, struct dwc3_identity *out, uint
         out->manufacturer = "Apple Inc.";
         out->product = "iPhone";
         out->serial = usb_apple_serial;
-        *flags_out = DWC3_INIT_FLAG_APPLE_MODE |
+        *flags_out = DWC3_INIT_FLAG_APPLE_MODE | DWC3_INIT_FLAG_SUPERSPEED |
                      (__atomic_load_n(&usb_apple_ncm_enable, __ATOMIC_ACQUIRE) ?
                       DWC3_INIT_FLAG_APPLE_NCM : 0u);
     } else {
@@ -3949,8 +4085,33 @@ int qcom_usb_mode_switch_finish(uint32_t mode)
     platform.trace = core_trace;
 
     build_active_identity(target_mode, &identity, &init_flags);
+#if QUD_SM8850_PHY_WAKE
+    if (target_mode == QCOM_USB_MODE_APPLE) {
+        int ss_res = sm8850_wake_ss_phy(flags, &sm8850_ss_phy_last_diag);
+        sm8850_ss_phy_last_result = ss_res;
+        if (ss_res != QSM8750_PHY_OK || !QcomSm8750UsbSsReady(&sm8850_ss_phy_last_diag)) {
+            init_flags &= ~DWC3_INIT_FLAG_SUPERSPEED;
+        }
+    }
+#endif
     ret = dwc3_init_flags(usb_context, sizeof(usb_context), &platform, &identity,
                           usb_dma, dma_device, sizeof(usb_dma), init_flags);
+#if QUD_SM8850_PHY_WAKE
+    if (!ret && !native.status.io_failed && target_mode == QCOM_USB_MODE_APPLE &&
+        (init_flags & DWC3_INIT_FLAG_SUPERSPEED)) {
+        /* SM8850 DWC3 glue: with a SuperSpeed PHY present the UTMI clock-select
+         * overrides stay clear; tell the controller its SS lane has power. */
+        uint32_t g = core_read(0, USB_QSCRATCH_GEN_CFG);
+        if (g != UINT32_MAX) {
+            core_write(0, USB_QSCRATCH_GEN_CFG,
+                       g & ~((1u << 0) | (1u << 3) | (1u << 8)));
+        }
+        uint32_t ss = core_read(0, USB_QSCRATCH_SS_CTRL);
+        if (ss != UINT32_MAX) {
+            core_write(0, USB_QSCRATCH_SS_CTRL, ss | USB_SS_LANE0_PWR_PRESENT);
+        }
+    }
+#endif
     if (!ret && !native.status.io_failed) {
         ret = dwc3_start(native.core);
     }

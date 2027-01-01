@@ -23,6 +23,7 @@
 #include <vm/memory_types.h>
 #include <sys/board/input.h>
 #include <stdarg.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "board.h"
@@ -106,15 +107,268 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 #define SOCCP_POLL_SECONDS      10
 #define SOCCP_DEFAULT_ICL_MA    3000    /* boot-arg soccp_icl=MA (0: read-only, default 3000 mA with VBUS sag guard) */
-#define SOCCP_PC_USB_ICL_MA     500     /* safe USB SDP/PC host limit so laptop USB hubs never trip OCP */
+#define SOCCP_PC_USB_ICL_DEFAULT_MA 500u    /* USB 2.x / SDP / unknown PC host default */
+#define SOCCP_PC_USB3_ICL_DEFAULT_MA 900u   /* USB 3.x SuperSpeed PC host default */
+#define SOCCP_PC_USB_ICL_MIN_MA 500u
+#define SOCCP_PC_USB_ICL_MAX_MA 1500u
+#define SOCCP_PC_USB3_ICL_MAX_MA 900u
+#define SOCCP_PC_RAMP_STEP_MA 100u
+#define SOCCP_PC_RAMP_DWELL_ROUNDS 2u
+#define SOCCP_PC_RAMP_STEP_UP_MV 4450u
+#define SOCCP_PC_VBUS_SAG_MV 4400u
+/*
+ * The PC USB host path used to cap input at 500 mA.  During USB bring-up /
+ * debugging on a PC the phone can draw more than it receives, so the battery
+ * falls and development repeatedly has to stop to recharge.  USB 2.x and
+ * unknown PC ports keep the 500 mA default.  Once the USB gadget reports a
+ * SuperSpeed link (5/10 Gbps), the cap soft-steps from 500 mA toward the
+ * USB 3.x setting (default 900 mA) in 100 mA steps.  A step is taken only
+ * when VBUS still has margin (>= 4450 mV).  If VBUS falls below 4400 mV the
+ * cap backs off one step and that step becomes the stable ceiling for this
+ * plug instead of latching at 500 mA.  Both limits remain root-adjustable
+ * (soccp_pc_icl and soccp_pc_usb3_icl, and their kern.hakios sysctls); apps
+ * cannot change them.  The ramp restarts on re-plug or a USB2/USB3 link-class
+ * change.
+ */
 #define SOCCP_DEFAULT_FCC_MA    4000    /* boot-arg soccp_fcc=MA (popsicle-hyperos.dtb mca_buckchg_jeita max 4000 mA for 13-48 C) */
 
 static volatile uint32_t soccp_pc_usb_active;
+static uint32_t soccp_pc_icl_ma = SOCCP_PC_USB_ICL_DEFAULT_MA;
+static uint32_t soccp_pc_usb3_icl_ma = SOCCP_PC_USB3_ICL_DEFAULT_MA;
+/* PC-host soft-step state (charge thread advances it; battmgr path reads it). */
+static volatile uint32_t soccp_pc_ramp_ma = SOCCP_PC_USB_ICL_MIN_MA;
+static volatile uint32_t soccp_pc_ramp_dwell;
+static volatile uint32_t soccp_pc_ramp_ceiling_ma;
+static volatile uint32_t soccp_pc_ramp_speed;
+
+static uint32_t
+soccp_pc_clamp_ma(uint32_t v)
+{
+	if (v < SOCCP_PC_USB_ICL_MIN_MA) {
+		return SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (v > SOCCP_PC_USB_ICL_MAX_MA) {
+		return SOCCP_PC_USB_ICL_MAX_MA;
+	}
+	return v;
+}
+
+static uint32_t
+soccp_pc_icl_limit(void)
+{
+	return soccp_pc_clamp_ma(soccp_pc_icl_ma);
+}
+
+static uint32_t
+soccp_pc_usb3_clamp_ma(uint32_t v)
+{
+	if (v < SOCCP_PC_USB_ICL_MIN_MA) {
+		return SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (v > SOCCP_PC_USB3_ICL_MAX_MA) {
+		return SOCCP_PC_USB3_ICL_MAX_MA;
+	}
+	return v;
+}
+
+static uint32_t
+soccp_pc_usb3_icl_limit(void)
+{
+	return soccp_pc_usb3_clamp_ma(soccp_pc_usb3_icl_ma);
+}
+
+static uint32_t
+soccp_pc_link_speed_mbps(void)
+{
+	struct qcom_usb_data_stats stats;
+
+	qcom_usb_data_get_stats(&stats);
+	return stats.speed_mbps;
+}
+
+static void
+soccp_pc_ramp_reset(void)
+{
+	__atomic_store_n(&soccp_pc_ramp_ma, SOCCP_PC_USB_ICL_MIN_MA, __ATOMIC_RELEASE);
+	__atomic_store_n(&soccp_pc_ramp_dwell, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&soccp_pc_ramp_ceiling_ma, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&soccp_pc_ramp_speed, 0u, __ATOMIC_RELEASE);
+}
+
+/* Read-only view of the current PC-host cap (the charge thread owns updates). */
+static uint32_t
+soccp_pc_cap_ma(uint32_t speed_mbps)
+{
+	bool ss = speed_mbps >= 5000u;
+	uint32_t limit = ss ? soccp_pc_usb3_icl_limit() : soccp_pc_icl_limit();
+	uint32_t ramp_speed = __atomic_load_n(&soccp_pc_ramp_speed, __ATOMIC_ACQUIRE);
+	uint32_t ramp;
+
+	if (limit < SOCCP_PC_USB_ICL_MIN_MA) {
+		limit = SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (ramp_speed == 0u || ((ramp_speed >= 5000u) != ss)) {
+		return SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	ramp = __atomic_load_n(&soccp_pc_ramp_ma, __ATOMIC_ACQUIRE);
+	if (ramp < SOCCP_PC_USB_ICL_MIN_MA) {
+		ramp = SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (ramp > limit) {
+		ramp = limit;
+	}
+	return ramp;
+}
+
+/*
+ * Advance the PC-host cap by at most one step per charge round.  VBUS is
+ * checked before stepping up (margin) and before holding a step (sag).  A sag
+ * backs off one step and makes that step the stable ceiling for this plug.
+ */
+static uint32_t
+soccp_pc_ramp_update(uint32_t speed_mbps, bool ok_vbus, uint32_t vbus_mv)
+{
+	bool ss = speed_mbps >= 5000u;
+	uint32_t limit = ss ? soccp_pc_usb3_icl_limit() : soccp_pc_icl_limit();
+	uint32_t prev_speed = __atomic_load_n(&soccp_pc_ramp_speed, __ATOMIC_ACQUIRE);
+	uint32_t ramp, ceiling;
+	unsigned dwell;
+
+	if (limit < SOCCP_PC_USB_ICL_MIN_MA) {
+		limit = SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (prev_speed == 0u || ((prev_speed >= 5000u) != ss)) {
+		soccp_pc_ramp_reset();
+		__atomic_store_n(&soccp_pc_ramp_speed, speed_mbps, __ATOMIC_RELEASE);
+		ramp = SOCCP_PC_USB_ICL_MIN_MA;
+		dwell = 0u;
+		ceiling = 0u;
+		say("soccp: PC soft-step start: link %u Mbps, target up to %u mA (from %u mA)\n",
+		    speed_mbps, limit, ramp);
+	} else {
+		ramp = __atomic_load_n(&soccp_pc_ramp_ma, __ATOMIC_ACQUIRE);
+		dwell = (unsigned)__atomic_load_n(&soccp_pc_ramp_dwell, __ATOMIC_RELAXED);
+		ceiling = __atomic_load_n(&soccp_pc_ramp_ceiling_ma, __ATOMIC_RELAXED);
+		if (prev_speed != speed_mbps) {
+			__atomic_store_n(&soccp_pc_ramp_speed, speed_mbps, __ATOMIC_RELEASE);
+		}
+	}
+	if (ramp < SOCCP_PC_USB_ICL_MIN_MA) {
+		ramp = SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (ramp > limit) {
+		ramp = limit;
+		dwell = 0u;
+	}
+	if (ceiling > limit) {
+		ceiling = limit;
+	}
+	if (ceiling != 0u && ramp > ceiling) {
+		ramp = ceiling;
+	}
+
+	if (!ok_vbus || vbus_mv == 0u) {
+		/* Without a valid VBUS sample keep the 500 mA safety floor and
+		 * restart the ramp when a valid sample returns. */
+		ramp = SOCCP_PC_USB_ICL_MIN_MA;
+		ceiling = 0u;
+		dwell = 0u;
+	} else if (vbus_mv < SOCCP_PC_VBUS_SAG_MV) {
+		uint32_t next = (ramp > SOCCP_PC_USB_ICL_MIN_MA + SOCCP_PC_RAMP_STEP_MA) ?
+		    (ramp - SOCCP_PC_RAMP_STEP_MA) : SOCCP_PC_USB_ICL_MIN_MA;
+
+		if (next < SOCCP_PC_USB_ICL_MIN_MA) {
+			next = SOCCP_PC_USB_ICL_MIN_MA;
+		}
+		if (ramp > SOCCP_PC_USB_ICL_MIN_MA) {
+			say("soccp: PC VBUS %u mV below %u mV at %u mA; soft-step back to %u mA (stable point)\n",
+			    vbus_mv, SOCCP_PC_VBUS_SAG_MV, ramp, next);
+		}
+		ramp = next;
+		ceiling = next;
+		dwell = 0u;
+	} else if (ramp < limit && (ceiling == 0u || ramp < ceiling)) {
+		if (dwell >= SOCCP_PC_RAMP_DWELL_ROUNDS) {
+			if (vbus_mv >= SOCCP_PC_RAMP_STEP_UP_MV) {
+				uint32_t next = ramp + SOCCP_PC_RAMP_STEP_MA;
+
+				if (next > limit) {
+					next = limit;
+				}
+				if (ceiling != 0u && next > ceiling) {
+					next = ceiling;
+				}
+				if (next > ramp) {
+					ramp = next;
+					dwell = 0u;
+					say("soccp: PC soft-step up to %u mA (target up to %u mA, vbus %u mV)\n",
+					    ramp, limit, vbus_mv);
+				}
+			}
+		} else {
+			dwell++;
+		}
+	}
+	__atomic_store_n(&soccp_pc_ramp_ma, ramp, __ATOMIC_RELEASE);
+	__atomic_store_n(&soccp_pc_ramp_dwell, (uint32_t)dwell, __ATOMIC_RELAXED);
+	__atomic_store_n(&soccp_pc_ramp_ceiling_ma, ceiling, __ATOMIC_RELAXED);
+	return ramp;
+}
+
+SYSCTL_DECL(_kern_hakios);
+
+static int
+soccp_pc_icl_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int error, value;
+
+	value = (int)soccp_pc_icl_limit();
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL) {
+		return error;
+	}
+	if (value < (int)SOCCP_PC_USB_ICL_MIN_MA) {
+		value = (int)SOCCP_PC_USB_ICL_MIN_MA;
+	} else if (value > (int)SOCCP_PC_USB_ICL_MAX_MA) {
+		value = (int)SOCCP_PC_USB_ICL_MAX_MA;
+	}
+	__atomic_store_n(&soccp_pc_icl_ma, (uint32_t)value, __ATOMIC_RELAXED);
+	return 0;
+}
+
+static int
+soccp_pc_usb3_icl_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int error, value;
+
+	value = (int)soccp_pc_usb3_icl_limit();
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL) {
+		return error;
+	}
+	value = (int)soccp_pc_usb3_clamp_ma((uint32_t)value);
+	__atomic_store_n(&soccp_pc_usb3_icl_ma, (uint32_t)value, __ATOMIC_RELAXED);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, soccp_pc_icl_ma,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    soccp_pc_icl_sysctl, "I", "PC USB 2.x/unknown host input current limit in mA (500..1500, default 500)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, soccp_pc_usb3_icl_ma,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    soccp_pc_usb3_icl_sysctl, "I", "USB 3.x PC host input current limit in mA (500..900, default 900)");
 
 static bool
 soccp_usb_host_connected(void)
 {
-	return qcom_usb_mux_active() != 0 || qcom_usb_data_ready() != 0 || qcom_usb_mtp_active() != 0;
+	/* CONNECTDONE is the earliest reliable host signal: it arrives before the
+	 * Apple mux is active.  Without it a PC USB-A port advertises DCP and the
+	 * charger would unlock 3 A before USB enumeration, sagging VBUS and
+	 * preventing SuperSpeed training.  A wall charger never connects a host. */
+	return qcom_usb_mux_active() != 0 || qcom_usb_data_ready() != 0 ||
+	    qcom_usb_mtp_active() != 0 || qcom_usb_host_attached() != 0;
 }
 
 static bool
@@ -129,7 +383,7 @@ soccp_is_pc_usb_host(bool ok_chg_type, uint32_t chg_type, bool ok_pd_type, uint3
 	 * charger to 500 mA.
 	 * When PD is absent (pd_type == 0), MCA chg_type 0 (detecting/unknown),
 	 * 1 (SDP), and 2 (CDP) may be a computer USB host port / shared laptop hub.
-	 * Keep ICL at 500 mA until DCP (>= 3) or PD (pd_type != 0) is confirmed.
+	 * Keep ICL at the PC host cap until DCP (>= 3) or PD (pd_type != 0) is confirmed.
 	 */
 	if (ok_chg_type && ok_pd_type && pd_type == 0u && chg_type <= 2u) {
 		return true;
@@ -916,6 +1170,10 @@ soccp_fastchg_parse_args(void)
 	PE_parse_boot_argn("fastchg_pps_mv", &fastchg_pps_mv, sizeof(fastchg_pps_mv));
 	PE_parse_boot_argn("fastchg_pps_ma", &fastchg_pps_ma, sizeof(fastchg_pps_ma));
 	PE_parse_boot_argn("fastchg_wls", &fastchg_wls, sizeof(fastchg_wls));
+	PE_parse_boot_argn("soccp_pc_icl", &soccp_pc_icl_ma, sizeof(soccp_pc_icl_ma));	/* soccp_pc_icl=MA: PC USB 2.x/unknown host input limit, 500..1500 (default 500) */
+	soccp_pc_icl_ma = soccp_pc_clamp_ma(soccp_pc_icl_ma);
+	PE_parse_boot_argn("soccp_pc_usb3_icl", &soccp_pc_usb3_icl_ma, sizeof(soccp_pc_usb3_icl_ma));	/* soccp_pc_usb3_icl=MA: USB 3.x PC host input limit, 500..900 (default 900) */
+	soccp_pc_usb3_icl_ma = soccp_pc_usb3_clamp_ma(soccp_pc_usb3_icl_ma);
 	if (fastchg_cp_ma > 5000) {
 		fastchg_cp_ma = 5000;
 	}
@@ -1011,6 +1269,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	static uint32_t last_fcc_ma;
 	static unsigned fcc_fails;
 	static bool last_pc_usb;
+	static uint32_t last_pc_icl_cap;
+	static uint32_t last_pc_speed;
 	uint32_t online = 0, vbus = 0, ibus = 0, icl = 0, chg_type = 0, chg_sts = 0;
 	uint32_t pd_type = 0, pps_max = 0, pps_cur = 0, wls_icl = 0, wls_curr = 0;
 	uint32_t ovp_vth = 0, pack_vbat = 0, pack_ibat = 0;
@@ -1060,7 +1320,10 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 
 	if (!plugged) {
 		__atomic_store_n(&soccp_pc_usb_active, 0u, __ATOMIC_RELEASE);
+		soccp_pc_ramp_reset();
 		last_pc_usb = false;
+		last_pc_speed = 0;
+		last_pc_icl_cap = 0;
 		if (cp_active) {
 			(void)hakios_cp_enable(false);
 			chg_hist_add("r=%u unplug cp_off", round);
@@ -1411,24 +1674,35 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		}
 	}
 
-	/* Unlock USB ICL (<=3000 mA on wall chargers; <=500 mA on PC USB hosts/SDP) and JEITA-guarded buck FCC */
+	/* Unlock USB ICL (<=3000 mA on wall chargers; runtime-capped on PC USB hosts/SDP) and JEITA-guarded buck FCC */
 	bool pc_usb = soccp_is_pc_usb_host(ok_chg_type, chg_type, ok_pd_type, pd_type);
 	__atomic_store_n(&soccp_pc_usb_active, pc_usb ? 1u : 0u, __ATOMIC_RELEASE);
 	{
 		uint32_t want_icl_ma = SOCCP_DEFAULT_ICL_MA;
 		uint32_t want_fcc_ma = SOCCP_DEFAULT_FCC_MA;
+		uint32_t pc_speed = pc_usb ? soccp_pc_link_speed_mbps() : 0;
+		uint32_t pc_cap = 0;
 		int b_mv = 0, b_tc = 0;
 		bool batt_ok = hakios_chg_safe_for_hv(&b_mv, &b_tc);
 		bool fcc_4a_ok = batt_ok && b_tc >= 15 && b_mv >= 3200 &&
 		    ((last_fcc_ma > 3000) ? (b_tc <= 42 && b_mv < 4350) : (b_tc <= 40 && b_mv < 4300));
+
+		if (pc_usb && pc_speed != last_pc_speed) {
+			last_pc_speed = pc_speed;
+			say("soccp: fastchg: PC USB link speed %u Mbps (%s)\n", pc_speed,
+			    pc_speed >= 5000u ? "USB 3.x" : "USB 2.x / unknown");
+		}
+		if (pc_usb) {
+			pc_cap = soccp_pc_ramp_update(pc_speed, ok_vbus, vbus_mv);
+		}
 
 		PE_parse_boot_argn("soccp_icl", &want_icl_ma, sizeof(want_icl_ma));
 		PE_parse_boot_argn("soccp_fcc", &want_fcc_ma, sizeof(want_fcc_ma));
 		if (want_icl_ma > 3000) {
 			want_icl_ma = 3000;
 		}
-		if (pc_usb && want_icl_ma > SOCCP_PC_USB_ICL_MA) {
-			want_icl_ma = SOCCP_PC_USB_ICL_MA;
+		if (pc_usb && want_icl_ma > pc_cap) {
+			want_icl_ma = pc_cap;
 		}
 		if (want_fcc_ma > 4000) {
 			want_fcc_ma = 4000;
@@ -1437,11 +1711,18 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			want_fcc_ma = 3000;
 		}
 
+		bool pc_icl_changed = pc_usb && pc_cap != last_pc_icl_cap;
+		if (pc_icl_changed) {
+			last_pc_icl_cap = pc_cap;
+			say("soccp: fastchg: PC USB input cap now %u mA (link %u Mbps, %s)\n", pc_cap, pc_speed,
+			    pc_speed >= 5000u ? "USB 3.x" : "USB 2.x / unknown");
+		}
 		bool pc_changed = (pc_usb != last_pc_usb);
-		bool need_icl = ok_icl && want_icl_ma > 0 &&
+		bool pc_force_write = (edge || round == 0 || pc_changed || pc_icl_changed);
+		bool need_icl = want_icl_ma > 0 &&
 		    (pc_usb
-		        ? (edge || round == 0 || pc_changed || icl_ma > want_icl_ma + 50u)
-		        : (edge || round == 0 || pc_changed || (icl_ma < 2500 && icl_writes < 3)));
+		        ? (pc_force_write || (ok_icl && icl_ma > want_icl_ma + 50u))
+		        : (ok_icl && (edge || round == 0 || pc_changed || (icl_ma < 2500 && icl_writes < 3))));
 		bool need_fcc = want_fcc_ma > 0 &&
 		    (edge || round == 0 || want_fcc_ma != last_fcc_ma);
 
@@ -1794,14 +2075,15 @@ battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
 
 /*
  * Ported from nx789j redwood_adsp.c (battmgr_input_limit):
- * Unlock firmware's conservative 500 mA USB input current limit via BATTMGR_USB_SET(USB_INPUT_CURR_LIMIT),
- * with VBUS sag backoff (< 4.4 V falls back to 500 mA) and refusal guard.
+ * Unlock firmware's conservative 500 mA USB input current limit via
+ * BATTMGR_USB_SET(USB_INPUT_CURR_LIMIT), with a refusal guard.  The PC-host
+ * soft-step and its VBUS guard are owned by the charge thread; this path only
+ * mirrors the current ramp cap.
  */
 static void
 soccp_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool ext_now)
 {
 	static uint32_t wanted_ma = ~0u;
-	static bool backed_off;
 	static unsigned refused, writes;
 	uint32_t want_ua;
 
@@ -1816,17 +2098,20 @@ soccp_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool ext_now)
 		return;
 	}
 	if (!ext_now) {
-		backed_off = false;
+		soccp_pc_ramp_reset();
 		refused = 0;
 		return;
 	}
 	bool pc_usb = soccp_usb_host_connected() ||
 	    (__atomic_load_n(&soccp_pc_usb_active, __ATOMIC_ACQUIRE) != 0u);
-	if (usb_volt > 0 && usb_volt < 4400000 && usb_icl >= 1500000 && !backed_off) {
-		backed_off = true;
-		say("soccp: battmgr: VBUS sagged to %u uV under %u uA; backing off to 500 mA\n", usb_volt, usb_icl);
+	uint32_t pc_cap = pc_usb ? soccp_pc_cap_ma(soccp_pc_link_speed_mbps()) : 0;
+
+	uint32_t eff_ma = wanted_ma;
+
+	(void)usb_volt; /* VBUS is sampled by the charge thread's ramp state machine */
+	if (pc_usb) {
+		eff_ma = wanted_ma < pc_cap ? wanted_ma : pc_cap;
 	}
-	uint32_t eff_ma = (backed_off || pc_usb) ? (wanted_ma < SOCCP_PC_USB_ICL_MA ? wanted_ma : SOCCP_PC_USB_ICL_MA) : wanted_ma;
 	want_ua = eff_ma * 1000u;
 	if (usb_icl + 25000 >= want_ua && usb_icl <= want_ua + 25000) {
 		return;
