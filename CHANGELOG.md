@@ -307,6 +307,8 @@ tags yet, so the current work is one section.
 - Settings > Display & Brightness > Raise to Wake works: switched off, lifting the phone no longer wakes the display
 - One island with Siri, not two: while Siri listened, the window of the microphone's dot showed a second Dynamic Island 2 pt
   under the real one
+- Apps no longer open with a black screen: the pictures of their launch screens are written as JPEG or PNG (from #85, by jiuyan660).
+- The Weather icons show in the Home Screen's Customize sheet (from #85, by jiuyan660).
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
