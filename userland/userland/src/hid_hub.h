@@ -76,6 +76,7 @@ static struct hub_service hub_als = { "light" }, hub_prox = { "proximity" }, hub
  * hw.sensors.wake_gestures. A new one while the panel is dark (hw.backlight.power 0) and nothing is near the screen
  * (not in a pocket) wakes the display as a tap does here when the display is off (input_thread(): the lock button
  * pressed once). Never while the panel is lit: that press would lock the phone.
+ * Not with Settings > Display & Brightness > Raise to Wake switched off (inject.c: raise_to_wake()).
  */
 static IOHIDServiceClientRef hub_buttons;
 
@@ -92,6 +93,9 @@ hub_raise_to_wake(uint32_t *seen)
 	prox = orientation_kernel_number("hw.sensors.proximity");
 	if (hub_buttons == NULL || power != 0 || prox == 1) {
 		say("hakios: hub: raise to wake #%d: not woken (panel %d, proximity %d)\n", now, power, prox);
+		return;
+	}
+	if (!raise_to_wake()) {
 		return;
 	}
 	press_lock_button(hub_buttons, mach_absolute_time());

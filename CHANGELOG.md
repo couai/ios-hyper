@@ -303,6 +303,10 @@ tags yet, so the current work is one section.
   Pro Max was in iOS 42 s after its logo instead of 63 s. Needs a newly built boot image
 - A computer on the cable costs less power while nothing is sent: `hakios-usbmuxd` sleeps until there is something to do (it
   woke the processor some 320 times a second), and the kernel looks at the USB controller every 10 ms instead of every 1 ms
+- Settings > Accessibility > Touch has Apple's Tap to Wake row, and its switch works: until now a tap always woke the display
+- Settings > Display & Brightness > Raise to Wake works: switched off, lifting the phone no longer wakes the display
+- One island with Siri, not two: while Siri listened, the window of the microphone's dot showed a second Dynamic Island 2 pt
+  under the real one
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

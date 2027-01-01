@@ -1144,6 +1144,46 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
  * the two by their time, and with the same time in both the release could come first, after which the side button did
  * nothing any more.
  */
+/*
+ * (2027-01-01) The switches of Settings > Accessibility > Touch > Tap to Wake and Settings > Display & Brightness > Raise to
+ * Wake, which SpringBoard's preferences keep: on unless switched off. Asked only when a tap or the hub is about to wake the
+ * dark screen.
+ */
+static bool
+wake_switch(CFStringRef key, const char *what, int *last)
+{
+	CFTypeRef v;
+	int on;
+
+	CFPreferencesSynchronize(CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	v = CFPreferencesCopyValue(key, CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	on = v == NULL || CFGetTypeID(v) != CFBooleanGetTypeID() || CFBooleanGetValue((CFBooleanRef)v);
+	if (on != *last) {
+		say("hakios: input: %s is %s (%s)\n", what, on ? "on" : "off", v != NULL ? "Settings" : "never set");
+		*last = on;
+	}
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	return on;
+}
+
+static bool
+tap_to_wake(void)
+{
+	static int last = -1;
+
+	return wake_switch(CFSTR("SBSupportTapToWake"), "tap to wake", &last);
+}
+
+static bool
+raise_to_wake(void)
+{
+	static int last = -1;
+
+	return wake_switch(CFSTR("SBSupportLiftToWake"), "raise to wake", &last);
+}
+
 static void
 press_lock_button(IOHIDServiceClientRef buttons, uint64_t time)
 {
@@ -1503,7 +1543,9 @@ input_thread(__unused void *arg)
 			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
 			 * press it for the finger, and keep the rest of this touch to ourselves.
 			 */
-			press_lock_button(buttons, t.time);
+			if (tap_to_wake()) {
+				press_lock_button(buttons, t.time);
+			}
 			waking |= 1u << (t.finger & 31);
 		} else if (waking & (1u << (t.finger & 31))) {
 			if (t.type == HAKIOS_TOUCH_UP) {
