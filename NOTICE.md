@@ -101,7 +101,7 @@ and patched there; none of their code is kept here, except our patch files, whic
 
 | Project | Licence | How it is used |
 |---|---|---|
-| [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) (oosexgang) | APSL-2.0, MIT | The base of this repository: kernel, loader, user space, tools |
+| [HakiOS](https://github.com/oosexgang/hxnu-mainline-kernel) (oosexgang) | APSL-2.0, MIT | The base of this repository: kernel, loader, user space, tools |
 | Apple's [XNU](https://github.com/apple-oss-distributions/xnu) (xnu-12377.121.6) | APSL-2.0 | The kernel, *fetched* by `kernel/assemble.sh` |
 | [Project Silicium](https://github.com/Project-Silicium/Mu-Silicium) Mu-Silicium and Device-Binaries | BSD-2-Clause-Patent (Mu); binaries as published | The phone's UEFI, *fetched*; the OnePlus 15's patched UFS driver and patches ported from its drivers |
 | Microsoft [mu_basecore, mu_plus](https://github.com/microsoft/mu_basecore) | BSD-2-Clause-Patent | Mu-Silicium's base, *fetched* |
