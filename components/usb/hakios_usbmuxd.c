@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -23,7 +24,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef USBMUX_DEV
 #define USBMUX_DEV          "/dev/hakios-usbmux"
+#endif
 #define MUX_PROTO_VERSION   0u
 #define MUX_PROTO_CONTROL   1u
 #define MUX_PROTO_SETUP     2u
@@ -57,6 +60,21 @@ static struct mux_conn conns[MAX_CONNS];
 static uint16_t usb_tx_seq;
 static uint16_t usb_rx_seq;
 static uint32_t mux_proto_ver = 2;
+
+/*
+ * Two threads, and neither looks at a clock: main() waits in the kernel for what the computer sends, sockets_thread() in
+ * poll() for what the phone's services answer. Everything above and every frame sent belongs to who holds conns_lock.
+ * A look every 1 to 5 ms, as before, was some 300 wake-ups a second for as long as a computer kept a connection open.
+ */
+static pthread_mutex_t conns_lock = PTHREAD_MUTEX_INITIALIZER;
+static int wake_pipe[2] = { -1, -1 };   /* a byte: the connections changed, poll() is to take the new ones */
+static int current_usb_fd = -1;
+
+static void
+conns_changed(void)
+{
+	(void)write(wake_pipe[1], "", 1);
+}
 
 static void
 say(const char *fmt, ...)
@@ -276,6 +294,7 @@ handle_tcp(int usb_fd, const uint8_t *pkt, size_t len)
 		c->host_ack = 1;
 		send_tcp_pkt(usb_fd, dev_port, host_port, c->tx_seq, c->rx_seq, TH_SYN | TH_ACK, NULL, 0);
 		c->tx_seq = 1;
+		conns_changed();
 		say("connect host:%u -> 127.0.0.1:%u (fd=%d)", (unsigned)host_port, (unsigned)dev_port, lfd);
 		return;
 	}
@@ -349,82 +368,75 @@ handle_mux_frame(int usb_fd, const uint8_t *frame, size_t len)
 }
 
 static void
-pump_local_sockets(int usb_fd)
+take_socket(int usb_fd, struct mux_conn *c)
 {
-	struct pollfd pfds[MAX_CONNS];
-	int map[MAX_CONNS];
-	int nfds = 0;
+	static uint8_t buf[MAX_TCP_PAYLOAD];
+	ssize_t n = read(c->fd, buf, sizeof(buf));
 
-	for (int i = 0; i < MAX_CONNS; i++) {
-		if (conns[i].used && conns[i].fd >= 0) {
-			pfds[nfds].fd = conns[i].fd;
-			pfds[nfds].events = POLLIN;
-			pfds[nfds].revents = 0;
-			map[nfds] = i;
-			nfds++;
+	if (n > 0) {
+		send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq, TH_ACK, buf, (size_t)n);
+		c->tx_seq += (uint32_t)n;
+	} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+		send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq, TH_FIN | TH_ACK, NULL, 0);
+		close_conn(c);
+	}
+}
+
+static void *
+sockets_thread(__attribute__((unused)) void *arg)
+{
+	struct pollfd pfds[MAX_CONNS + 1];
+	int map[MAX_CONNS + 1];
+
+	for (;;) {
+		char drop[64];
+		int nfds = 1;
+
+		pfds[0].fd = wake_pipe[0];
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		pthread_mutex_lock(&conns_lock);
+		for (int i = 0; i < MAX_CONNS; i++) {
+			if (conns[i].used && conns[i].fd >= 0) {
+				pfds[nfds].fd = conns[i].fd;
+				pfds[nfds].events = POLLIN;
+				pfds[nfds].revents = 0;
+				map[nfds++] = i;
+			}
 		}
-	}
-	if (nfds == 0 || poll(pfds, (nfds_t)nfds, 0) <= 0) {
-		return;
-	}
-	uint8_t buf[MAX_TCP_PAYLOAD];
-	for (int k = 0; k < nfds; k++) {
-		if (!(pfds[k].revents & (POLLIN | POLLHUP | POLLERR))) {
+		pthread_mutex_unlock(&conns_lock);
+		if (poll(pfds, (nfds_t)nfds, -1) <= 0) {
+			if (errno != EINTR) {
+				usleep(100000);         /* (never a loop without a pause) */
+			}
 			continue;
 		}
-		struct mux_conn *c = &conns[map[k]];
-		ssize_t n = read(c->fd, buf, sizeof(buf));
-		if (n > 0) {
-			send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq,
-			    TH_ACK, buf, (size_t)n);
-			c->tx_seq += (uint32_t)n;
-		} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
-			send_tcp_pkt(usb_fd, c->dev_port, c->host_port, c->tx_seq, c->rx_seq,
-			    TH_FIN | TH_ACK, NULL, 0);
-			close_conn(c);
+		if (pfds[0].revents != 0) {
+			while (read(wake_pipe[0], drop, sizeof(drop)) == (ssize_t)sizeof(drop)) {
+			}
+		}
+		for (int k = 1; k < nfds; k++) {
+			struct mux_conn *c = &conns[map[k]];
+
+			if (pfds[k].revents == 0) {
+				continue;
+			}
+			/* (main() may have closed it meanwhile, or given its place to another: then there is at worst nothing to read) */
+			pthread_mutex_lock(&conns_lock);
+			if (c->used && c->fd == pfds[k].fd) {
+				take_socket(current_usb_fd, c);
+			}
+			pthread_mutex_unlock(&conns_lock);
 		}
 	}
-}
-
-/*
- * (2026-12-27) With no connection open there is nothing to do until the computer sends something: the read waits for it in the
- * kernel. A look every millisecond, as before, was a thousand wake-ups a second all day, the cable out as well.
- * F_SETFL sets the flag, then asks the driver (FIONBIO), which knows no ioctl: its answer does not matter, the flag does.
- */
-static void
-usb_waits(int fd, bool wait)
-{
-	static int is = -1;
-	int flags;
-
-	if (fd < 0) {
-		is = -1;                /* (a new descriptor: opened without waiting) */
-		return;
-	}
-	if (is == (int)wait || (flags = fcntl(fd, F_GETFL, 0)) < 0) {
-		return;
-	}
-	(void)fcntl(fd, F_SETFL, wait ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
-	flags = fcntl(fd, F_GETFL, 0);
-	is = flags >= 0 && !(flags & O_NONBLOCK);
-}
-
-static bool
-any_conn(void)
-{
-	for (int i = 0; i < MAX_CONNS; i++) {
-		if (conns[i].used) {
-			return true;
-		}
-	}
-	return false;
+	return NULL;
 }
 
 int
 main(void)
 {
-	unsigned quiet = 0;
-	uint8_t rxbuf[MAX_USB_FRAME * 2];
+	static uint8_t rxbuf[MAX_USB_FRAME * 2];
+	pthread_t sockets;
 	size_t rxlen = 0;
 
 	signal(SIGPIPE, SIG_IGN);
@@ -432,22 +444,35 @@ main(void)
 	for (int i = 0; i < MAX_CONNS; i++) {
 		conns[i].fd = -1;
 	}
+	if (pipe(wake_pipe) != 0) {
+		say("no pipe: error %d", errno);
+		return 1;
+	}
+	for (int i = 0; i < 2; i++) {
+		(void)fcntl(wake_pipe[i], F_SETFL, fcntl(wake_pipe[i], F_GETFL, 0) | O_NONBLOCK);
+	}
 	say("starting (waiting for %s)", USBMUX_DEV);
+	if (pthread_create(&sockets, NULL, sockets_thread, NULL) != 0) {
+		say("no thread");
+		return 1;
+	}
 
 	for (;;) {
-		int usb_fd = open(USBMUX_DEV, O_RDWR | O_NONBLOCK);
+		int usb_fd = open(USBMUX_DEV, O_RDWR);
 		if (usb_fd < 0) {
 			sleep(2);
 			continue;
 		}
 		say("opened %s", USBMUX_DEV);
 		rxlen = 0;
-		usb_waits(-1, false);
+		pthread_mutex_lock(&conns_lock);
+		current_usb_fd = usb_fd;
+		pthread_mutex_unlock(&conns_lock);
 		for (;;) {
-			usb_waits(usb_fd, !any_conn());
 			ssize_t r = read(usb_fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen);
 			if (r > 0) {
 				rxlen += (size_t)r;
+				pthread_mutex_lock(&conns_lock);
 				while (rxlen >= 8u) {
 					uint32_t flen = rd32be(rxbuf + 4);
 					if (flen < 8u || flen > MAX_USB_FRAME) {
@@ -462,18 +487,19 @@ main(void)
 					memmove(rxbuf, rxbuf + flen, rxlen - flen);
 					rxlen -= flen;
 				}
+				pthread_mutex_unlock(&conns_lock);
 			} else if (r < 0 && errno != EAGAIN && errno != EINTR) {
 				say("usb read error %d; resetting sessions", errno);
 				break;
-			}
-			pump_local_sockets(usb_fd);
-			/* a connection that is open but quiet: every millisecond for a second, then every five */
-			quiet = r > 0 ? 0 : quiet + 1;
-			if (r <= 0) {
-				usleep(quiet > 1000 ? 5000 : 1000);
+			} else {
+				usleep(5000);           /* (a read that gave nothing: not expected, and never without a pause) */
 			}
 		}
+		pthread_mutex_lock(&conns_lock);
+		current_usb_fd = -1;
 		close_all_conns();
+		pthread_mutex_unlock(&conns_lock);
+		conns_changed();
 		close(usb_fd);
 		sleep(1);
 	}

@@ -301,6 +301,8 @@ tags yet, so the current work is one section.
   UEFI no longer looks for other systems first. Needs a newly built boot image
 - The UEFI drew its log where nobody sees it and emptied 43 MB of cache after every message. It no longer does: the Xiaomi 17
   Pro Max was in iOS 42 s after its logo instead of 63 s. Needs a newly built boot image
+- A computer on the cable costs less power while nothing is sent: `hakios-usbmuxd` sleeps until there is something to do (it
+  woke the processor some 320 times a second), and the kernel looks at the USB controller every 10 ms instead of every 1 ms
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
