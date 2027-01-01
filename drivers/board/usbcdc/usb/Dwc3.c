@@ -108,6 +108,7 @@ struct dwc3 {
     uint16_t control_length;
     uint8_t control_state, control_three_stage, control_line_port, control_out_op;
     uint8_t configured, dtr, data_dtr;
+    uint8_t host_attached;
     uint8_t zlp_pending, data_zlp_pending, running, initialized, full_speed, usb31, dwc32;
     uint8_t ss_capable, super_speed, ncm_ss_burst, mtp_ss_burst;
     uint8_t ss_sel[6];
@@ -288,6 +289,38 @@ static const uint8_t bos_descriptor[] = {
     USB_APPLE_MUX_FUNC(0u, USB_APPLE_MUX_STR_IDX, USB_MUX_EP_OUT_ADDR, USB_MUX_EP_IN_ADDR, mpslo, mpshi), \
     CDC_NCM_FUNC(1u, 2u, USB_APPLE_NCM_MAC_STR_IDX, 0x85, 0x06, 0x86, mpslo, mpshi, ncm_iv)
 
+/* 35-byte Apple USBMux interface for SuperSpeed (Bulk OUT 0x04 / IN 0x84, 1024B MPS). */
+#define USB_APPLE_MUX_FUNC_SS(if_num, str_idx, ep_out, ep_in) \
+    9, 4, if_num, 0, 2, 0xff, 0xfe, 0x02, str_idx, \
+    7, 5, ep_out, 0x02, 0x00, 0x04, 0, \
+    SS_EP_COMP(0, 0, 0), \
+    7, 5, ep_in, 0x02, 0x00, 0x04, 0, \
+    SS_EP_COMP(0, 0, 0)
+
+/* 92-byte Apple SuperSpeed config: IF 0 PTP (3 endpoints) + IF 1 USBMux. */
+#define CONFIG_APPLE_SS_BYTES(dtype) \
+    9, dtype, 92, 0, 2, 1, 0, 0x80, 62, \
+    USB_MTP_FUNC_SS(0u, USB_APPLE_PTP_STR_IDX, USB_MTP_EP_OUT_ADDR, USB_MTP_EP_IN_ADDR, USB_MTP_EP_INTR_ADDR, 6), \
+    USB_APPLE_MUX_FUNC_SS(1u, USB_APPLE_MUX_STR_IDX, USB_MUX_EP_OUT_ADDR, USB_MUX_EP_IN_ADDR)
+
+/* 44-byte Apple SuperSpeed config without PTP/MTP: IF 0 USBMux only. */
+#define CONFIG_APPLE_SS_NOMTP_BYTES(dtype) \
+    9, dtype, 44, 0, 1, 1, 0, 0x80, 62, \
+    USB_APPLE_MUX_FUNC_SS(0u, USB_APPLE_MUX_STR_IDX, USB_MUX_EP_OUT_ADDR, USB_MUX_EP_IN_ADDR)
+
+/* 195-byte Apple SuperSpeed config with opt-in CDC-NCM: IF 0 PTP, IF 1 USBMux, IF 2/3 CDC-NCM. */
+#define CONFIG_APPLE_SS_NCM_BYTES(dtype, ncm_iv, mtp_iv) \
+    9, dtype, 195, 0, 4, 1, 0, 0x80, 62, \
+    USB_MTP_FUNC_SS(0u, USB_APPLE_PTP_STR_IDX, USB_MTP_EP_OUT_ADDR, USB_MTP_EP_IN_ADDR, USB_MTP_EP_INTR_ADDR, mtp_iv), \
+    USB_APPLE_MUX_FUNC_SS(1u, USB_APPLE_MUX_STR_IDX, USB_MUX_EP_OUT_ADDR, USB_MUX_EP_IN_ADDR), \
+    CDC_NCM_FUNC_SS(2u, 3u, USB_APPLE_NCM_MAC_STR_IDX, 0x85, 0x06, 0x86, ncm_iv)
+
+/* 147-byte Apple SuperSpeed config with opt-in CDC-NCM without PTP/MTP. */
+#define CONFIG_APPLE_SS_NOMTP_NCM_BYTES(dtype, ncm_iv) \
+    9, dtype, 147, 0, 3, 1, 0, 0x80, 62, \
+    USB_APPLE_MUX_FUNC_SS(0u, USB_APPLE_MUX_STR_IDX, USB_MUX_EP_OUT_ADDR, USB_MUX_EP_IN_ADDR), \
+    CDC_NCM_FUNC_SS(1u, 2u, USB_APPLE_NCM_MAC_STR_IDX, 0x85, 0x06, 0x86, ncm_iv)
+
 /* Legacy 2-IAD config: total length = 9 + 66 + 66 = 141 (0x8d) bytes, 4 interfaces. */
 #define CONFIG_BYTES(mpslo, mpshi, dtype) \
     9, dtype, 141, 0, 4, 1, 0, 0x80, 250, \
@@ -356,6 +389,11 @@ static const uint8_t config_ss_mtp[] = {
     CDC_NCM_FUNC_SS(4, 5, 4, 0x85, 0x06, 0x86, 7),
     USB_MTP_FUNC_SS(USB_MTP_IF_NUM, USB_MTP_STR_IDX, USB_MTP_EP_OUT_ADDR, USB_MTP_EP_IN_ADDR, USB_MTP_EP_INTR_ADDR, 6)
 };
+/* Apple-mode SuperSpeed configurations (1024B bulk MPS + SS endpoint companions). */
+static const uint8_t config_ss_apple[] = {CONFIG_APPLE_SS_BYTES(2)};
+static const uint8_t config_ss_apple_nomtp[] = {CONFIG_APPLE_SS_NOMTP_BYTES(2)};
+static const uint8_t config_ss_apple_ncm[] = {CONFIG_APPLE_SS_NCM_BYTES(2, 7, 6)};
+static const uint8_t config_ss_apple_nomtp_ncm[] = {CONFIG_APPLE_SS_NOMTP_NCM_BYTES(2, 7)};
 static const uint8_t language[] = {4, 3, 9, 4};
 
 _Static_assert(sizeof(bos_descriptor) == 22, "bos_descriptor length mismatch");
@@ -367,6 +405,10 @@ _Static_assert(sizeof(config_fs_mtp) == 256, "config_fs_mtp length mismatch");
 _Static_assert(sizeof(config_ss) == 177, "config_ss length mismatch");
 _Static_assert(sizeof(config_ss_ncm) == 280, "config_ss_ncm length mismatch");
 _Static_assert(sizeof(config_ss_mtp) == 328, "config_ss_mtp length mismatch");
+_Static_assert(sizeof(config_ss_apple) == 92, "config_ss_apple length mismatch");
+_Static_assert(sizeof(config_ss_apple_nomtp) == 44, "config_ss_apple_nomtp length mismatch");
+_Static_assert(sizeof(config_ss_apple_ncm) == 195, "config_ss_apple_ncm length mismatch");
+_Static_assert(sizeof(config_ss_apple_nomtp_ncm) == 147, "config_ss_apple_nomtp_ncm length mismatch");
 _Static_assert(sizeof(config_hs_apple) == 62, "config_hs_apple length mismatch");
 _Static_assert(sizeof(config_fs_apple) == 62, "config_fs_apple length mismatch");
 _Static_assert(sizeof(config_hs_apple_nomtp) == 32, "config_hs_apple_nomtp length mismatch");
@@ -419,7 +461,13 @@ static void build_ss_config(struct dwc3 *d)
     const uint8_t *src;
     size_t len, off = 0u;
     uint8_t last_ep = 0u;
-    if (d->mtp_enabled) { src = config_ss_mtp; len = sizeof(config_ss_mtp); }
+    if (d->apple_mode) {
+        if (d->ncm_enabled) {
+            if (d->mtp_enabled) { src = config_ss_apple_ncm; len = sizeof(config_ss_apple_ncm); }
+            else { src = config_ss_apple_nomtp_ncm; len = sizeof(config_ss_apple_nomtp_ncm); }
+        } else if (d->mtp_enabled) { src = config_ss_apple; len = sizeof(config_ss_apple); }
+        else { src = config_ss_apple_nomtp; len = sizeof(config_ss_apple_nomtp); }
+    } else if (d->mtp_enabled) { src = config_ss_mtp; len = sizeof(config_ss_mtp); }
     else if (d->ncm_enabled) { src = config_ss_ncm; len = sizeof(config_ss_ncm); }
     else { src = config_ss; len = sizeof(config_ss); }
     copy(d->ss_config, src, len);
@@ -832,7 +880,9 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
         switch (type) {
         case 1: p = d->device_descriptor; n = sizeof(d->device_descriptor); break;
         case 2:
-            if (d->apple_mode) {
+            if (d->super_speed && d->ss_config_len > 0u) {
+                p = d->ss_config; n = d->ss_config_len;
+            } else if (d->apple_mode) {
                 if (d->ncm_enabled) {
                     if (d->mtp_enabled) {
                         p = fs ? config_fs_apple_ncm : config_hs_apple_ncm; n = sizeof(config_hs_apple_ncm);
@@ -844,8 +894,6 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
                 } else {
                     p = fs ? config_fs_apple_nomtp : config_hs_apple_nomtp; n = sizeof(config_hs_apple_nomtp);
                 }
-            } else if (d->super_speed && d->ss_config_len > 0u) {
-                p = d->ss_config; n = d->ss_config_len;
             } else if (d->mtp_enabled) {
                 p = fs ? config_fs_mtp : config_hs_mtp; n = sizeof(config_hs_mtp);
             } else if (d->ncm_enabled) {
@@ -883,7 +931,7 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
             break;
         case 15:
             /* USB 3.0 BOS Descriptor (0x0F): exposed when SuperSpeed is enabled (bcdUSB >= 0x0210). */
-            if (!d->apple_mode && d->ss_capable) { p = bos_descriptor; n = sizeof(bos_descriptor); }
+            if (d->ss_capable) { p = bos_descriptor; n = sizeof(bos_descriptor); }
             break;
         }
     }
@@ -1108,14 +1156,14 @@ static int setup_request(struct dwc3 *d)
         wr(d, DWC3_DCFG, (rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK) |
                          DWC3_DCFG_DEVADDR(value));
         ok = 1;
-    } else if (!d->apple_mode && d->ss_capable && s[0] == 0x00 && s[1] == 0x30 && value == 0 && index == 0 && length == 6) {
+    } else if (d->ss_capable && s[0] == 0x00 && s[1] == 0x30 && value == 0 && index == 0 && length == 6) {
         /* USB 3.0 SET_SEL (0x30): Win11/macOS xHCI send 6B U1/U2 exit latencies on SS enum. */
         d->control_out_op = CTRL_OUT_SET_SEL;
         d->control_length = 6u; d->control_state = CTRL_OUT_WAIT; return 0;
-    } else if (!d->apple_mode && d->ss_capable && s[0] == 0x00 && s[1] == 0x31 && index == 0 && length == 0) {
+    } else if (d->ss_capable && s[0] == 0x00 && s[1] == 0x31 && index == 0 && length == 0) {
         /* USB 3.0 SET_ISOCH_DELAY (0x31): accepted cleanly on SS enumeration. */
         ok = 1;
-    } else if (!d->apple_mode && d->ss_capable && s[0] == 0x00 && s[1] == 0x01 &&
+    } else if (d->ss_capable && s[0] == 0x00 && s[1] == 0x01 &&
                (value == 48u || value == 49u) && index == 0 && length == 0) {
         /* USB 3.0 CLEAR_FEATURE(U1_ENABLE/U2_ENABLE): no-op since U1/U2 stay disabled. */
         ok = 1;
@@ -1571,6 +1619,9 @@ static int device_event(struct dwc3 *d, unsigned event)
         event == DWC3_DEVT_ERRTICERR || event == DWC3_DEVT_EVNTOVERFLOW) {
         uint8_t was_configured = d->configured;
         d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
+        if (event == DWC3_DEVT_DISCONN) {
+            d->host_attached = 0u;
+        }
         d->super_speed = 0u;
         d->in_length = 0;
         d->data_in_length = 0;
@@ -1644,6 +1695,7 @@ static int device_event(struct dwc3 *d, unsigned event)
         } else {
             return -6;
         }
+        d->host_attached = 1u;
         if (configure_ep(d, 0, DWC3_DEPCMD_TYPE_CONTROL, ep0_mps, 1) ||
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, ep0_mps, 1)) return -4;
         if (d->apple_mode) {
@@ -1692,11 +1744,14 @@ static int device_event(struct dwc3 *d, unsigned event)
             /* SuperSpeed active: keep QMP PIPE3 awake (SUSPHY=0). */
             wr(d, DWC3_GUSB3PIPECTL(0),
                rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
-        } else {
-            /* Keep unused QMP SuperSpeed PHY in P3 low-power during HS/FS device operation. */
+        } else if (!d->ss_capable) {
+            /* HS/FS-only build: unused QMP SuperSpeed PHY in P3 low-power. */
             wr(d, DWC3_GUSB3PIPECTL(0),
                rd(d, DWC3_GUSB3PIPECTL(0)) | DWC3_GUSB3PIPECTL_SUSPHY);
         }
+        /* ss_capable but HS connectdone: leave SUSPHY clear so the QMP PHY
+         * stays awake and SuperSpeed link training can complete after the
+         * initial HS enumeration instead of being suspended in P3. */
         return setup_phase(d);
     }
     return 0;
@@ -1955,9 +2010,9 @@ int dwc3_init_flags(void *context, size_t context_bytes,
         d->apple_mode = 1u;
         d->mux_enabled = 1u;
         if (init_flags & DWC3_INIT_FLAG_APPLE_NCM) {
-            init_flags &= ~(DWC3_INIT_FLAG_NO_NCM | DWC3_INIT_FLAG_SUPERSPEED);
+            init_flags &= ~DWC3_INIT_FLAG_NO_NCM;
         } else {
-            init_flags = (init_flags | DWC3_INIT_FLAG_NO_NCM) & ~DWC3_INIT_FLAG_SUPERSPEED;
+            init_flags |= DWC3_INIT_FLAG_NO_NCM;
         }
     }
     copy(d->device_descriptor, d->apple_mode ? device_descriptor_apple : device_descriptor,
@@ -2039,7 +2094,7 @@ int dwc3_init_flags(void *context, size_t context_bytes,
         trace(d, DWC3_TRACE_ID, DWC3_GHWPARAMS1, params);
         return -2;
     }
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | DWC3_DCTL_KEEP_CONNECT));
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
     wr(d, DWC3_GUSB2PHYCFG(0),
        rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
@@ -2066,6 +2121,7 @@ int dwc3_init_flags(void *context, size_t context_bytes,
          DWC3_GCTL_GBLHIBERNATIONEN)) | DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE));
     d->ss_capable = (init_flags & DWC3_INIT_FLAG_SUPERSPEED) ? 1u : 0u;
     d->super_speed = 0u;
+    d->host_attached = 0u;
     d->ncm_ss_burst = 0u;
     d->mtp_ss_burst = 0u;
     wr(d, DWC3_DCFG, (rd(d, DWC3_DCFG) & ~(DWC3_DCFG_SPEED_MASK | DWC3_DCFG_DEVADDR_MASK |
@@ -2356,7 +2412,15 @@ void dwc3_get_init_diag(const struct dwc3 *d, struct dwc3_init_diag *out)
 int dwc3_start(struct dwc3 *d)
 {
     if (!d || !d->initialized || d->failed) return -1;
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
+    {
+        uint32_t dctl = rd(d, DWC3_DCTL);
+
+        /* A fresh run must not keep a firmware/bootloader soft-connect alive:
+         * clearing KEEP_CONNECT (as Linux does before RUN_STOP) lets a later
+         * RUN_STOP=0 actually disconnect the host for re-enumeration. */
+        dctl &= ~DWC3_DCTL_KEEP_CONNECT;
+        wr(d, DWC3_DCTL, dctl | DWC3_DCTL_RUN_STOP);
+    }
     d->running = 1; return 0;
 }
 int dwc3_poll(struct dwc3 *d, unsigned budget)
@@ -2854,9 +2918,10 @@ int dwc3_stop(struct dwc3 *d)
     wr(d, DWC3_GUSB3PIPECTL(0),
        rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | DWC3_DCTL_KEEP_CONNECT));
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
     d->super_speed = 0u;
+    d->host_attached = 0u;
     d->running = 0; return 0;
 }
 
@@ -2876,6 +2941,11 @@ uint32_t dwc3_link_speed_mbps(const struct dwc3 *d)
     if (d->super_speed >= 2u) return 10000u;
     if (d->super_speed == 1u) return 5000u;
     return d->full_speed ? 12u : 480u;
+}
+
+int dwc3_host_attached(const struct dwc3 *d)
+{
+    return d && d->initialized && d->running && !d->failed && d->host_attached;
 }
 
 int dwc3_set_superspeed_mode(struct dwc3 *d, int enable)
@@ -2905,6 +2975,7 @@ int dwc3_set_superspeed_mode(struct dwc3 *d, int enable)
     d->control_state = CTRL_SETUP;
     d->ss_capable = want;
     d->super_speed = 0u;
+    d->host_attached = 0u;
     d->ncm_ss_burst = (want && d->ncm_enabled && d->init_diag.ram_depth > 0u &&
                        d->ncm_txfifo_depth >= min_bulk_ss * 2u) ? 1u : 0u;
     d->mtp_ss_burst = (want && d->mtp_enabled && d->init_diag.ram_depth > 0u &&

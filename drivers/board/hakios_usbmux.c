@@ -61,13 +61,34 @@ static void
 usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	int last_active = -1;
+	uint64_t last_orient_switch_ns = 0;
 
 	for (;;) {
 		int active = qcom_usb_mux_active();
 		int busy = active || qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
 		    qcom_usb_debug_poll_active();
+		int live_reverse = -1, used_reverse = -1;
 
 		qcom_usb_debug_poll();
+		if (qcom_usb_ss_orientation_mismatch(&live_reverse, &used_reverse)) {
+			uint64_t now, now_ns;
+
+			clock_get_uptime(&now);
+			absolutetime_to_nanoseconds(now, &now_ns);
+			if (now_ns - last_orient_switch_ns >= NSEC_PER_SEC &&
+			    qcom_usb_mode_switch_begin() == 1) {
+				last_orient_switch_ns = now_ns;
+				printf("usb: SuperSpeed lane orientation stale (PHY %d, GPIO60 %d); reinitializing\n",
+				    used_reverse, live_reverse);
+				/* Leave the device stopped long enough for the host to
+				 * observe a real disconnect before reconnecting. */
+				delay_for_interval(100, NSEC_PER_MSEC);
+				if (qcom_usb_mode_switch_finish(QCOM_USB_MODE_APPLE) != 1) {
+					printf("usb: SuperSpeed lane orientation refresh failed\n");
+				}
+				continue;
+			}
+		}
 		active = qcom_usb_mux_active();
 		if (active != last_active) {
 			last_active = active;
@@ -243,6 +264,34 @@ sysctl_usb_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sysctl_usb_stats, "A", "SM8850 DWC3 Apple USBMux status and counters");
+
+static int
+sysctl_usb_link(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	qcom_usb_link_diag ld;
+	char buf[640];
+
+	qcom_usb_link_get_diag(&ld);
+	snprintf(buf, sizeof(buf),
+	    "ss_capable=%u super_speed=%u speed_mbps=%u dcfg=0x%x dsts=0x%x pipe=0x%x gctl=0x%x "
+	    "ncm=%u/%u mtp=%u/%u ram=%u md=%u txf7=0x%x->0x%x txf8=0x%x->0x%x "
+	    "ssphy=%d/%u/%d pcs=0x%x->0x%x pipeclk=0x%x->0x%x/%x aux=0x%x/0x%x typec=0x%x mode=0x%x vdda=0x%x/0x%x rsc=0x%x gpio=0x%x/0x%x q=0x%x/0x%x/0x%x pll=0x%x/0x%x mux=0x%x",
+	    ld.ss_capable, ld.super_speed, ld.link_speed_mbps, ld.dcfg, ld.dsts,
+	    ld.gusb3pipectl, ld.gctl, ld.ncm_enabled, ld.ncm_disable_reason,
+	    ld.mtp_enabled, ld.mtp_disable_reason, ld.ram_depth, ld.mdbytes,
+	    ld.txf7_before, ld.txf7_after, ld.txf8_before, ld.txf8_after,
+	    (int)ld.ss_phy_result, ld.ss_phy_stage, (int)ld.ss_phy_sub,
+	    ld.ss_phy_init_pcs, ld.ss_phy_pcs, ld.ss_phy_init_pipe, ld.ss_phy_pipe, ld.ss_phy_pipe_en,
+	    ld.ss_phy_aux, ld.ss_phy_com_aux, ld.ss_phy_typec, ld.ss_phy_mode,
+	    ld.ss_phy_vdda_phy, ld.ss_phy_vdda_pll, ld.ss_phy_rsc,
+	    ld.ss_phy_gpio60_cfg, ld.ss_phy_gpio60_io,
+	    ld.qscratch_gen, ld.qscratch_hs, ld.qscratch_ss,
+	    ld.ss_phy_pll_c_ready, ld.ss_phy_pll_cmn, ld.ss_phy_pipe_mux);
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_usb_link, "A", "SM8850 DWC3 link speed and SuperSpeed/FIFO diagnostics");
 
 static int
 sysctl_usb_mode(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)

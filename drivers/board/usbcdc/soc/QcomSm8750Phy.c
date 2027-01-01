@@ -39,11 +39,17 @@
 #define QMP_OFF_PCS_SW_RESET   0x1e00u
 #define QMP_OFF_PCS_STATUS     0x1e14u
 #define QMP_OFF_PCS_START      0x1e44u
+#define QMP_OFF_COM_POWER_DOWN 0x0008u
+#define QMP_OFF_COM_SWI        0x000cu
+#define QMP_OFF_COM_RESET_OVRD 0x001cu
+#define QMP_OFF_PCS_POWER_DOWN 0x1e40u
 #define QMP_PCS_PHYSTATUS      (1u << 6)
 
 struct phy_ctx {
     const QCOM_SM8750_PHY_PLATFORM *p;
     QCOM_SM8750_PHY_DIAG *diag;
+    uint64_t cmd_db_base;
+    uint64_t rsc_base;
 };
 
 struct reg_step {
@@ -122,7 +128,7 @@ static int cmd_db_vrm_address(struct phy_ctx *c, const char *name, uint32_t *add
         c->diag->suberror = -22;
         return 0;
     }
-    if (!rd32(c, QUD_SM8750_CMD_DB_BASE + 4u, &magic)) {
+    if (!rd32(c, c->cmd_db_base + 4u, &magic)) {
         c->diag->suberror = -5;
         return 0;
     }
@@ -133,8 +139,8 @@ static int cmd_db_vrm_address(struct phy_ctx *c, const char *name, uint32_t *add
     for (unsigned i = 0; i < 8u; ++i) {
         uint32_t a = 0, b = 0;
         unsigned start, count;
-        if (!rd32(c, QUD_SM8750_CMD_DB_BASE + 8u + 16u * i, &a) ||
-            !rd32(c, QUD_SM8750_CMD_DB_BASE + 12u + 16u * i, &b)) {
+        if (!rd32(c, c->cmd_db_base + 8u + 16u * i, &a) ||
+            !rd32(c, c->cmd_db_base + 12u + 16u * i, &b)) {
             c->diag->suberror = -5;
             return 0;
         }
@@ -150,7 +156,7 @@ static int cmd_db_vrm_address(struct phy_ctx *c, const char *name, uint32_t *add
         }
         for (unsigned n = 0; n < count; ++n) {
             uint32_t k0 = 0, k1 = 0, v = 0;
-            uint64_t at = QUD_SM8750_CMD_DB_BASE + start + 24u * n;
+            uint64_t at = c->cmd_db_base + start + 24u * n;
             if (!rd32(c, at, &k0) || !rd32(c, at + 4u, &k1)) {
                 c->diag->suberror = -5;
                 return 0;
@@ -188,8 +194,8 @@ static int rpmh_vrm_enable(struct phy_ctx *c, uint32_t address, uint32_t mv)
         c->diag->suberror = -22;
         return 0;
     }
-    if (!rd32(c, QUD_SM8750_RSC_DRV2_BASE, &hw) ||
-        !rd32(c, QUD_SM8750_RSC_DRV2_BASE + 0x0cu, &cfg)) {
+    if (!rd32(c, c->rsc_base, &hw) ||
+        !rd32(c, c->rsc_base + 0x0cu, &cfg)) {
         c->diag->suberror = -5;
         return 0;
     }
@@ -208,10 +214,10 @@ static int rpmh_vrm_enable(struct phy_ctx *c, uint32_t address, uint32_t mv)
     stride = major == 2u ? 20u : 24u;
 
     for (slot = 0; slot < 3u; ++slot) {
-        uint64_t b = QUD_SM8750_RSC_DRV2_BASE + 0xd00u + slot * 0x2a0u;
+        uint64_t b = c->rsc_base + 0xd00u + slot * 0x2a0u;
         uint32_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, st = 0;
         if (!rd32(c, b + control, &v0) || !rd32(c, b + enable, &v1) ||
-            !rd32(c, b + wait, &v2) || !rd32(c, QUD_SM8750_RSC_DRV2_BASE + 0xd04u, &v3) ||
+            !rd32(c, b + wait, &v2) || !rd32(c, c->rsc_base + 0xd04u, &v3) ||
             !rd32(c, b + status, &st)) {
             c->diag->suberror = -5;
             return 0;
@@ -225,10 +231,10 @@ static int rpmh_vrm_enable(struct phy_ctx *c, uint32_t address, uint32_t mv)
         return 0;
     }
 
-    uint64_t base = QUD_SM8750_RSC_DRV2_BASE + 0xd00u + slot * 0x2a0u;
+    uint64_t base = c->rsc_base + 0xd00u + slot * 0x2a0u;
     uint32_t bit = 1u << slot;
-    if (!rd32(c, QUD_SM8750_RSC_DRV2_BASE + 0xd00u, &irq) ||
-        !wr32_checked(c, QUD_SM8750_RSC_DRV2_BASE + 0xd00u, irq & ~bit)) {
+    if (!rd32(c, c->rsc_base + 0xd00u, &irq) ||
+        !wr32_checked(c, c->rsc_base + 0xd00u, irq & ~bit)) {
         c->diag->suberror = -5;
         return 0;
     }
@@ -283,9 +289,9 @@ static int rpmh_vrm_enable(struct phy_ctx *c, uint32_t address, uint32_t mv)
         !wr32_checked(c, base + control, 0u) ||
         !wr32_checked(c, base + enable, 0u) ||
         !wr32_checked(c, base + wait, 0u) ||
-        !wr32(c, QUD_SM8750_RSC_DRV2_BASE + 0xd08u, bit) ||
-        !rd32(c, QUD_SM8750_RSC_DRV2_BASE + 0xd00u, &cur) ||
-        !wr32_checked(c, QUD_SM8750_RSC_DRV2_BASE + 0xd00u, (cur & ~bit) | (irq & bit))) {
+        !wr32(c, c->rsc_base + 0xd08u, bit) ||
+        !rd32(c, c->rsc_base + 0xd00u, &cur) ||
+        !wr32_checked(c, c->rsc_base + 0xd00u, (cur & ~bit) | (irq & bit))) {
         c->diag->suberror = -5;
         return 0;
     }
@@ -463,39 +469,41 @@ static int init_m31_hs_phy(struct phy_ctx *c)
     return 1;
 }
 
+/* SM8850/canoe QMP USB3 init table (also matches the DTB qcom,qmp-phy-init-seq). */
+static const struct qmp_pair qmp_seq[] = {
+    {0x0008u, 0x01u}, {0x1e40u, 0x01u},
+    {0x1000u, 0xc0u}, {0x1004u, 0x01u}, {0x1010u, 0x02u}, {0x1014u, 0x16u}, {0x1018u, 0x36u}, {0x101cu, 0x04u},
+    {0x1020u, 0x16u}, {0x1024u, 0x41u}, {0x1028u, 0x41u}, {0x102cu, 0x00u}, {0x1030u, 0x55u}, {0x1034u, 0x75u},
+    {0x1038u, 0x01u}, {0x103cu, 0x01u}, {0x1048u, 0x25u}, {0x104cu, 0x02u}, {0x1050u, 0x5cu}, {0x1054u, 0x0fu},
+    {0x1058u, 0x5cu}, {0x105cu, 0x0fu}, {0x1060u, 0xc0u}, {0x1064u, 0x01u}, {0x1070u, 0x02u}, {0x1074u, 0x16u},
+    {0x1078u, 0x36u}, {0x1080u, 0x08u}, {0x1084u, 0x1au}, {0x1088u, 0x41u}, {0x108cu, 0x00u}, {0x1090u, 0x55u},
+    {0x1094u, 0x75u}, {0x1098u, 0x01u}, {0x10a8u, 0x25u}, {0x10acu, 0x02u}, {0x10bcu, 0x0au}, {0x10c0u, 0x01u},
+    {0x10ccu, 0x62u}, {0x10d0u, 0x02u}, {0x10e8u, 0x0cu}, {0x1110u, 0x1au}, {0x1124u, 0x14u}, {0x1140u, 0x04u},
+    {0x1170u, 0x20u}, {0x1174u, 0x16u}, {0x11a4u, 0xb6u}, {0x11a8u, 0x4au}, {0x11acu, 0x36u}, {0x11b4u, 0x0cu},
+    {0x1434u, 0x00u}, {0x1438u, 0x00u}, {0x143cu, 0x1fu}, {0x1440u, 0x09u}, {0x1484u, 0xf5u}, {0x148cu, 0x11u},
+    {0x1490u, 0x31u}, {0x1494u, 0x5fu}, {0x14a4u, 0x12u}, {0x14e4u, 0x21u}, {0x1608u, 0x0au}, {0x1614u, 0x06u},
+    {0x1630u, 0x2fu}, {0x1634u, 0x7fu}, {0x163cu, 0xffu}, {0x1640u, 0x0fu}, {0x1644u, 0x99u}, {0x164cu, 0x08u},
+    {0x1650u, 0x08u}, {0x1654u, 0x00u}, {0x1658u, 0x0au}, {0x1660u, 0x20u}, {0x16d4u, 0x54u}, {0x16d8u, 0x0fu},
+    {0x16dcu, 0x13u}, {0x16ecu, 0x0eu}, {0x16f0u, 0x4au}, {0x16f4u, 0x0au}, {0x16f8u, 0x07u}, {0x16fcu, 0x00u},
+    {0x1710u, 0x27u}, {0x1718u, 0x0cu}, {0x171cu, 0x04u}, {0x1724u, 0x0eu}, {0x175cu, 0x3fu}, {0x1760u, 0xbfu},
+    {0x1764u, 0xffu}, {0x1768u, 0xdfu}, {0x176cu, 0xedu}, {0x1770u, 0x19u}, {0x1774u, 0x09u}, {0x1778u, 0x91u},
+    {0x177cu, 0xb7u}, {0x1780u, 0xaau}, {0x17a0u, 0x04u}, {0x17a4u, 0x38u}, {0x17a8u, 0x0cu}, {0x17b0u, 0x10u},
+    {0x17e4u, 0x14u}, {0x17f8u, 0x08u}, {0x1834u, 0x00u}, {0x1838u, 0x00u}, {0x183cu, 0x1fu}, {0x1840u, 0x09u},
+    {0x1884u, 0xf5u}, {0x188cu, 0x11u}, {0x1890u, 0x31u}, {0x1894u, 0x5fu}, {0x18a4u, 0x12u}, {0x18e4u, 0x05u},
+    {0x1a08u, 0x0au}, {0x1a14u, 0x06u}, {0x1a30u, 0x2fu}, {0x1a34u, 0x7fu}, {0x1a3cu, 0xffu}, {0x1a40u, 0x0fu},
+    {0x1a44u, 0x99u}, {0x1a4cu, 0x08u}, {0x1a50u, 0x08u}, {0x1a54u, 0x00u}, {0x1a58u, 0x0au}, {0x1a60u, 0x20u},
+    {0x1ad4u, 0x54u}, {0x1ad8u, 0x0fu}, {0x1adcu, 0x13u}, {0x1aecu, 0x0eu}, {0x1af0u, 0x4au}, {0x1af4u, 0x0au},
+    {0x1af8u, 0x07u}, {0x1afcu, 0x00u}, {0x1b10u, 0x27u}, {0x1b18u, 0x0cu}, {0x1b1cu, 0x04u}, {0x1b24u, 0x0eu},
+    {0x1b5cu, 0x3fu}, {0x1b60u, 0xbfu}, {0x1b64u, 0xffu}, {0x1b68u, 0xdfu}, {0x1b6cu, 0xedu}, {0x1b70u, 0x19u},
+    {0x1b74u, 0x09u}, {0x1b78u, 0x91u}, {0x1b7cu, 0xb7u}, {0x1b80u, 0xaau}, {0x1ba0u, 0x04u}, {0x1ba4u, 0x38u},
+    {0x1ba8u, 0x0cu}, {0x1bb0u, 0x10u}, {0x1be4u, 0x14u}, {0x1bf8u, 0x08u}, {0x1ec4u, 0xc4u}, {0x1ec8u, 0x89u},
+    {0x1eccu, 0x20u}, {0x1ed8u, 0x13u}, {0x1edcu, 0x21u}, {0x1f88u, 0x55u}, {0x1f90u, 0xe7u}, {0x1f94u, 0x03u},
+    {0x1fb0u, 0x0au}, {0x1fc0u, 0x88u}, {0x1fc4u, 0x13u}, {0x1fd0u, 0x0cu}, {0x1fdcu, 0x4bu}, {0x1fecu, 0x10u},
+    {0x2118u, 0xf8u}, {0x213cu, 0x07u}, {0x2140u, 0x40u}, {0x2144u, 0x00u}
+};
+
 static int init_qmp_ss_phy(struct phy_ctx *c)
 {
-    static const struct qmp_pair qmp_seq[] = {
-        {0x0008u, 0x01u}, {0x1e40u, 0x01u},
-        {0x1000u, 0xc0u}, {0x1004u, 0x01u}, {0x1010u, 0x02u}, {0x1014u, 0x16u}, {0x1018u, 0x36u}, {0x101cu, 0x04u},
-        {0x1020u, 0x16u}, {0x1024u, 0x41u}, {0x1028u, 0x41u}, {0x102cu, 0x00u}, {0x1030u, 0x55u}, {0x1034u, 0x75u},
-        {0x1038u, 0x01u}, {0x103cu, 0x01u}, {0x1048u, 0x25u}, {0x104cu, 0x02u}, {0x1050u, 0x5cu}, {0x1054u, 0x0fu},
-        {0x1058u, 0x5cu}, {0x105cu, 0x0fu}, {0x1060u, 0xc0u}, {0x1064u, 0x01u}, {0x1070u, 0x02u}, {0x1074u, 0x16u},
-        {0x1078u, 0x36u}, {0x1080u, 0x08u}, {0x1084u, 0x1au}, {0x1088u, 0x41u}, {0x108cu, 0x00u}, {0x1090u, 0x55u},
-        {0x1094u, 0x75u}, {0x1098u, 0x01u}, {0x10a8u, 0x25u}, {0x10acu, 0x02u}, {0x10bcu, 0x0au}, {0x10c0u, 0x01u},
-        {0x10ccu, 0x62u}, {0x10d0u, 0x02u}, {0x10e8u, 0x0cu}, {0x1110u, 0x1au}, {0x1124u, 0x14u}, {0x1140u, 0x04u},
-        {0x1170u, 0x20u}, {0x1174u, 0x16u}, {0x11a4u, 0xb6u}, {0x11a8u, 0x4au}, {0x11acu, 0x36u}, {0x11b4u, 0x0cu},
-        {0x1434u, 0x00u}, {0x1438u, 0x00u}, {0x143cu, 0x1fu}, {0x1440u, 0x09u}, {0x1484u, 0xf5u}, {0x148cu, 0x11u},
-        {0x1490u, 0x31u}, {0x1494u, 0x5fu}, {0x14a4u, 0x12u}, {0x14e4u, 0x21u}, {0x1608u, 0x0au}, {0x1614u, 0x06u},
-        {0x1630u, 0x2fu}, {0x1634u, 0x7fu}, {0x163cu, 0xffu}, {0x1640u, 0x0fu}, {0x1644u, 0x99u}, {0x164cu, 0x08u},
-        {0x1650u, 0x08u}, {0x1654u, 0x00u}, {0x1658u, 0x0au}, {0x1660u, 0x20u}, {0x16d4u, 0x54u}, {0x16d8u, 0x0fu},
-        {0x16dcu, 0x13u}, {0x16ecu, 0x0eu}, {0x16f0u, 0x4au}, {0x16f4u, 0x0au}, {0x16f8u, 0x07u}, {0x16fcu, 0x00u},
-        {0x1710u, 0x27u}, {0x1718u, 0x0cu}, {0x171cu, 0x04u}, {0x1724u, 0x0eu}, {0x175cu, 0x3fu}, {0x1760u, 0xbfu},
-        {0x1764u, 0xffu}, {0x1768u, 0xdfu}, {0x176cu, 0xedu}, {0x1770u, 0x19u}, {0x1774u, 0x09u}, {0x1778u, 0x91u},
-        {0x177cu, 0xb7u}, {0x1780u, 0xaau}, {0x17a0u, 0x04u}, {0x17a4u, 0x38u}, {0x17a8u, 0x0cu}, {0x17b0u, 0x10u},
-        {0x17e4u, 0x14u}, {0x17f8u, 0x08u}, {0x1834u, 0x00u}, {0x1838u, 0x00u}, {0x183cu, 0x1fu}, {0x1840u, 0x09u},
-        {0x1884u, 0xf5u}, {0x188cu, 0x11u}, {0x1890u, 0x31u}, {0x1894u, 0x5fu}, {0x18a4u, 0x12u}, {0x18e4u, 0x05u},
-        {0x1a08u, 0x0au}, {0x1a14u, 0x06u}, {0x1a30u, 0x2fu}, {0x1a34u, 0x7fu}, {0x1a3cu, 0xffu}, {0x1a40u, 0x0fu},
-        {0x1a44u, 0x99u}, {0x1a4cu, 0x08u}, {0x1a50u, 0x08u}, {0x1a54u, 0x00u}, {0x1a58u, 0x0au}, {0x1a60u, 0x20u},
-        {0x1ad4u, 0x54u}, {0x1ad8u, 0x0fu}, {0x1adcu, 0x13u}, {0x1aecu, 0x0eu}, {0x1af0u, 0x4au}, {0x1af4u, 0x0au},
-        {0x1af8u, 0x07u}, {0x1afcu, 0x00u}, {0x1b10u, 0x27u}, {0x1b18u, 0x0cu}, {0x1b1cu, 0x04u}, {0x1b24u, 0x0eu},
-        {0x1b5cu, 0x3fu}, {0x1b60u, 0xbfu}, {0x1b64u, 0xffu}, {0x1b68u, 0xdfu}, {0x1b6cu, 0xedu}, {0x1b70u, 0x19u},
-        {0x1b74u, 0x09u}, {0x1b78u, 0x91u}, {0x1b7cu, 0xb7u}, {0x1b80u, 0xaau}, {0x1ba0u, 0x04u}, {0x1ba4u, 0x38u},
-        {0x1ba8u, 0x0cu}, {0x1bb0u, 0x10u}, {0x1be4u, 0x14u}, {0x1bf8u, 0x08u}, {0x1ec4u, 0xc4u}, {0x1ec8u, 0x89u},
-        {0x1eccu, 0x20u}, {0x1ed8u, 0x13u}, {0x1edcu, 0x21u}, {0x1f88u, 0x55u}, {0x1f90u, 0xe7u}, {0x1f94u, 0x03u},
-        {0x1fb0u, 0x0au}, {0x1fc0u, 0x88u}, {0x1fc4u, 0x13u}, {0x1fd0u, 0x0cu}, {0x1fdcu, 0x4bu}, {0x1fecu, 0x10u},
-        {0x2118u, 0xf8u}, {0x213cu, 0x07u}, {0x2140u, 0x40u}, {0x2144u, 0x00u}
-    };
     uint32_t gpio_in = 0, typec = 0, pcs = 0;
 
     if (!rd32(c, QUD_SM8750_TLMM_GPIO61_BASE + 4u, &gpio_in) ||
@@ -552,6 +560,326 @@ static int init_qmp_ss_phy(struct phy_ctx *c)
     return 1;
 }
 
+
+/* Send one RPMh request through the apps RSC's first command slot set,
+ * choosing the v2/v3 register layout from the sequencer's major version.
+ * (drivers/board/rpmh.h does the same for the other HakiOS drivers.) */
+static int sm8850_rpmh_write(struct phy_ctx *c, const uint32_t *addr, const uint32_t *data, unsigned count)
+{
+    uint32_t id = 0u, irq_enable = 0u, val = 0u;
+    uint32_t wait, control, status, cmd_enable, msgid, stride;
+    uint64_t tcs;
+    int done = 0;
+
+    if (!count || count > 16u) {
+        c->diag->suberror = -22;
+        return 0;
+    }
+    if (!rd32(c, c->rsc_base, &id)) {
+        c->diag->suberror = -5;
+        return 0;
+    }
+    c->diag->rsc_id = id;
+    if (((id >> 16) & 0xffu) >= 3u) {
+        wait = 0x20u; control = 0x24u; status = 0x28u;
+        cmd_enable = 0x2cu; msgid = 0x34u; stride = 24u;
+    } else {
+        wait = 0x10u; control = 0x14u; status = 0x18u;
+        cmd_enable = 0x1cu; msgid = 0x30u; stride = 20u;
+    }
+    tcs = c->rsc_base + 0xd00u;
+    if (!rd32(c, tcs + 0x00u, &irq_enable)) {
+        c->diag->suberror = -5;
+        return 0;
+    }
+    for (unsigned i = 0; ; ++i) {
+        if (!rd32(c, tcs + status, &val)) {
+            c->diag->suberror = -5;
+            return 0;
+        }
+        if (val != 0u) {
+            break;
+        }
+        if (i >= 2000u) {
+            c->diag->suberror = -16;
+            return 0;
+        }
+        c->p->delay_us(c->p->cookie, 100u);
+    }
+    if (!rd32(c, tcs + control, &val) ||
+        !wr32(c, tcs + control, val & ~(1u << 24)) ||
+        !wr32(c, tcs + control, val & ~(1u << 16)) ||
+        !wr32(c, tcs + 0x08u, 1u)) {
+        c->diag->suberror = -5;
+        return 0;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t at = tcs + msgid + stride * i;
+        if (!wr32(c, at, 0x10108u) || !wr32(c, at + 4u, addr[i]) || !wr32(c, at + 8u, data[i])) {
+            c->diag->suberror = -5;
+            return 0;
+        }
+    }
+    if (!wr32(c, tcs + wait, (1u << count) - 1u) ||
+        !wr32(c, tcs + cmd_enable, (1u << count) - 1u) ||
+        !wr32(c, tcs + 0x00u, irq_enable | 1u) ||
+        !wr32(c, tcs + control, 1u << 16) ||
+        !wr32(c, tcs + control, (1u << 16) | (1u << 24))) {
+        c->diag->suberror = -5;
+        return 0;
+    }
+    for (unsigned i = 0; i < 2000u && !done; ++i) {
+        if (!rd32(c, tcs + 0x04u, &val)) {
+            c->diag->suberror = -5;
+            return 0;
+        }
+        done = (val & 1u) != 0u;
+        if (!done) {
+            c->p->delay_us(c->p->cookie, 100u);
+        }
+    }
+    (void)rd32(c, tcs + control, &val);
+    (void)wr32(c, tcs + control, val & ~((1u << 24) | (1u << 16)));
+    (void)wr32(c, tcs + cmd_enable, 0u);
+    (void)wr32(c, tcs + wait, 0u);
+    (void)wr32(c, tcs + 0x08u, 1u);
+    (void)wr32(c, tcs + 0x00u, irq_enable);
+    if (!done) {
+        c->diag->suberror = -110;
+        return 0;
+    }
+    return 1;
+}
+
+/* SM8850 QMP supplies: vdda-phy (pmh0110_d_l1, 1.2 V) and vdda-pll
+ * (pmh0110_f_l4, 0.88 V).  The DTB gives the cmd_db resource names directly. */
+static int sm8850_enable_rails(struct phy_ctx *c)
+{
+    static const struct { const char *name; uint32_t mv; } rails[] = {
+        { "L1D_E0", 1200u },
+        { "L4F_E0", 880u }
+    };
+    uint32_t addrs[2] = {0, 0};
+
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (!cmd_db_vrm_address(c, rails[i].name, &addrs[i])) {
+            c->diag->stage = QSM8750_PHY_ERR_CMD_DB;
+            return 0;
+        }
+    }
+    c->diag->vdda_phy_addr = addrs[0];
+    c->diag->vdda_pll_addr = addrs[1];
+    for (unsigned i = 0; i < 2u; ++i) {
+        uint32_t reg[3] = { addrs[i], addrs[i] + 8u, addrs[i] + 4u };
+        uint32_t val[3] = { rails[i].mv, 7u, 1u };
+        if (!sm8850_rpmh_write(c, reg, val, 3u)) {
+            c->diag->stage = QSM8750_PHY_ERR_RPMH;
+            return 0;
+        }
+    }
+    c->p->delay_us(c->p->cookie, 2000u);
+    return 1;
+}
+
+/* SM8850/canoe QMP USB3 SuperSpeed PHY init.
+ *
+ * Enables the QMP supplies (vdda-phy L1D_E0 1.20 V, vdda-pll L4F_E0 0.88 V)
+ * via RPMh, the SM8850 TCSRCC USB3 reference clock, the USB3 PHY GDSC, the
+ * aux clocks and the QMP PHY resets, then runs the SM8850 combo PHY common,
+ * SerDes and PCS start sequence.  The eUSB2 HS PHY and its rails are
+ * inherited.  TYPEC uses software port select; lane orientation follows the
+ * GPIO60 strap (0 normal, 1 reversed).
+ */
+QCOM_SM8750_PHY_RESULT
+QcomSm8850UsbSsPhyInit(const QCOM_SM8750_PHY_PLATFORM *platform, QCOM_SM8750_PHY_DIAG *diag)
+{
+    QCOM_SM8750_PHY_DIAG local = {0};
+    struct phy_ctx ctx = {platform, diag ? diag : &local, 0, 0};
+    const uint64_t ss = QUD_SM8750_SS_PHY_BASE;
+    uint32_t dctl = 0u, dsts = 0u, value = 0u;
+    static const uint32_t phy_resets[] = { 0x50000u, 0x50008u };
+    static const struct { uint32_t off; uint32_t clear; uint32_t set; } com_init[] = {
+        { QMP_OFF_COM_POWER_DOWN, 0u, 1u },
+        { QMP_OFF_COM_RESET_OVRD, 0u, 0x0fu },
+        { QMP_OFF_TYPEC_CTRL, 0x03u, 0x02u },
+        { 0x00u, 0u, 0x03u },
+        { QMP_OFF_COM_RESET_OVRD, 0x0fu, 0u },
+        { QMP_OFF_COM_SWI, 0x03u, 0u },
+        { QMP_OFF_COM_SW_RESET, 0x01u, 0u },
+        { QMP_OFF_PCS_POWER_DOWN, 0u, 0x01u }
+    };
+
+    *ctx.diag = local;
+    ctx.cmd_db_base = QUD_SM8850_CMD_DB_BASE;
+    ctx.rsc_base = QUD_SM8850_RSC_DRV2_BASE;
+    if (!platform || !platform->read32 || !platform->write32 || !platform->delay_us) {
+        ctx.diag->stage = QSM8750_PHY_ERR_ARG;
+        return QSM8750_PHY_ERR_ARG;
+    }
+    /* The DWC3 core must be halted while the QMP PHY is configured. */
+    if (!rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL, &dctl) ||
+        !rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DSTS, &dsts)) {
+        ctx.diag->stage = QSM8750_PHY_ERR_IO;
+        return QSM8750_PHY_ERR_IO;
+    }
+    if (dctl & DWC3_DCTL_RUN_STOP) {
+        if (!wr32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL,
+                  dctl & ~DWC3_DCTL_RUN_STOP)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+        for (unsigned i = 0; i < 500u; ++i) {
+            if (!rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DSTS, &dsts)) {
+                ctx.diag->stage = QSM8750_PHY_ERR_IO;
+                return QSM8750_PHY_ERR_IO;
+            }
+            if (dsts & DWC3_DSTS_DEVCTRLHLT) {
+                break;
+            }
+            platform->delay_us(platform->cookie, 100u);
+        }
+        /* dctl still holds the value from before the stop request.  Read it
+         * again now that the controller has halted so the check below does
+         * not use the stale running state. */
+        if (!rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL, &dctl)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+    }
+    if ((dctl & DWC3_DCTL_RUN_STOP) || !(dsts & DWC3_DSTS_DEVCTRLHLT)) {
+        ctx.diag->stage = QSM8750_PHY_ERR_NOT_HALTED;
+        return QSM8750_PHY_ERR_NOT_HALTED;
+    }
+    (void)rd32(&ctx, ss + QMP_OFF_TYPEC_CTRL, &ctx.diag->typec_ctrl);
+    (void)rd32(&ctx, ss + 0x00u, &ctx.diag->phy_mode_ctrl);
+    (void)rd32(&ctx, ss + QMP_OFF_PCS_STATUS, &ctx.diag->init_ss_pcs);
+    (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39068u, &ctx.diag->init_gcc_aux);
+    (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x3906cu, &ctx.diag->init_gcc_com_aux);
+    (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39070u, &ctx.diag->init_pipe_cbcr);
+    (void)rd32(&ctx, QUD_SM8850_TLMM_GPIO60_BASE, &ctx.diag->gpio60_cfg);
+    (void)rd32(&ctx, QUD_SM8850_TLMM_GPIO60_BASE + 4u, &ctx.diag->gpio60_io);
+    /* Record the lane direction actually programmed into TYPEC_CTRL below.
+     * The orientation watchdog compares this with the live GPIO60 value; a
+     * stale zero here makes it retry a correct USB2-only connection forever. */
+    ctx.diag->lane_reverse = ctx.diag->gpio60_io & 1u;
+
+    /* 1. QMP supplies (vdda-phy 1.2 V, vdda-pll 0.88 V). */
+    if (!sm8850_enable_rails(&ctx)) {
+        return (QCOM_SM8750_PHY_RESULT)ctx.diag->stage;
+    }
+    /* 2. SM8850 TCSRCC USB2/USB3 reference clock gates. */
+    if (!set_mask32(&ctx, QUD_SM8850_TCSRCC_BASE + QUD_SM8850_TCSRCC_USB2_CLKREF_OFF, 0u, 1u) ||
+        !set_mask32(&ctx, QUD_SM8850_TCSRCC_BASE + QUD_SM8850_TCSRCC_USB3_CLKREF_OFF, 0u, 1u)) {
+        ctx.diag->stage = QSM8750_PHY_ERR_IO;
+        return QSM8750_PHY_ERR_IO;
+    }
+    /* 3. USB3 PHY power domain (the DWC3/USB30 domain is inherited on). */
+    if (!enable_gdsc(&ctx, GCC_USB3_PHY_GDSCR, GCC_USB3_PHY_CFG_GDSCR)) {
+        return (QCOM_SM8750_PHY_RESULT)ctx.diag->stage;
+    }
+    /* 4. QMP PHY resets from the DTB: "phy" and "common". */
+    for (unsigned i = 0; i < sizeof(phy_resets) / sizeof(phy_resets[0]); ++i) {
+        if (!wr32(&ctx, QUD_SM8750_GCC_BASE + phy_resets[i], 1u)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+        platform->delay_us(platform->cookie, 20u);
+        if (!wr32(&ctx, QUD_SM8750_GCC_BASE + phy_resets[i], 0u)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+        platform->delay_us(platform->cookie, 20u);
+    }
+    /* 5. The QMP side's aux and common-aux clocks. */
+    if (!enable_cbcr(&ctx, 0x39068u, 1) || !enable_cbcr(&ctx, 0x3906cu, 1)) {
+        return (QCOM_SM8750_PHY_RESULT)ctx.diag->stage;
+    }
+    /* 6. QMP common block, mirroring qmp_combo_com_init().  TYPEC selects the
+     * software port-select mux; the orientation comes from the GPIO60 strap
+     * (0 = normal 0x02, 1 = reversed 0x03). */
+    for (unsigned i = 0; i < sizeof(com_init) / sizeof(com_init[0]); ++i) {
+        uint32_t set = com_init[i].set;
+        if (com_init[i].off == QMP_OFF_TYPEC_CTRL) {
+            set = 0x02u | (ctx.diag->gpio60_io & 0x1u);
+        }
+        if (!set_mask32(&ctx, ss + com_init[i].off, com_init[i].clear, set)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+    }
+    /* 7. SerDes table first, then the pipe clock, then the lane/PCS tables. */
+    for (unsigned i = 0; i < sizeof(qmp_seq) / sizeof(qmp_seq[0]); ++i) {
+        if (qmp_seq[i].offset >= 0x1000u && qmp_seq[i].offset < 0x1400u) {
+            if (!wr32(&ctx, ss + qmp_seq[i].offset, qmp_seq[i].value)) {
+                ctx.diag->stage = QSM8750_PHY_ERR_IO;
+                return QSM8750_PHY_ERR_IO;
+            }
+        }
+    }
+    if (!set_mask32(&ctx, QUD_SM8750_GCC_BASE + 0x39074u, 0x3u, 0u) ||
+        !enable_cbcr(&ctx, 0x39070u, 0)) {
+        ctx.diag->stage = QSM8750_PHY_ERR_IO;
+        return QSM8750_PHY_ERR_IO;
+    }
+    (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39070u, &ctx.diag->pipe_cbcr_after_enable);
+    for (unsigned i = 0; i < sizeof(qmp_seq) / sizeof(qmp_seq[0]); ++i) {
+        if (qmp_seq[i].offset >= 0x1400u) {
+            if (!wr32(&ctx, ss + qmp_seq[i].offset, qmp_seq[i].value)) {
+                ctx.diag->stage = QSM8750_PHY_ERR_IO;
+                return QSM8750_PHY_ERR_IO;
+            }
+        }
+    }
+    /* 8. Clear the PCS reset, start SerDes + PCS, wait for PHYSTATUS to clear. */
+    if (!set_mask32(&ctx, ss + QMP_OFF_PCS_SW_RESET, 0x01u, 0u) ||
+        !set_mask32(&ctx, ss + QMP_OFF_PCS_START, 0u, 0x03u)) {
+        ctx.diag->stage = QSM8750_PHY_ERR_IO;
+        return QSM8750_PHY_ERR_IO;
+    }
+    for (unsigned i = 0; i < 200u; ++i) {
+        if (!rd32(&ctx, ss + QMP_OFF_PCS_STATUS, &value)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+        ctx.diag->final_ss_pcs = value;
+        if (!(value & QMP_PCS_PHYSTATUS)) {
+            break;
+        }
+        platform->delay_us(platform->cookie, 100u);
+    }
+    (void)rd32(&ctx, ss + QMP_OFF_TYPEC_CTRL, &ctx.diag->typec_ctrl);
+    (void)rd32(&ctx, ss + 0x00u, &ctx.diag->phy_mode_ctrl);
+    (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39070u, &ctx.diag->final_pipe_cbcr);
+    if (ctx.diag->final_ss_pcs & QMP_PCS_PHYSTATUS) {
+        ctx.diag->suberror = -110;
+        ctx.diag->stage = QSM8750_PHY_ERR_QMP_TIMEOUT;
+        return QSM8750_PHY_ERR_QMP_TIMEOUT;
+    }
+    /* 9. The PHY PLL must now drive the GCC pipe clock (bit 31 = halted). */
+    for (unsigned i = 0; i < 200u; ++i) {
+        if (!rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39070u, &value)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+        ctx.diag->final_pipe_cbcr = value;
+        if (!(value & (1u << 31))) {
+            break;
+        }
+        platform->delay_us(platform->cookie, 100u);
+    }
+    if (ctx.diag->final_pipe_cbcr & (1u << 31)) {
+        ctx.diag->suberror = 0x39070;
+        ctx.diag->stage = QSM8750_PHY_ERR_CLOCK;
+        return QSM8750_PHY_ERR_CLOCK;
+    }
+    (void)rd32(&ctx, ss + 0x11f8u, &ctx.diag->pll_ready_status);
+    (void)rd32(&ctx, ss + 0x11d0u, &ctx.diag->pll_cmn_status);
+    (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39074u, &ctx.diag->pipe_mux);
+    ctx.diag->stage = QSM8750_PHY_OK;
+    ctx.diag->suberror = 0;
+    return QSM8750_PHY_OK;
+}
+
 static int configure_qscratch_and_core(struct phy_ctx *c)
 {
     if (!set_mask32(c, QUD_SM8750_QSCRATCH_BASE + QSCRATCH_OFF_HS_PHY_CTRL, 0u, 0x100u)) {
@@ -583,7 +911,10 @@ QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *plat
                                             QCOM_SM8750_PHY_DIAG *diag)
 {
     QCOM_SM8750_PHY_DIAG local = {0};
-    struct phy_ctx ctx = {platform, diag ? diag : &local};
+    struct phy_ctx ctx = {platform, diag ? diag : &local, 0, 0};
+
+    ctx.cmd_db_base = QUD_SM8750_CMD_DB_BASE;
+    ctx.rsc_base = QUD_SM8750_RSC_DRV2_BASE;
     uint32_t dctl = 0, dsts = 0;
 
     *ctx.diag = local;

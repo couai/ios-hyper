@@ -219,6 +219,7 @@ const void *dwc3_descriptor(const struct dwc3 *dev, unsigned int type, unsigned 
 int dwc3_superspeed_capable(const struct dwc3 *dev);
 int dwc3_superspeed_active(const struct dwc3 *dev);
 uint32_t dwc3_link_speed_mbps(const struct dwc3 *dev);
+int dwc3_host_attached(const struct dwc3 *dev);
 int dwc3_set_superspeed_mode(struct dwc3 *dev, int enable);
 
 /* Apple USB Device Mode (0x05AC:0x12A8): IF 0 PTP (06/01/01) + IF 1 USBMux (FF/FE/02). */

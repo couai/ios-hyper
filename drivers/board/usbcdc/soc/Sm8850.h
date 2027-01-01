@@ -46,6 +46,8 @@
 #define QUD_QSCRATCH_HS_PHY_CTRL_OFFSET 0xf8810u
 #define QUD_QSCRATCH_VBUS_MASK ((1u << 20) | (1u << 28))
 #define QUD_SM8750_PHY_WAKE 0
+/* SM8850: the HS PHY and its rails are inherited; the kernel only needs to initialize the QMP USB3 PHY. */
+#define QUD_SM8850_PHY_WAKE 1
 #define QUD_PSCI_SMC_RESET 0
 
 #endif

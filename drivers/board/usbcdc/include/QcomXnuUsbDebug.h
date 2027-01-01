@@ -95,6 +95,26 @@ typedef struct qcom_usb_debug_status {
     uint32_t prepare_result, prepare_stage, prepare_readback;
 } qcom_usb_debug_status;
 
+typedef struct qcom_usb_link_diag {
+    uint32_t ss_capable, super_speed, link_speed_mbps;
+    uint32_t dcfg, dsts, gusb3pipectl, gctl;
+    uint32_t ncm_enabled, ncm_disable_reason;
+    uint32_t mtp_enabled, mtp_disable_reason;
+    uint32_t ram_depth, mdbytes;
+    uint32_t txf7_before, txf7_after, txf8_before, txf8_after;
+    uint32_t ss_phy_result, ss_phy_stage, ss_phy_sub;
+    uint32_t ss_phy_init_pcs, ss_phy_pcs, ss_phy_init_pipe, ss_phy_pipe;
+    uint32_t ss_phy_typec, ss_phy_mode;
+    uint32_t ss_phy_vdda_phy, ss_phy_vdda_pll;
+    uint32_t ss_phy_aux, ss_phy_com_aux;
+    uint32_t ss_phy_pipe_en;
+    uint32_t ss_phy_rsc;
+    uint32_t ss_phy_gpio60_cfg, ss_phy_gpio60_io;
+    uint32_t qscratch_gen, qscratch_hs, qscratch_ss;
+    uint32_t ss_phy_pll_c_ready, ss_phy_pll_cmn, ss_phy_pipe_mux;
+} qcom_usb_link_diag;
+void qcom_usb_link_get_diag(qcom_usb_link_diag *out);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -289,6 +309,8 @@ size_t qcom_usb_mux_tx_pending(void);
 int qcom_usb_mux_tx_idle(void);
 int qcom_usb_mux_enabled(void);
 int qcom_usb_mux_active(void);
+int qcom_usb_host_attached(void);
+int qcom_usb_ss_orientation_mismatch(int *live_reverse, int *used_reverse);
 uint32_t qcom_usb_mux_max_packet(void);
 uint32_t qcom_usb_mux_generation(void);
 void qcom_usb_mux_flush(void);

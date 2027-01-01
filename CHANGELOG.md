@@ -295,6 +295,13 @@ tags yet, so the current work is one section.
 - For developers: NativeMetal V2, a Metal driver without Vulkan between, as an experiment. Only in builds with `NATIVEMETAL=1`, and only
   for the programs named in `metal_nm_procs=` (#69)
 
+## 2027-01-01
+
+- The boot menu comes right after the phone's own logo. The Project Silicium logo is gone, and so is some 9 s of waiting: the
+  UEFI no longer looks for other systems first. Needs a newly built boot image
+- The UEFI drew its log where nobody sees it and emptied 43 MB of cache after every message. It no longer does: the Xiaomi 17
+  Pro Max was in iOS 42 s after its logo instead of 63 s. Needs a newly built boot image
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone
