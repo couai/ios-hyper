@@ -70,7 +70,7 @@ sudo pacman -S --needed git python 7zip lz4 gcc qemu-system-aarch64 qemu-ui-gtk 
 reads APFS.)
 
 ```sh
-git clone https://github.com/oosexgang/hakios-xnu-kernel.git hakios
+git clone https://github.com/oosexgang/hxnu-mainline-kernel.git hakios
 cd hakios
 common/setup.sh               # brings hakios-xnu-userland into the same tree, checks the host
 darwin165/fetch.sh               # downloads 7.4 GB from Apple's CDN and extracts what is needed (5-15 min)
