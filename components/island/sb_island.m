@@ -185,6 +185,39 @@ my_window_layout(UIWindow *self, SEL cmd)
 	self.frame = frame;
 }
 
+/*
+ * (2027-01-01) The dot of the microphone and the camera has windows of its own, one of them above all of SpringBoard's scenes
+ * (SBRecordingIndicatorAboveBlankingWindow, seen while Siri listens), laid out for the island's own place: a second island 2 pt
+ * under ours. They move with the island.
+ */
+static IMP orig_dot_layout, orig_dot_above_layout;
+
+static void
+dot_window_moved(UIWindow *w)
+{
+	CGRect f = w.frame;
+
+	if (island_scale != 1.0 || f.size.width > f.size.height || fabs(f.origin.y - island_y) < 0.01) {
+		return;
+	}
+	f.origin.y = island_y;
+	w.frame = f;
+}
+
+static void
+my_dot_layout(UIWindow *self, SEL cmd)
+{
+	((void (*)(id, SEL))orig_dot_layout)(self, cmd);
+	dot_window_moved(self);
+}
+
+static void
+my_dot_above_layout(UIWindow *self, SEL cmd)
+{
+	((void (*)(id, SEL))orig_dot_above_layout)(self, cmd);
+	dot_window_moved(self);
+}
+
 /* ---- the curtain, the gain maps, the content view, the line -------------------------------------------------------- */
 
 static IMP orig_curtain_move, orig_gain_move, orig_gain_layout, orig_content_layout, orig_pass_layout;
@@ -668,6 +701,83 @@ my_did_finish(UIApplication *self, SEL cmd, id application)
 	make_pill(self);
 }
 
+/* ---- Siri: its light and its place for the island ------------------------------------------------------------------ */
+
+static IMP orig_siri_frames, orig_exclusion_area;
+
+/*
+ * (2027-01-01) SpringBoard tells Siri where the island is, as places inside the island's window. That window is moved here
+ * (island_y), so what Siri drew around the island stayed where the island would have been. The places move with it.
+ */
+static void
+my_siri_frames(id self, SEL cmd, NSArray *frames)
+{
+	NSMutableArray *moved = [NSMutableArray arrayWithCapacity:frames.count];
+
+	for (NSValue *v in frames) {
+		if (![v isKindOfClass:[NSValue class]] || strcmp(v.objCType, @encode(CGRect)) != 0) {
+			[moved addObject:v];
+			continue;
+		}
+		CGRect r = v.CGRectValue;
+		CGFloat middle = UIScreen.mainScreen.bounds.size.width / 2;
+
+		if (!CGRectIsEmpty(r) && r.origin.y < 40 && fabs(CGRectGetMidX(r) - middle) < 40) {
+			r.origin.y += island_y;
+		}
+		[moved addObject:[NSValue valueWithCGRect:r]];
+	}
+	((void (*)(id, SEL, id))orig_siri_frames)(self, cmd, frames != nil ? moved : nil);
+}
+
+/*
+ * (2027-01-01) The light around the screen's edge (UIKit's _UIIntelligenceSystemLightView, Siri's look) leaves a hole for the
+ * island, whose place it takes from the screen's own description: -[UIScreen _exclusionArea].rect. That one is told the
+ * moved place; everyone else who asks (the status bar above all) gets the screen's. It is told apart by where it asks from:
+ * UIKitCore's code between two places, counted from -[UIScreen _exclusionArea] itself (24A437: 0x18610deb8 and 0x18495bfe8).
+ * On another build nobody is in there, and nothing moves.
+ */
+#define LIGHT_SHAPE_FROM        (0x18610deb8L - 0x18495bfe8L)
+#define LIGHT_SHAPE_TO          (0x18610e440L - 0x18495bfe8L)
+
+@interface HKMovedArea : NSObject {
+@public
+	id area;
+	CGRect moved;
+}
+@end
+
+@implementation HKMovedArea
+- (CGRect)rect { return moved; }
+- (id)forwardingTargetForSelector:(SEL)sel { return area; }
+- (BOOL)respondsToSelector:(SEL)sel { return [super respondsToSelector:sel] || [area respondsToSelector:sel]; }
+- (BOOL)conformsToProtocol:(Protocol *)protocol { return [area conformsToProtocol:protocol]; }
+@end
+
+static id
+my_exclusion_area(UIScreen *self, SEL cmd)
+{
+	const long from = (long)((uintptr_t)__builtin_return_address(0) & 0x7fffffffffUL) - (long)((uintptr_t)orig_exclusion_area & 0x7fffffffffUL);
+	id area = ((id (*)(id, SEL))orig_exclusion_area)(self, cmd);
+
+	if (area == nil || ![area respondsToSelector:@selector(rect)]) {
+		return area;
+	}
+	const BOOL light = from >= LIGHT_SHAPE_FROM && from < LIGHT_SHAPE_TO;
+	if (!light) {
+		return area;
+	}
+	CGRect r = ((CGRect (*)(id, SEL))objc_msgSend)(area, @selector(rect));
+	if (CGRectIsEmpty(r)) {
+		return area;
+	}
+	HKMovedArea *m = [HKMovedArea new];
+	m->area = area;
+	m->moved = r;
+	m->moved.origin.y += island_y * (r.size.width > 200 ? self.scale : 1);      /* (pixels, were it those) */
+	return m;
+}
+
 /* ---- start --------------------------------------------------------------------------------------------------------- */
 
 static BOOL
@@ -688,10 +798,16 @@ __attribute__((constructor))
 static void
 hakios_island_init(void)
 {
-	if (strcmp(getprogname(), "SpringBoard") != 0 || !island_this_boot()) {
+	const BOOL springboard = strcmp(getprogname(), "SpringBoard") == 0;
+
+	if ((!springboard && strcmp(getprogname(), "Siri") != 0) || !island_this_boot()) {
 		return;
 	}
 	load_settings();
+	(void)replace([UIScreen class], sel_registerName("_exclusionArea"), (IMP)my_exclusion_area, &orig_exclusion_area);
+	if (!springboard) {
+		return;                         /* (Siri: only the light) */
+	}
 
 	struct {
 		const char *cls, *sel;
@@ -699,6 +815,8 @@ hakios_island_init(void)
 	} hooks[] = {
 		{ "SBSystemApertureWindow", "windowLevel", (IMP)my_window_level, &orig_window_level },
 		{ "SBSystemApertureWindow", "layoutSubviews", (IMP)my_window_layout, &orig_window_layout },
+		{ "SBRecordingIndicatorWindow", "layoutSubviews", (IMP)my_dot_layout, &orig_dot_layout },
+		{ "SBRecordingIndicatorAboveBlankingWindow", "layoutSubviews", (IMP)my_dot_above_layout, &orig_dot_above_layout },
 		{ "_SBSystemApertureMagiciansCurtainView", "didMoveToWindow", (IMP)my_curtain_move, &orig_curtain_move },
 		{ "_SBGainMapView", "didMoveToWindow", (IMP)my_gain_move, &orig_gain_move },
 		{ "_SBGainMapView", "layoutSubviews", (IMP)my_gain_layout, &orig_gain_layout },
@@ -709,6 +827,7 @@ hakios_island_init(void)
 		{ "SBUIProudLockIconContentView", "_updateContentViews", (IMP)my_lock_update, &orig_lock_update },
 		{ "SBUIProudLockIconContentView", "setState:animated:transitionSpeed:completion:", (IMP)my_lock_state, &orig_lock_state },
 		{ "SBUIProudLockIconContentView", "didMoveToWindow", (IMP)my_lock_move, &orig_lock_move },
+		{ "SiriPresentationSpringBoardMainScreenViewController", "setSystemApertureFrames:", (IMP)my_siri_frames, &orig_siri_frames },
 		{ "SpringBoard", "applicationDidFinishLaunching:", (IMP)my_did_finish, &orig_did_finish },
 	};
 	unsigned made = 0, count = sizeof(hooks) / sizeof(hooks[0]);
