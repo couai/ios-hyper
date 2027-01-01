@@ -1145,28 +1145,43 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
  * nothing any more.
  */
 /*
- * (2027-01-01) Settings > Accessibility > Touch > Tap to Wake: SpringBoard's SBSupportTapToWake, on unless it was switched
- * off. Asked at a tap on the dark screen only.
+ * (2027-01-01) The switches of Settings > Accessibility > Touch > Tap to Wake and Settings > Display & Brightness > Raise to
+ * Wake, which SpringBoard's preferences keep: on unless switched off. Asked only when a tap or the hub is about to wake the
+ * dark screen.
  */
 static bool
-tap_to_wake(void)
+wake_switch(CFStringRef key, const char *what, int *last)
 {
-	static int last = -1;
 	CFTypeRef v;
 	int on;
 
 	CFPreferencesSynchronize(CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-	v = CFPreferencesCopyValue(CFSTR("SBSupportTapToWake"), CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser,
-	    kCFPreferencesAnyHost);
+	v = CFPreferencesCopyValue(key, CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 	on = v == NULL || CFGetTypeID(v) != CFBooleanGetTypeID() || CFBooleanGetValue((CFBooleanRef)v);
-	if (on != last) {
-		say("hakios: input: tap to wake is %s (%s)\n", on ? "on" : "off", v != NULL ? "Settings" : "never set");
-		last = on;
+	if (on != *last) {
+		say("hakios: input: %s is %s (%s)\n", what, on ? "on" : "off", v != NULL ? "Settings" : "never set");
+		*last = on;
 	}
 	if (v != NULL) {
 		CFRelease(v);
 	}
 	return on;
+}
+
+static bool
+tap_to_wake(void)
+{
+	static int last = -1;
+
+	return wake_switch(CFSTR("SBSupportTapToWake"), "tap to wake", &last);
+}
+
+static bool
+raise_to_wake(void)
+{
+	static int last = -1;
+
+	return wake_switch(CFSTR("SBSupportLiftToWake"), "raise to wake", &last);
 }
 
 static void
